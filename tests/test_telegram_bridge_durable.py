@@ -499,6 +499,116 @@ def test_first_client_reply_refuses_mismatched_binding(tmp_path, mismatch, error
     asyncio.run(scenario())
 
 
+@pytest.mark.parametrize("route", ["attached", "recent_dialog", "scoped_message"])
+def test_grouped_history_recovers_after_latest_event_is_deleted(tmp_path, route):
+    class GroupedClient(ColdPeerClient):
+        async def get_messages(self, entity, **kwargs):
+            result = await super().get_messages(entity, **kwargs)
+            if entity is None and isinstance(kwargs.get("ids"), list):
+                if route == "scoped_message":
+                    return []
+                if route == "attached":
+                    # Telegram can omit deleted rows instead of returning None.
+                    return [message for message in result if message is not None]
+            return result
+
+    async def scenario():
+        config, monitor = _runtime(tmp_path)
+        try:
+            source, latest = _message(100, text="Still visible"), _message(101, text="Deleted")
+            monitor.record(source)
+            monitor.record(latest)
+            job = _job(monitor)
+            client = GroupedClient(source)
+            if route == "attached":
+                source.chat = client.address
+            else:
+                source.chat = source.sender = None
+            # Simulate deletion after intake. Both locators remain part of the job.
+            monitor.deleted([latest.id], 42)
+            refreshed = await bridge._handle_operation(
+                client,
+                config,
+                {
+                    "operation": "job_refresh",
+                    "job_id": job["job_id"],
+                    "lease": job["lease"],
+                    "expected_revision": job["revision"],
+                    "event_ids": job["event_ids"],
+                },
+                inbound_monitor=monitor,
+            )
+            job = refreshed["job"]
+            assert [monitor.resolve(event_id).message_id for event_id in job["event_ids"]] == [100, 101]
+            page = await _read_full_history_and_confirm(client, config, monitor, job)
+            assert page["target"]["id"] == 42
+            assert [(row["id"], row["text"]) for row in page["messages"]] == [(100, "Still visible")]
+            assert client.dialog_reads == ([] if route == "attached" else [bridge.MAX_INBOUND_MONITOR_FALLBACK_DIALOGS])
+
+            request = {
+                "operation": "send",
+                "peer": "42",
+                "text": "Answer",
+                "job_id": job["job_id"],
+                "lease": job["lease"],
+                "revision": job["revision"],
+                "kind": "result",
+                "mode": "dry_run",
+                "reply_to_message_id": latest.id,
+            }
+            with pytest.raises(bridge.BridgeError, match=r"^inbound_message_unavailable$"):
+                await bridge._handle_operation(client, config, request, inbound_monitor=monitor)
+            assert client.sent == 0
+            assert monitor.inbox.read_job(job["job_id"])["effects"] == []
+
+            request["reply_to_message_id"] = source.id
+            draft = await bridge._handle_operation(client, config, request, inbound_monitor=monitor)
+            sent = await bridge._handle_operation(
+                client,
+                config,
+                request
+                | {
+                    "mode": "apply",
+                    "contract_token": draft["contract_token"],
+                    "idempotency_key": draft["idempotency_key"],
+                },
+                inbound_monitor=monitor,
+            )
+            assert sent["verified"] and client.sent == 1
+            assert client.messages[sent["message_id"]].reply_to_msg_id == source.id
+        finally:
+            monitor.inbox.close()
+
+    asyncio.run(scenario())
+
+
+def test_grouped_history_refuses_wrong_peer_in_source_batch(tmp_path):
+    async def scenario():
+        config, monitor = _runtime(tmp_path)
+        try:
+            source, latest = _message(100), _message(101)
+            monitor.record(source)
+            monitor.record(latest)
+            job = _job(monitor)
+            wrong_peer = _message(latest.id, peer=43)
+
+            class WrongPeerClient(ColdPeerClient):
+                async def get_messages(self, entity, **kwargs):
+                    if kwargs.get("ids") == [latest.id, source.id]:
+                        # Telethon filters foreign messages out when given a peer.
+                        return [wrong_peer if entity is None else None, source]
+                    return await super().get_messages(entity, **kwargs)
+
+            client = WrongPeerClient(source)
+            with pytest.raises(bridge.BridgeError, match=r"^inbound_target_mismatch$"):
+                await _read_full_history_and_confirm(client, config, monitor, job)
+            assert client.dialog_reads == []
+        finally:
+            monitor.inbox.close()
+
+    asyncio.run(scenario())
+
+
 def test_committed_event_survives_without_wake_delivery(tmp_path, monkeypatch):
     config, monitor = _runtime(tmp_path)
     monkeypatch.setenv(bridge.WORK_WAKE_ENVIRONMENT, "/no/such/wake.sock")

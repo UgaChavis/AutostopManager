@@ -4684,6 +4684,19 @@ def _monitor_context_limit(value: Any) -> int:
     return limit
 
 
+def _matches_inbound_monitor_event(event: InboundMonitorEvent, message: Any) -> bool:
+    return (
+        message is not None
+        and type(getattr(message, "id", None)) is int
+        and message.id == event.message_id
+        and getattr(message, "out", None) is False
+        and getattr(message, "is_private", None) is True
+        and type(getattr(message, "chat_id", None)) is int
+        and message.chat_id == event.peer_id
+        and getattr(message, "sender_id", None) in (None, event.peer_id)
+    )
+
+
 def _validate_inbound_monitor_messages(
     events: list[InboundMonitorEvent],
     result: Any,
@@ -4693,31 +4706,36 @@ def _validate_inbound_monitor_messages(
     messages = [result] if len(events) == 1 else list(result or [])
     if len(messages) != len(events):
         raise BridgeError("inbound_message_unavailable")
-    for event, message in zip(events, messages, strict=True):
-        if (
-            message is None
-            or type(getattr(message, "id", None)) is not int
-            or message.id != event.message_id
-            or getattr(message, "out", None) is not False
-            or getattr(message, "is_private", None) is not True
-            or type(getattr(message, "chat_id", None)) is not int
-            or message.chat_id != event.peer_id
-            or getattr(message, "sender_id", None) not in (None, event.peer_id)
-        ):
-            raise BridgeError("inbound_message_unavailable")
+    if any(not _matches_inbound_monitor_event(event, message) for event, message in zip(events, messages, strict=True)):
+        raise BridgeError("inbound_message_unavailable")
     return messages
 
 
-async def _load_global_inbound_monitor_messages(
-    client: Any,
-    events: list[InboundMonitorEvent],
-    requested_ids: int | list[int],
+async def _load_inbound_monitor_messages(
+    client: Any, entity: Any, events: list[InboundMonitorEvent], *, allow_missing: bool = False
 ) -> list[Any]:
+    message_ids = [event.message_id for event in events]
+    requested_ids: int | list[int] = message_ids[0] if len(message_ids) == 1 else message_ids
     try:
-        result = await client.get_messages(None, ids=requested_ids)
+        result = await client.get_messages(entity, ids=requested_ids)
     except Exception as exc:  # avoid exposing live Telegram transport details.
         raise BridgeError("inbound_message_unavailable") from exc
-    return _validate_inbound_monitor_messages(events, result)
+    if not allow_missing or len(events) == 1:
+        return _validate_inbound_monitor_messages(events, result)
+
+    # Telegram may omit deleted rows entirely. Bind every returned row to its
+    # exact locator and keep the caller's preference order among survivors.
+    events_by_id = {event.message_id: event for event in events}
+    available = {}
+    for message in result or []:
+        if message is None:
+            continue
+        message_id = getattr(message, "id", None)
+        event = events_by_id.get(message_id) if type(message_id) is int else None
+        if event is None or message_id in available or not _matches_inbound_monitor_event(event, message):
+            raise BridgeError("inbound_target_mismatch")
+        available[message_id] = message
+    return [available[message_id] for message_id in message_ids if message_id in available]
 
 
 async def _find_recent_inbound_dialog(client: Any, peer_id: int) -> Any:
@@ -4735,13 +4753,11 @@ async def _find_recent_inbound_dialog(client: Any, peer_id: int) -> Any:
 async def _load_inbound_monitor_context_messages(client: Any, events: list[InboundMonitorEvent]) -> list[Any]:
     if not events:
         return []
-    message_ids = [event.message_id for event in events]
-    requested_ids: int | list[int] = message_ids[0] if len(message_ids) == 1 else message_ids
     try:
         # A first private update may not have an access hash.  Requesting a
         # bounded set of non-channel message IDs avoids resolving or persisting
         # a contact/entity; the checks below bind each result back to its ref.
-        return await _load_global_inbound_monitor_messages(client, events, requested_ids)
+        return await _load_inbound_monitor_messages(client, None, events)
     except BridgeError:  # Try the bounded exact-peer fallback below.
         pass
 
@@ -4755,8 +4771,7 @@ async def _load_inbound_monitor_context_messages(client: Any, events: list[Inbou
         entity = await _find_recent_inbound_dialog(client, peer_id)
         if entity is None:
             raise BridgeError("inbound_message_unavailable")
-        result = await client.get_messages(entity, ids=requested_ids)
-        return _validate_inbound_monitor_messages(events, result)
+        return await _load_inbound_monitor_messages(client, entity, events)
     except BridgeError:
         raise
     except Exception as exc:  # avoid exposing live Telegram transport details.
@@ -4797,49 +4812,58 @@ def _inbound_peer_candidate(entity: Any, peer_id: int) -> tuple[Any, dict[str, A
 
 
 async def _resolve_inbound_peer(
-    client: Any, monitor: InboundMonitor, event: InboundMonitorEvent
+    client: Any, monitor: InboundMonitor, events: list[InboundMonitorEvent]
 ) -> tuple[Any, dict[str, Any]]:
-    _require_inbound_account(client, monitor, event.peer_id)
+    peer_id = events[0].peer_id
+    _require_inbound_account(client, monitor, peer_id)
     try:
-        message = (await _load_global_inbound_monitor_messages(client, [event], event.message_id))[0]
-    except BridgeError:
-        message = None
-    if message is not None:
-        _require_inbound_account(client, monitor, event.peer_id, message)
-        # These properties only use information already attached to the message
-        # or in memory. Telethon's get_input_chat() can scan more dialogs.
+        messages = await _load_inbound_monitor_messages(client, None, events, allow_missing=True)
+    except BridgeError as exc:
+        if exc.code != "inbound_message_unavailable":
+            raise
+        messages = []
+    for message in messages:
+        _require_inbound_account(client, monitor, peer_id, message)
+    # These properties only use information already attached to the message
+    # or in memory. Telethon's get_input_chat() can scan more dialogs.
+    for message in messages:
         for attribute in ("chat", "sender", "input_chat", "input_sender"):
-            if resolved := _inbound_peer_candidate(getattr(message, attribute, None), event.peer_id):
+            if resolved := _inbound_peer_candidate(getattr(message, attribute, None), peer_id):
                 return resolved
     try:
-        entity = await _find_recent_inbound_dialog(client, event.peer_id)
+        entity = await _find_recent_inbound_dialog(client, peer_id)
     except Exception as exc:
         raise BridgeError("peer_not_found") from exc
-    resolved = _inbound_peer_candidate(entity, event.peer_id)
+    resolved = _inbound_peer_candidate(entity, peer_id)
     if resolved is None:
         raise BridgeError("peer_not_found")
-    if message is None:
-        try:
-            result = await client.get_messages(resolved[0], ids=event.message_id)
-        except Exception as exc:
-            raise BridgeError("inbound_message_unavailable") from exc
-        message = _validate_inbound_monitor_messages([event], result)[0]
-    _require_inbound_account(client, monitor, event.peer_id, message)
+    if not messages:
+        messages = await _load_inbound_monitor_messages(client, resolved[0], events, allow_missing=True)
+        if not messages:
+            raise BridgeError("inbound_message_unavailable")
+    for message in messages:
+        _require_inbound_account(client, monitor, peer_id, message)
     return resolved
 
 
-def _job_inbound_event(
+def _job_inbound_events(
     monitor: DurableInboundMonitor, job: dict[str, Any], *, reply_to: int | None = None
-) -> InboundMonitorEvent:
+) -> list[InboundMonitorEvent]:
+    """Return the job's history anchors or the single exact reply anchor."""
     if reply_to == 0:
         raise InboxError("inbound_message_invalid")
+    events = []
     for event_id in reversed(job["event_ids"]):
         event = monitor.resolve(event_id)
         if event.peer_id != job["peer_id"]:
             raise BridgeError("inbound_target_mismatch")
-        if reply_to is None or event.message_id == reply_to:
-            return event
-    raise InboxError("inbox_effect_target_invalid")
+        if reply_to is None:
+            events.append(event)
+        elif event.message_id == reply_to:
+            return [event]
+    if not events:
+        raise InboxError("inbox_effect_target_invalid")
+    return events
 
 
 def _monitor_context_media_kind(message: Any) -> str | None:
@@ -4895,7 +4919,7 @@ async def _handle_monitor_target(
     """Resolve an explicit live event for guarded read/send, never infer a recipient."""
 
     event = monitor.require_open(event_id)
-    _entity, target = await _resolve_inbound_peer(client, monitor, event)
+    _entity, target = await _resolve_inbound_peer(client, monitor, [event])
     monitor.require_open(event_id)
     return {
         "ok": True,
@@ -5487,7 +5511,7 @@ async def _dispatch_operation(  # noqa: C901 - bounded local RPC operation route
             if peer != str(job["peer_id"]):
                 raise BridgeError("inbound_target_mismatch")
             entity, target = await _resolve_inbound_peer(
-                client, inbound_monitor, _job_inbound_event(inbound_monitor, job)
+                client, inbound_monitor, _job_inbound_events(inbound_monitor, job)
             )
             inbound_monitor.inbox.check_execution_authority(authority)
             inbound_monitor.inbox.require_current_context(job_id)
@@ -5587,8 +5611,8 @@ async def _dispatch_operation(  # noqa: C901 - bounded local RPC operation route
             job = inbound_monitor.inbox.read_job(str(request["job_id"]))
             if peer != str(job["peer_id"]):
                 raise InboxError("inbox_effect_target_invalid")
-            event = _job_inbound_event(inbound_monitor, job, reply_to=reply_to_message_id)
-            entity, target = await _resolve_inbound_peer(client, inbound_monitor, event)
+            events = _job_inbound_events(inbound_monitor, job, reply_to=reply_to_message_id)
+            entity, target = await _resolve_inbound_peer(client, inbound_monitor, events)
             _check_effect_authority()
         else:
             entity, target = await _resolve_peer(client, peer)
