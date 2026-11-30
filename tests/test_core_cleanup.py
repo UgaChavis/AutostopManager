@@ -62,8 +62,8 @@ def docs(tmp_path, docs_seed):
 def e1_without_e10(docs):
     navigation = docs / diagnostics.MODULE_DOCUMENTS["E1"]
     # The tested fragment must be the only source of the E1 -> E10 link.
-    links = "\n".join(
-        f"- [{module}]({Path(diagnostics.MODULE_DOCUMENTS[module]).name})"
+    links = "\n\n".join(
+        f"[{module}]({Path(diagnostics.MODULE_DOCUMENTS[module]).name})"
         for module, parent in diagnostics.MODULE_PARENTS.items()
         if parent == "E1" and module != "E10"
     )
