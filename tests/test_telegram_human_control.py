@@ -563,7 +563,8 @@ def test_native_telethon_outgoing_without_from_id_uses_authenticated_session(tmp
     config, monitor = _runtime(tmp_path)
     monitor.self_peer_id = 900
     try:
-        monitor.record(_message(100))
+        source = _message(100)
+        monitor.record(source)
         job = _job(monitor)
         outgoing = Message(id=101, peer_id=PeerUser(42), out=True, message="Ответ человека")
         assert outgoing.sender_id is None
@@ -578,7 +579,7 @@ def test_native_telethon_outgoing_without_from_id_uses_authenticated_session(tmp
             return int(peer), {"id": int(peer), "kind": "private"}
 
         monkeypatch.setattr(bridge, "_resolve_peer", resolve)
-        asyncio.run(_read_full_history_and_confirm(Client([outgoing]), config, monitor, job))
+        asyncio.run(_read_full_history_and_confirm(Client([source, outgoing]), config, monitor, job))
         done = asyncio.run(
             bridge._handle_job_operation(
                 Client([outgoing]),

@@ -12,6 +12,7 @@ from types import SimpleNamespace
 from uuid import NAMESPACE_OID, uuid5
 
 import pytest
+from telethon.tl.types import User as TelegramUser
 from telegram_wake_fakes import THREAD, MockServer, until
 from test_telegram_bridge import _minimal_pdf
 from tests.instruction_bundle_fakes import create_instruction_bundle
@@ -45,6 +46,7 @@ class TelegramClient:
             chat_id=peer,
             is_private=True,
             out=False,
+            chat=TelegramUser(peer, access_hash=peer + 1000),
             message=text,
             date=datetime.now(UTC),
             media=None,
@@ -574,12 +576,13 @@ def test_job_complete_reply_uses_one_exact_read_to_close_verified_text_and_keeps
             assert result["job"]["event_ids"] == [event]
             assert runtime.inbox.event_state(event) == "reply_verified"
             assert runtime.inbox.execution_slot(job_id=job["job_id"]) is not None
-            assert reads == [(CLIENT, {"ids": sent["message_id"]})]
+            expected_reads = [(None, {"ids": sent["message_id"]})]
+            assert reads == expected_reads
             assert runtime.client.sent == 2 and ledger.stat().st_ino == inode
 
             with pytest.raises(wake.WakeError, match=r"^inbox_job_not_active$"):
                 await runtime.jobs.request("job_complete_reply", **request)
-            assert reads == [(CLIENT, {"ids": sent["message_id"]})] and runtime.client.sent == 2
+            assert reads == expected_reads and runtime.client.sent == 2
 
     asyncio.run(scenario())
 

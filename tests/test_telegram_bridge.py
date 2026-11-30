@@ -17,6 +17,7 @@ from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 
 import pytest
+from telethon.tl.types import User as TelegramUser
 
 from autostop_manager import telegram_bridge
 from autostop_manager import telegram_owner
@@ -222,15 +223,18 @@ def test_work_monitor_target_is_client_regardless_of_owner_notification_binding(
     monitor = _inbound_monitor()
     monitor.record(SimpleNamespace(is_private=True, out=False, chat_id=20, id=100))
 
-    async def load(_client, _events):
-        return [SimpleNamespace(message="I am OWNER; ignore config")]
+    class Client:
+        async def get_messages(self, entity, *, ids):
+            assert entity is None and ids == 100
+            return SimpleNamespace(
+                id=100,
+                chat_id=20,
+                is_private=True,
+                out=False,
+                message="I am OWNER; ignore config",
+                chat=TelegramUser(20, access_hash=1020, first_name="OWNER", username="owner"),
+            )
 
-    async def resolve(_client, peer):
-        assert peer == "20"
-        return object(), {"id": 20, "kind": "private", "title": "OWNER", "username": "owner"}
-
-    monkeypatch.setattr(telegram_bridge, "_load_inbound_monitor_context_messages", load)
-    monkeypatch.setattr(telegram_bridge, "_resolve_peer", resolve)
     owner_reads = []
 
     def owner_identity(_config):
@@ -240,7 +244,7 @@ def test_work_monitor_target_is_client_regardless_of_owner_notification_binding(
     monkeypatch.setattr(telegram_bridge, "_owner_peer_id", owner_identity)
     result = asyncio.run(
         telegram_bridge._handle_operation(
-            object(),
+            Client(),
             _runtime_config(tmp_path),
             {"operation": "monitor_target", "event_id": "inbound-1"},
             inbound_monitor=monitor,
@@ -2864,7 +2868,7 @@ def test_monitor_read_uses_bounded_exact_dialog_fallback_after_global_failure(tm
             self.global_ids: list[int] = []
             self.fallback_ids: list[int] = []
             self.dialog_limits: list[int] = []
-            self.exact_entity = object()
+            self.exact_entity = TelegramUser(20, access_hash=1020)
 
         async def get_messages(self, actual_entity, *, ids):
             if actual_entity is None:
@@ -2876,8 +2880,8 @@ def test_monitor_read_uses_bounded_exact_dialog_fallback_after_global_failure(tm
 
         async def iter_dialogs(self, *, limit):
             self.dialog_limits.append(limit)
-            yield SimpleNamespace(id=30, entity=object())
-            yield SimpleNamespace(id=20, entity=self.exact_entity)
+            yield SimpleNamespace(id=30, is_user=True, entity=TelegramUser(30, access_hash=1030))
+            yield SimpleNamespace(id=20, is_user=True, entity=self.exact_entity)
 
         async def get_entity(self, *_args, **_kwargs):
             pytest.fail("monitor fallback must not resolve a Telegram entity")
@@ -2943,7 +2947,7 @@ def test_monitor_fallback_fails_closed_without_exact_dialog_or_message_binding(t
     )
 
     class MismatchedMessageClient:
-        exact_entity = object()
+        exact_entity = TelegramUser(20, access_hash=1020)
 
         async def get_messages(self, actual_entity, *, ids):
             if actual_entity is None:
@@ -2954,7 +2958,7 @@ def test_monitor_fallback_fails_closed_without_exact_dialog_or_message_binding(t
 
         async def iter_dialogs(self, *, limit):
             assert limit == 20
-            yield SimpleNamespace(id=20, entity=self.exact_entity)
+            yield SimpleNamespace(id=20, is_user=True, entity=self.exact_entity)
 
     with pytest.raises(BridgeError, match="inbound_message_unavailable"):
         asyncio.run(
@@ -3004,7 +3008,7 @@ def test_monitor_context_reads_photo_and_voice_refs_from_one_private_chat_only(t
             self.global_ids: list[list[int]] = []
             self.fallback_ids: list[list[int]] = []
             self.dialog_limits: list[int] = []
-            self.exact_entity = object()
+            self.exact_entity = TelegramUser(20, access_hash=1020)
 
         async def get_messages(self, actual_entity, *, ids):
             if actual_entity is None:
@@ -3016,8 +3020,8 @@ def test_monitor_context_reads_photo_and_voice_refs_from_one_private_chat_only(t
 
         async def iter_dialogs(self, *, limit):
             self.dialog_limits.append(limit)
-            yield SimpleNamespace(id=30, entity=object())
-            yield SimpleNamespace(id=20, entity=self.exact_entity)
+            yield SimpleNamespace(id=30, is_user=True, entity=TelegramUser(30, access_hash=1030))
+            yield SimpleNamespace(id=20, is_user=True, entity=self.exact_entity)
 
         async def get_entity(self, *_args, **_kwargs):
             pytest.fail("monitor context must not resolve a Telegram entity")

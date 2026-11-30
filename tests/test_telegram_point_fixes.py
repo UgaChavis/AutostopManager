@@ -221,8 +221,9 @@ class HistoryClient(Client):
         self.calls.append((entity, ids, limit, offset_id))
         if ids is not None:
             return await super().get_messages(entity, ids=ids, limit=limit)
+        peer = getattr(entity, "id", entity)
         rows = sorted(
-            (row for row in self.messages.values() if row.chat_id == entity and (not offset_id or row.id < offset_id)),
+            (row for row in self.messages.values() if row.chat_id == peer and (not offset_id or row.id < offset_id)),
             key=lambda row: row.id,
             reverse=True,
         )

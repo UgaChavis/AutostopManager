@@ -9,9 +9,9 @@ import os
 import sqlite3
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
-from unittest.mock import patch
 
 import pytest
+from telethon.tl.types import InputPeerUser, User as TelegramUser
 from test_telegram_bridge import _minimal_pdf
 
 from autostop_manager import telegram_bridge as bridge
@@ -44,6 +44,7 @@ def _message(identifier: int, *, peer: int = 42, out: bool = False, text: str = 
         out=out,
         sender_id=None if out else peer,
         sender=None if out else User(peer),
+        chat=TelegramUser(peer, access_hash=peer + 1000),
         message=text,
         date=at or datetime.now(UTC),
         media=None,
@@ -84,7 +85,8 @@ class Client:
         if self.fail_send:
             raise OSError("network lost")
         identifier = max(self.messages, default=0) + 1
-        result = _message(identifier, peer=entity, out=True, text=text, reply=kwargs.get("reply_to", 0))
+        peer = getattr(entity, "id", getattr(entity, "user_id", entity))
+        result = _message(identifier, peer=peer, out=True, text=text, reply=kwargs.get("reply_to", 0))
         self.messages[identifier] = result
         self.update_revision += 1
         return result
@@ -255,9 +257,6 @@ def _job(monitor, *, running=True):
 
 
 async def _read_full_history_and_confirm(client, config, monitor, job):
-    async def resolve(_client, peer):
-        return int(peer), {"id": int(peer), "kind": "private"}
-
     request = {
         "operation": "read",
         "peer": str(job["peer_id"]),
@@ -266,13 +265,12 @@ async def _read_full_history_and_confirm(client, config, monitor, job):
         "lease": job["lease"],
         "revision": job["revision"],
     }
-    with patch.object(bridge, "_resolve_peer", resolve):
-        while True:
-            page = await bridge._handle_operation(client, config, request, inbound_monitor=monitor)
-            if not page["has_more"]:
-                break
-            request["before_message_id"] = page["next_before_message_id"]
-            request["history_receipt"] = page["history_receipt"]
+    while True:
+        page = await bridge._handle_operation(client, config, request, inbound_monitor=monitor)
+        if not page["has_more"]:
+            break
+        request["before_message_id"] = page["next_before_message_id"]
+        request["history_receipt"] = page["history_receipt"]
     await bridge._handle_operation(
         client,
         config,
@@ -285,6 +283,7 @@ async def _read_full_history_and_confirm(client, config, monitor, job):
         },
         inbound_monitor=monitor,
     )
+    return page
 
 
 async def _send(client, config, monitor, job, *, kind, text, mode="dry_run", dry=None, slot=0):
@@ -334,6 +333,172 @@ async def _readback(client, config, monitor, job, effect_key, **params):
     )
 
 
+class ColdPeerClient(Client):
+    """Telegram returns message IDs and access hashes without warming numeric lookups."""
+
+    def __init__(self, source):
+        super().__init__([source])
+        self.contacts = set()
+        self.address = TelegramUser(42, access_hash=1042, contact=False)
+        self.dialog = SimpleNamespace(id=42, is_user=True, entity=self.address)
+        self.dialog_reads = []
+        self.message_reads = []
+        self._autostop_cached_me = TelegramUser(900, is_self=True)
+
+    async def get_entity(self, identifier):
+        assert type(identifier) is int
+        raise ValueError("peer absent from cache and contacts")
+
+    async def iter_dialogs(self, *, limit):
+        self.dialog_reads.append(limit)
+        yield SimpleNamespace(id=43, is_user=True, entity=TelegramUser(43, access_hash=1043))
+        yield self.dialog
+
+    def check_address(self, entity):
+        assert entity == self.address or entity == InputPeerUser(42, 1042)
+
+    async def get_messages(self, entity, *, ids=None, limit=None, offset_id=None):
+        self.message_reads.append((entity, ids, limit))
+        if entity is not None:
+            self.check_address(entity)
+        else:
+            assert ids is not None
+        return await super().get_messages(entity, ids=ids, limit=limit, offset_id=offset_id)
+
+    async def send_message(self, entity, text, **kwargs):
+        self.check_address(entity)
+        return await super().send_message(entity, text, **kwargs)
+
+
+@pytest.mark.parametrize("route", ["message_user", "input_peer", "recent_dialog"])
+def test_first_client_reply_on_cold_entity_cache(tmp_path, monkeypatch, route):
+    monkeypatch.delenv(bridge.WORK_WAKE_ENVIRONMENT, raising=False)
+
+    async def scenario():
+        config, monitor = _runtime(tmp_path)
+        try:
+            source = _message(100, text="First request")
+            await bridge._capture_incoming_event(monitor, source)
+            job = _job(monitor)
+            event_id = job["event_ids"][0]
+            monitor.inbox.bind_work_account(900)
+            monitor.self_peer_id = 900
+            client = ColdPeerClient(source)
+            source.client = client
+            source.chat = client.address
+            if route != "message_user":
+                # After capture the global message is still readable, but its
+                # full sender and chat entities are gone.
+                source.chat = source.sender = None
+                if route == "input_peer":
+                    source.input_chat = InputPeerUser(42, 1042)
+            with pytest.raises(ValueError, match="absent from cache"):
+                await client.get_entity(42)
+            assert not client.contacts
+
+            async def request(operation, **fields):
+                return await bridge._handle_operation(
+                    client, config, {"operation": operation, **fields}, inbound_monitor=monitor
+                )
+
+            incoming = await request("monitor_read", event_id=event_id)
+            assert incoming["message"]["text"] == "First request"
+            target = await request("monitor_target", event_id=event_id)
+            assert target["target"] == {"id": 42, "kind": "private"}
+            assert target["reply_to_message_id"] == 100
+            page = await _read_full_history_and_confirm(client, config, monitor, job)
+            assert page["target"]["id"] == 42
+            assert [(row["id"], row["text"]) for row in page["messages"]] == [(100, "First request")]
+
+            draft = {
+                "peer": "42",
+                "text": "First answer",
+                "job_id": job["job_id"],
+                "lease": job["lease"],
+                "revision": job["revision"],
+                "kind": "result",
+                "reply_to_message_id": target["reply_to_message_id"],
+            }
+            dry = await request("send", **draft, mode="dry_run")
+            apply = draft | {
+                "mode": "apply",
+                "idempotency_key": dry["idempotency_key"],
+                "contract_token": dry["contract_token"],
+            }
+            sent = await request("send", **apply)
+            replay = await request("send", **apply)
+            assert sent["verified"] and replay["replayed"]
+            assert client.sent == 1
+            reply = client.messages[sent["message_id"]]
+            assert (reply.chat_id, reply.reply_to_msg_id, reply.out, reply.message) == (42, 100, True, "First answer")
+            if route == "recent_dialog":
+                assert client.dialog_reads == [bridge.MAX_INBOUND_MONITOR_FALLBACK_DIALOGS] * 5
+            else:
+                assert client.dialog_reads == []
+
+            # The independent verification works even when neither the
+            # original message nor a dialog address can be retrieved.
+            del client.messages[source.id]
+            client.dialog = SimpleNamespace(id=42, is_user=True, entity=TelegramUser(43, access_hash=1043))
+            client.message_reads.clear()
+            proof = await _readback(client, config, monitor, job, sent["receipt_key"])
+            assert proof["verified"] and proof["message_id"] == reply.id
+            completed = await request(
+                "job_complete_reply", job_id=job["job_id"], lease=job["lease"], receipt_key=sent["receipt_key"]
+            )
+            assert completed["job"]["state"] == "completed"
+            assert client.message_reads == [(None, reply.id, None)] * 2
+            assert client.sent == 1
+        finally:
+            monitor.inbox.close()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(
+    ("mismatch", "error"),
+    [
+        ("message_peer", "inbound_message_unavailable"),
+        ("dialog_peer", "peer_not_found"),
+        ("account", "inbound_account_mismatch"),
+    ],
+)
+def test_first_client_reply_refuses_mismatched_binding(tmp_path, mismatch, error):
+    async def scenario():
+        config, monitor = _runtime(tmp_path)
+        try:
+            source = _message(100)
+            monitor.record(source)
+            job = _job(monitor)
+            monitor.inbox.bind_work_account(900)
+            monitor.self_peer_id = 900
+            client = ColdPeerClient(source)
+            if mismatch == "message_peer":
+                source.chat_id = 43
+            elif mismatch == "dialog_peer":
+                source.chat = source.sender = None
+                client.dialog.entity = TelegramUser(43, access_hash=1043)
+            else:
+                client._autostop_cached_me = TelegramUser(901, is_self=True)
+
+            async def request(operation, **fields):
+                with pytest.raises(bridge.BridgeError, match=f"^{error}$"):
+                    await bridge._handle_operation(
+                        client, config, {"operation": operation, **fields}, inbound_monitor=monitor
+                    )
+
+            await request("monitor_target", event_id=job["event_ids"][0])
+            binding = {"job_id": job["job_id"], "lease": job["lease"], "revision": job["revision"], "peer": "42"}
+            await request("read", **binding)
+            await request("send", **binding, text="First answer", kind="result", reply_to_message_id=100)
+            assert client.sent == 0
+            assert monitor.inbox.read_job(job["job_id"])["effects"] == []
+        finally:
+            monitor.inbox.close()
+
+    asyncio.run(scenario())
+
+
 def test_committed_event_survives_without_wake_delivery(tmp_path, monkeypatch):
     config, monitor = _runtime(tmp_path)
     monkeypatch.setenv(bridge.WORK_WAKE_ENVIRONMENT, "/no/such/wake.sock")
@@ -368,8 +533,7 @@ def test_monitor_target_rejects_completed_event_before_reading_telegram(tmp_path
     async def unexpected(*_args, **_kwargs):
         raise AssertionError("closed target must not read Telegram")
 
-    monkeypatch.setattr(bridge, "_load_inbound_monitor_context_messages", unexpected)
-    monkeypatch.setattr(bridge, "_resolve_peer", unexpected)
+    monkeypatch.setattr(bridge, "_resolve_inbound_peer", unexpected)
     try:
         with pytest.raises(bridge.BridgeError, match=r"^inbound_event_not_open$"):
             asyncio.run(
@@ -390,31 +554,26 @@ def test_monitor_target_rechecks_event_after_awaited_resolution(tmp_path, monkey
     monitor.record(source)
     job = _job(monitor)
 
-    async def load(_client, events):
-        assert [event.message_id for event in events] == [100]
-        return [source]
+    class ClosingClient(Client):
+        async def get_messages(self, entity, *, ids):
+            assert entity is None and ids == 100
+            monitor.inbox.result(
+                job_id=job["job_id"],
+                lease=job["lease"],
+                expected_revision=job["revision"],
+                outcome="no_reply_needed",
+                event_ids=job["event_ids"],
+                receipt_keys=[],
+                reason_code="not_actionable",
+            )
+            return source
 
-    async def resolve(_client, peer):
-        assert peer == "42"
-        monitor.inbox.result(
-            job_id=job["job_id"],
-            lease=job["lease"],
-            expected_revision=job["revision"],
-            outcome="no_reply_needed",
-            event_ids=job["event_ids"],
-            receipt_keys=[],
-            reason_code="not_actionable",
-        )
-        return object(), {"id": 42, "kind": "private"}
-
-    monkeypatch.setattr(bridge, "_load_inbound_monitor_context_messages", load)
-    monkeypatch.setattr(bridge, "_resolve_peer", resolve)
     monkeypatch.setattr(bridge, "_owner_peer_id", lambda _config: 42)
     try:
         with pytest.raises(bridge.BridgeError, match=r"^inbound_event_not_open$"):
             asyncio.run(
                 bridge._handle_operation(
-                    object(),
+                    ClosingClient([source]),
                     config,
                     {"operation": "monitor_target", "event_id": job["event_ids"][0]},
                     inbound_monitor=monitor,
@@ -934,7 +1093,7 @@ def test_effect_readback_known_id_handles_new_context_without_finishing(tmp_path
     repeated = asyncio.run(_readback(client, config, monitor, job, dry["idempotency_key"]))
     assert proof["verified"] and repeated["replayed"]
     assert proof["receipt_key"] == dry["idempotency_key"] and proof["message_id"] == 101
-    assert client.reads == [(42, 101), (42, 101)] and client.sent == 1
+    assert client.reads == [(None, 101), (None, 101)] and client.sent == 1
     current = monitor.inbox.read_job(job["job_id"])
     assert current["revision"] == job["revision"] and current["context_revision"] == job["context_revision"]
     assert current["state"] == job["state"] and current["event_ids"] == job["event_ids"]
@@ -1004,7 +1163,7 @@ def test_unknown_effect_manual_id_requires_review_and_never_resends(tmp_path):
     assert client.reads == []
     proof = asyncio.run(_readback(client, config, monitor, job, key, message_id=101, effects_reviewed=True))
     assert proof["verified"] and proof["receipt_key"] == key and client.sent == 1
-    assert client.reads == [(42, 101)] and monitor.status()["open_events"] == 1
+    assert client.reads == [(None, 101)] and monitor.status()["open_events"] == 1
     monitor.inbox.close()
 
 

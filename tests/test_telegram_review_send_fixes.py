@@ -38,7 +38,8 @@ class PeerScopedClient(MediaClient):
         self.watermark_seen = False
 
     async def get_messages(self, entity, *, ids=None, limit=None):
-        self.reads.append((entity, ids, limit))
+        peer = getattr(entity, "id", entity)
+        self.reads.append((peer, ids, limit))
         if self.after_watermark is not None and limit == 1:
             self.watermark_seen = True
         elif self.after_watermark is not None and self.watermark_seen and isinstance(ids, list):
@@ -46,12 +47,14 @@ class PeerScopedClient(MediaClient):
             await callback()
         if ids is not None:
             rows = await super().get_messages(entity, ids=ids, limit=limit)
+            if peer is None:
+                return rows
 
             def scoped(row):
-                return row if row is not None and row.chat_id == entity else None
+                return row if row is not None and row.chat_id == peer else None
 
             return [scoped(row) for row in rows] if isinstance(rows, list) else scoped(rows)
-        rows = [row for row in self.messages.values() if row.chat_id == entity]
+        rows = [row for row in self.messages.values() if row.chat_id == peer]
         return sorted(rows, key=lambda row: row.id, reverse=True)[:limit]
 
 

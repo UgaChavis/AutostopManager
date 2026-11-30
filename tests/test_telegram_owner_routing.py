@@ -7,6 +7,7 @@ from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
 import pytest
+from telethon.tl.types import User
 
 from autostop_manager import telegram_bridge as bridge
 from autostop_manager.telegram_inbox import InboxError, TelegramInbox
@@ -200,7 +201,7 @@ def test_owner_read_and_route_rpc_require_root_before_source_access(runtime, mon
     assert b"root_required" in writer.body
 
 
-def test_client_only_cutover_preserves_old_owner_receipts_and_routes_new_as_clients(runtime, monkeypatch):
+def test_client_only_cutover_preserves_old_owner_receipts_and_routes_new_as_clients(runtime):
     inbox, monitor, config, clock = runtime
     routed = inbox.record(OWNER, 1)
     receipt = inbox.route_owner_event(
@@ -219,16 +220,14 @@ def test_client_only_cutover_preserves_old_owner_receipts_and_routes_new_as_clie
     clock[0] += timedelta(seconds=1)
     fresh = inbox.record(OWNER, 3)
 
-    async def resolve(_client, peer):
-        return int(peer), {"id": int(peer), "kind": "private"}
+    async def get_messages(entity, *, ids):
+        assert entity is None and ids == 3
+        return SimpleNamespace(
+            id=3, chat_id=OWNER, out=False, is_private=True, chat=User(OWNER, access_hash=OWNER + 1000)
+        )
 
-    monkeypatch.setattr(bridge, "_resolve_peer", resolve)
-
-    async def load(_client, _events):
-        return [SimpleNamespace(id=3, chat_id=OWNER, out=False, is_private=True)]
-
-    monkeypatch.setattr(bridge, "_load_inbound_monitor_context_messages", load)
-    target = asyncio.run(bridge._handle_monitor_target(object(), config, monitor, fresh))
+    client = SimpleNamespace(get_messages=get_messages)
+    target = asyncio.run(bridge._handle_monitor_target(client, config, monitor, fresh))
     assert target["role"] == "client" and target["target"]["id"] == OWNER
     with pytest.raises(InboxError, match="inbox_owner_route_retired"):
         inbox.require_owner_source(fresh, OWNER)

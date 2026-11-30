@@ -48,6 +48,9 @@ def client_context(tmp_path, monkeypatch):
         content = _ogg_audio()
         downloads = 0
 
+        def __init__(self):
+            self.entities = {peer: tl.User(peer, access_hash=peer + 1000, first_name="Director") for peer in (42, 43)}
+
         async def get_messages(self, entity, *, ids=None, limit=None):
             if isinstance(ids, list):
                 return [messages[identifier] for identifier in ids]
@@ -60,7 +63,12 @@ def client_context(tmp_path, monkeypatch):
             )[:limit]
 
         async def get_entity(self, peer):
-            return tl.User(id=int(peer), first_name="Director", bot=False)
+            return self.entities[int(peer)]
+
+        async def iter_dialogs(self, *, limit):
+            assert limit == bridge.MAX_INBOUND_MONITOR_FALLBACK_DIALOGS
+            for peer, entity in self.entities.items():
+                yield SimpleNamespace(id=peer, is_user=True, entity=entity)
 
         async def download_media(self, message, *, file):
             assert message is messages[101] and file is bytes
