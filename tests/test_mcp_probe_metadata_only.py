@@ -223,6 +223,18 @@ def test_metadata_only_rejects_mixed_flags_before_http_client(peer, capsys, opti
     assert peer.http_kwargs == peer.transport_kwargs == peer.requests == peer.tool_calls == []
 
 
+@pytest.mark.parametrize("other_mode", ["metadata_only", "provider_failure_check", "store_check", "browser_check"])
+def test_store_release_check_rejects_other_modes_before_http_client(peer, capsys, other_mode):
+    report = probe.probe_manager_mcp(URL, store_release_check=True, **{other_mode: True})
+    assert report["ok"] is False
+    assert report["diagnostic"] == "invalid_probe_options"
+    assert report["checks"] == {}
+    args = ["mcp-probe", "--url", URL, "--store-release-check", "--" + other_mode.replace("_", "-")]
+    assert cli.main(args) == 1
+    assert json.loads(capsys.readouterr().out) == report
+    assert peer.http_kwargs == peer.transport_kwargs == peer.requests == peer.tool_calls == []
+
+
 @pytest.mark.parametrize("drift", ["schema", "missing", "duplicate", "annotation"])
 def test_metadata_only_rejects_surface_drift_without_tool_calls(peer, capsys, drift):
     if drift == "schema":
@@ -263,17 +275,46 @@ def test_metadata_only_bounds_rpc_and_pagination(peer, stage):
         assert peer.requests.count("tools/list") == 2
 
 
-def test_metadata_only_real_http_transport_never_deletes_or_calls_tools(peer, monkeypatch):
+PRIVATE_STORE_FIXTURE = "synthetic_private_store_order_data"
+
+
+@pytest.mark.parametrize(
+    ("store_ready", "order_payload", "diagnostic", "order_diagnostic"),
+    [
+        (None, None, "ok", None),
+        (True, {"ok": True, "items": [{"customer": PRIVATE_STORE_FIXTURE}]}, "ok", "ok"),
+        (True, {"ok": True, "items": []}, "ok", "store_order_sample_empty"),
+        (
+            True,
+            {"ok": False, "summary": {"error_code": "store_response_schema_invalid"}},
+            "store_response_schema_invalid",
+            "store_response_schema_invalid",
+        ),
+        (
+            True,
+            {"ok": True, "items": [{}, {}]},
+            "store_order_read_unavailable",
+            "store_order_read_unavailable",
+        ),
+        (False, None, "store_connection_unavailable", None),
+    ],
+)
+def test_limited_probe_real_http_transport(
+    peer, monkeypatch, capsys, store_ready, order_payload, diagnostic, order_diagnostic
+):
     from mcp.client.streamable_http import streamable_http_client
 
     requests = []
+    tool_arguments = []
+    metadata_only = store_ready is None
+    peer.allow_tool_calls = not metadata_only
 
     def respond(request):
         body = json.loads(request.content) if request.method == "POST" else None
         requests.append((request.method, body and body["method"]))
         if request.method == "GET":
             return httpx.Response(405)
-        assert request.method == "POST", "metadata-only attempted an HTTP mutation"
+        assert request.method == "POST", "limited probe attempted an HTTP mutation"
         method = body["method"]
         if method == "initialize":
             result = {
@@ -285,9 +326,21 @@ def test_metadata_only_real_http_transport_never_deletes_or_calls_tools(peer, mo
             return httpx.Response(202)
         elif method == "ping":
             result = {}
-        else:
-            assert method == "tools/list"
+        elif method == "tools/list":
             result = types.ListToolsResult(tools=peer.tools).model_dump(mode="json", by_alias=True, exclude_none=True)
+        else:
+            assert method == "tools/call"
+            name, arguments = body["params"]["name"], body["params"]["arguments"]
+            tool_arguments.append((name, arguments))
+            if name == "store_runtime_status":
+                payload = {"ok": store_ready}
+            else:
+                assert name == "store_search"
+                payload = order_payload
+            result = {
+                "structuredContent": {**payload, "private_payload": PRIVATE_STORE_FIXTURE},
+                "content": [{"type": "text", "text": PRIVATE_STORE_FIXTURE}],
+            }
         return httpx.Response(
             200,
             headers={"Mcp-Session-Id": "synthetic-session"},
@@ -300,13 +353,31 @@ def test_metadata_only_real_http_transport_never_deletes_or_calls_tools(peer, mo
         "AsyncClient",
         lambda **kwargs: REAL_HTTP_CLIENT(transport=httpx.MockTransport(respond), trust_env=False, **kwargs),
     )
-    report = probe.probe_manager_mcp(URL, metadata_only=True)
-    assert report["ok"] is True
-    assert [method for verb, method in requests if verb == "POST"] == [
-        "initialize",
-        "notifications/initialized",
-        "ping",
-        "tools/list",
-    ]
+    flag = "--metadata-only" if metadata_only else "--store-release-check"
+    assert cli.main(["mcp-probe", "--url", URL, flag]) == (0 if diagnostic == "ok" else 1)
+    stdout = capsys.readouterr().out
+    assert PRIVATE_STORE_FIXTURE not in stdout
+    report = json.loads(stdout)
+    assert report["ok"] is (diagnostic == "ok")
+    assert report["mode"] == flag[2:].replace("-", "_")
+    assert report["diagnostic"] == diagnostic
+    expected_checks = {"native_ping", "tools_list"}
+    expected_tools = []
+    if not metadata_only:
+        expected_tools.append(("store_runtime_status", {"live": True}))
+        expected_checks.add("store_runtime_status")
+        assert report["checks"]["store_runtime_status"] == {"ok": store_ready}
+    if order_diagnostic:
+        expected_tools.append(("store_search", {"entity": "store_order", "limit": 1}))
+        expected_checks.add("store_order_search")
+        assert report["checks"]["store_order_search"] == {
+            "ok": diagnostic == "ok",
+            "diagnostic": order_diagnostic,
+        }
+    assert set(report["checks"]) == expected_checks
+    assert report["privacy"]["store_order_read_attempted"] is bool(order_diagnostic)
+    handshake = ["initialize", "notifications/initialized", "ping", "tools/list"]
+    assert [method for verb, method in requests if verb == "POST"] == handshake + ["tools/call"] * len(expected_tools)
     assert all(verb in {"POST", "GET"} for verb, _method in requests)
-    assert peer.tool_calls == []
+    assert tool_arguments == expected_tools
+    assert peer.tool_calls == [name for name, _ in expected_tools]

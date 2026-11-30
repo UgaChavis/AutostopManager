@@ -228,6 +228,26 @@ def _store_order_read_check(is_error: bool, payload: dict[str, Any] | None) -> d
     }
 
 
+async def _check_store(session: ClientSession, report: dict[str, Any], *, timeout: float, include_owner: bool) -> str:
+    checks = report["checks"]
+    readiness_tools: list[tuple[str, dict[str, Any]]] = [("store_runtime_status", {"live": True})]
+    if include_owner:
+        readiness_tools.append(("store_owner_capabilities", {"limit": 1}))
+    for name, arguments in readiness_tools:
+        tool_error, payload = await _call(session, name, arguments, timeout=timeout)
+        checks[name] = {"ok": _tool_error_check(tool_error, payload) and (payload or {}).get("ok") is True}
+    if not all(checks[name]["ok"] for name, _ in readiness_tools):
+        return "store_connection_unavailable"
+
+    report["privacy"]["store_order_read_attempted"] = True
+    order_error, order_payload = await _call(
+        session, "store_search", {"entity": "store_order", "limit": 1}, timeout=timeout
+    )
+    order_check = _store_order_read_check(order_error, order_payload)
+    checks["store_order_search"] = order_check
+    return "ok" if order_check["ok"] else str(order_check["diagnostic"])
+
+
 async def async_probe_manager_mcp(
     url: str = DEFAULT_MANAGER_MCP_URL,
     *,
@@ -236,6 +256,7 @@ async def async_probe_manager_mcp(
     store_check: bool = False,
     browser_check: bool = False,
     metadata_only: bool = False,
+    store_release_check: bool = False,
 ) -> dict[str, Any]:
     """Probe native MCP with synthetic requests and an optional bounded Store read.
 
@@ -243,6 +264,7 @@ async def async_probe_manager_mcp(
     statuses and failure classes are retained; input identifiers, response
     bodies, provider URLs, credentials and exception strings are not.
     Metadata-only mode stops after handshake, schema and annotation checks.
+    Store release mode adds a live readiness check and a one-order read.
     """
 
     safe_url = _safe_url(url)
@@ -258,15 +280,18 @@ async def async_probe_manager_mcp(
             "raw_provider_response_retained": False,
             "store_order_read_attempted": False,
         },
-        **({"mode": "metadata_only"} if metadata_only else {}),
     }
-    if metadata_only and (provider_failure_check or store_check or browser_check):
+    limited_probe = metadata_only or store_release_check
+    if limited_probe:
+        report["mode"] = "store_release_check" if store_release_check else "metadata_only"
+    extended_checks = provider_failure_check or store_check or browser_check
+    if (limited_probe and extended_checks) or (metadata_only and store_release_check):
         return {**report, "diagnostic": "invalid_probe_options"}
     if not (0 < timeout <= 90):
         return {**report, "diagnostic": "invalid_timeout"}
 
     transport_timeout = max(timeout, BROWSER_CHECK_TIMEOUT_SECONDS) if browser_check else timeout
-    transport_options = {"terminate_on_close": False} if metadata_only else {}
+    transport_options = {"terminate_on_close": False} if limited_probe else {}
     try:
         async with httpx.AsyncClient(timeout=transport_timeout, follow_redirects=False) as http_client:
             async with streamable_http_client(url, http_client=http_client, **transport_options) as (read, write, _):
@@ -327,6 +352,9 @@ async def async_probe_manager_mcp(
                     if metadata_only:
                         # Keep the original report failed until context cleanup succeeds.
                         return {**report, "ok": True, "diagnostic": "ok"}
+                    if store_release_check:
+                        diagnostic = await _check_store(session, report, timeout=timeout, include_owner=False)
+                        return {**report, "ok": diagnostic == "ok", "diagnostic": diagnostic}
 
                     status_error, status = await _call(
                         session, "catalog_provider_status", {"stage": "catalog_cross"}, timeout=timeout
@@ -424,28 +452,9 @@ async def async_probe_manager_mcp(
                             report["diagnostic"] = "provider_failure" if provider_ok else "tool_invocation_failure"
                             return report
                     if store_check:
-                        for name, arguments in (
-                            ("store_runtime_status", {"live": True}),
-                            ("store_owner_capabilities", {"limit": 1}),
-                        ):
-                            tool_error, payload = await _call(session, name, arguments, timeout=timeout)
-                            report["checks"][name] = {
-                                "ok": _tool_error_check(tool_error, payload) and (payload or {}).get("ok") is True
-                            }
-                        if not all(
-                            report["checks"][name]["ok"]
-                            for name in ("store_runtime_status", "store_owner_capabilities")
-                        ):
-                            report["diagnostic"] = "store_connection_unavailable"
-                            return report
-                        report["privacy"]["store_order_read_attempted"] = True
-                        order_error, order_payload = await _call(
-                            session, "store_search", {"entity": "store_order", "limit": 1}, timeout=timeout
-                        )
-                        order_check = _store_order_read_check(order_error, order_payload)
-                        report["checks"]["store_order_search"] = order_check
-                        if not order_check["ok"]:
-                            report["diagnostic"] = order_check["diagnostic"]
+                        diagnostic = await _check_store(session, report, timeout=timeout, include_owner=True)
+                        if diagnostic != "ok":
+                            report["diagnostic"] = diagnostic
                             return report
                     if browser_check:
                         browser_timeout = max(timeout, BROWSER_CHECK_TIMEOUT_SECONDS)
@@ -492,6 +501,7 @@ def probe_manager_mcp(
     store_check: bool = False,
     browser_check: bool = False,
     metadata_only: bool = False,
+    store_release_check: bool = False,
 ) -> dict[str, Any]:
     """Synchronous CLI entry point for the safe native endpoint probe."""
 
@@ -503,5 +513,6 @@ def probe_manager_mcp(
             store_check=store_check,
             browser_check=browser_check,
             metadata_only=metadata_only,
+            store_release_check=store_release_check,
         )
     )

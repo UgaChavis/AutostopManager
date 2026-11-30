@@ -84,6 +84,11 @@ def build_parser() -> argparse.ArgumentParser:
     probe.add_argument("--provider-failure-check", action="store_true")
     probe.add_argument("--store-check", action="store_true", help="Also verify the direct Manager-to-Store connection")
     probe.add_argument(
+        "--store-release-check",
+        action="store_true",
+        help="Only check native MCP metadata, Store readiness and one bounded order read",
+    )
+    probe.add_argument(
         "--browser-check",
         action="store_true",
         help="Also render one synthetic public page through the attested J1 browser",
@@ -113,6 +118,7 @@ def main(argv: list[str] | None = None) -> int:
             store_check=args.store_check,
             browser_check=args.browser_check,
             metadata_only=args.metadata_only,
+            store_release_check=args.store_release_check,
         )
     else:
         store = StoreState()
