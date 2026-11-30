@@ -58,6 +58,19 @@ def docs(tmp_path, docs_seed):
     return _copy_documents(tmp_path, docs_seed)
 
 
+@pytest.fixture
+def e1_without_e10(docs):
+    navigation = docs / diagnostics.MODULE_DOCUMENTS["E1"]
+    # The tested fragment must be the only source of the E1 -> E10 link.
+    links = "\n".join(
+        f"- [{module}]({Path(diagnostics.MODULE_DOCUMENTS[module]).name})"
+        for module, parent in diagnostics.MODULE_PARENTS.items()
+        if parent == "E1" and module != "E10"
+    )
+    navigation.write_text(f"# E1\n\n{links}\n", encoding="utf-8")
+    return navigation
+
+
 def test_full_document_copies_remain_independent(tmp_path, docs_seed):
     first = _copy_documents(tmp_path / "first", docs_seed)
     second = _copy_documents(tmp_path / "second", docs_seed)
@@ -162,12 +175,8 @@ def test_document_checks_fail_on_broken_instructions(docs, fault):
         "Intro\n[e10]: E10.md\n\n[E10]",
     ],
 )
-def test_document_navigation_requires_a_visible_module_link(docs, literal):
-    navigation = docs / diagnostics.MODULE_DOCUMENTS["E1"]
-    text = navigation.read_text().replace(
-        "[E10 — Б/у, контрактные и восстановленные детали](E10.md)", "E10 — Б/у, контрактные и восстановленные детали"
-    )
-    navigation.write_text(text + "\n" + literal + "\n")
+def test_document_navigation_requires_a_visible_module_link(docs, e1_without_e10, literal):
+    e1_without_e10.write_text(e1_without_e10.read_text() + "\n" + literal + "\n")
 
     report = diagnostics.audit_documentation(docs, check_external_links=False)
 
@@ -195,12 +204,8 @@ def test_document_navigation_requires_a_visible_module_link(docs, literal):
         "Module | Role\n--- | ---\n[E10](E10.md) | Avito",
     ],
 )
-def test_document_navigation_accepts_visible_inline_and_used_reference_links(docs, visible):
-    navigation = docs / diagnostics.MODULE_DOCUMENTS["E1"]
-    text = navigation.read_text().replace(
-        "[E10 — Б/у, контрактные и восстановленные детали](E10.md)", "E10 — Б/у, контрактные и восстановленные детали"
-    )
-    navigation.write_text(text + "\n" + visible + "\n")
+def test_document_navigation_accepts_visible_inline_and_used_reference_links(docs, e1_without_e10, visible):
+    e1_without_e10.write_text(e1_without_e10.read_text() + "\n" + visible + "\n")
 
     assert diagnostics.audit_documentation(docs, check_external_links=False)["ok"]
 
@@ -215,12 +220,8 @@ def test_document_navigation_accepts_visible_inline_and_used_reference_links(doc
         "<!--\n~~~markdown\n-->",
     ],
 )
-def test_document_navigation_survives_literal_markers_and_escaped_code_openings(docs, prefix):
-    navigation = docs / diagnostics.MODULE_DOCUMENTS["E1"]
-    text = navigation.read_text().replace(
-        "[E10 — Б/у, контрактные и восстановленные детали](E10.md)", "E10 — Б/у, контрактные и восстановленные детали"
-    )
-    navigation.write_text(text + "\n" + prefix + "\n[E10](E10.md)\n")
+def test_document_navigation_survives_literal_markers_and_escaped_code_openings(docs, e1_without_e10, prefix):
+    e1_without_e10.write_text(e1_without_e10.read_text() + "\n" + prefix + "\n[E10](E10.md)\n")
 
     assert diagnostics.audit_documentation(docs, check_external_links=False)["ok"]
 
@@ -228,12 +229,10 @@ def test_document_navigation_survives_literal_markers_and_escaped_code_openings(
 @pytest.mark.parametrize(
     "separator", ["\n\n", "\n \t\n", "\r\n\r\n", "\n~~~\nexample\n~~~\n", "\n# Section\n", "\n> Section\n"]
 )
-def test_document_navigation_in_a_separate_paragraph_survives_unmatched_code_markers(docs, separator):
-    navigation = docs / diagnostics.MODULE_DOCUMENTS["E1"]
-    text = navigation.read_text().replace(
-        "[E10 — Б/у, контрактные и восстановленные детали](E10.md)", "E10 — Б/у, контрактные и восстановленные детали"
+def test_document_navigation_in_a_separate_paragraph_survives_unmatched_code_markers(docs, e1_without_e10, separator):
+    e1_without_e10.write_text(
+        e1_without_e10.read_text() + "\n` unmatched" + separator + "[E10](E10.md)" + separator + "trailing `\n"
     )
-    navigation.write_text(text + "\n` unmatched" + separator + "[E10](E10.md)" + separator + "trailing `\n")
 
     assert diagnostics.audit_documentation(docs, check_external_links=False)["ok"]
 
@@ -247,12 +246,8 @@ def test_document_navigation_in_a_separate_paragraph_survives_unmatched_code_mar
         "1. ~~~markdown\n   [E10](E10.md)\n",
     ],
 )
-def test_document_navigation_ignores_code_in_container_fences(docs, container):
-    navigation = docs / diagnostics.MODULE_DOCUMENTS["E1"]
-    text = navigation.read_text().replace(
-        "[E10 — Б/у, контрактные и восстановленные детали](E10.md)", "E10 — Б/у, контрактные и восстановленные детали"
-    )
-    navigation.write_text(text + "\n" + container)
+def test_document_navigation_ignores_code_in_container_fences(docs, e1_without_e10, container):
+    e1_without_e10.write_text(e1_without_e10.read_text() + "\n" + container)
 
     report = diagnostics.audit_documentation(docs, check_external_links=False)
 

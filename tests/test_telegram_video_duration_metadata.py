@@ -325,6 +325,7 @@ def test_fractional_legacy_reply_is_held_and_exact_readback_keeps_original_key(r
 
     verified, reconciled = [], []
     monitor = SimpleNamespace(
+        self_peer_id=900,
         inbox=SimpleNamespace(
             read_job=lambda _key: job,
             read_effect=lambda _key: effect,
@@ -339,7 +340,7 @@ def test_fractional_legacy_reply_is_held_and_exact_readback_keeps_original_key(r
         request.update(message_id=101, effects_reviewed=True)
     result = complete(bridge._handle_job_effect_readback(runtime.client, runtime.config, request, monitor))
     assert result["verified"] and result["receipt_key"] == key
-    assert runtime.reads == [(10, 101)] and reconciled == [10]
+    assert runtime.reads == [(None, 101)] and reconciled == [10]
     assert verified == [{"effect_key": key, "receipt_key": key, "message_id": 101}]
     assert runtime.ledger == {key: before[key] | {"message_id": 101, "readback_verified": True}}
     assert runtime.downloads == runtime.saves == 0

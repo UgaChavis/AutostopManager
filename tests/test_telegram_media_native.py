@@ -101,7 +101,15 @@ def media_case(tmp_path, monkeypatch):
         downloads = 0
         fault = None
         outgoing = None
-        source = tl.Message(id=100, peer_id=tl.PeerUser(42), date=datetime.now(UTC), out=False, message="request")
+
+        def __init__(self):
+            self._self_id = 900
+            self._mb_entity_cache = {}
+            self.source = tl.Message(
+                id=100, peer_id=tl.PeerUser(42), date=datetime.now(UTC), out=False, message="request"
+            )
+            # Match the entity data Telethon attaches to get_messages results.
+            self.source._finish_init(self, {42: tl.User(42, access_hash=1042)}, None)
 
         async def get_messages(self, _entity, *, ids=None, limit=None):
             if isinstance(ids, list):
