@@ -163,12 +163,21 @@ async def bridge_runtime(tmp_path):
 
 
 @asynccontextmanager
-async def worker(runtime, tmp_path, bundle, server):
+async def worker(runtime, tmp_path, bundle, server, *, detached=False):
     server.peer_threads = True
     path = str(tmp_path / "a.sock")
     async with unix_serve(server.handle, path, compression=None):
+        settings = None
+        if detached:
+            settings = {k: v for k, v in server._thread_response(THREAD).items() if k not in {"cwd", "thread"}}
         app = wake.AppServer(
-            wake.WakeConfig(THREAD, app_socket=path, instruction_root=str(bundle), instruction_revision=REVISION)
+            wake.WakeConfig(
+                None if detached else THREAD,
+                app_socket=path,
+                instruction_root=str(bundle),
+                instruction_revision=REVISION,
+                worker_settings=settings,
+            )
         )
         dispatcher = wake.DurableWakeDispatcher(app, os.geteuid(), runtime.jobs)
         dispatcher.start()
@@ -310,15 +319,20 @@ def test_three_clients_run_in_parallel_and_reuse_only_their_own_context(tmp_path
     asyncio.run(scenario())
 
 
-@pytest.mark.parametrize(("kind", "outcome"), [("result", "answered"), ("clarification", "awaiting_client")])
-def test_real_ipc_dispatcher_ack_result_and_exact_coverage(tmp_path, bundle, kind, outcome):
+@pytest.mark.parametrize(
+    ("kind", "outcome", "detached"),
+    [("result", "answered", False), ("clarification", "awaiting_client", False), ("result", "answered", True)],
+)
+def test_real_ipc_dispatcher_ack_result_and_exact_coverage(tmp_path, bundle, kind, outcome, detached):
     async def scenario():
         async with bridge_runtime(tmp_path) as runtime:
             refs = [runtime.monitor.record(runtime.client.inbound(identifier)) for identifier in (100, 101)]
             unrelated = runtime.monitor.record(runtime.client.inbound(110, peer=OTHER))
             server = MockServer(complete=False)
             server.release_start.clear()
-            async with worker(runtime, tmp_path, bundle, server) as dispatcher:
+            if detached:
+                server.archived_threads.add(THREAD)
+            async with worker(runtime, tmp_path, bundle, server, detached=detached) as dispatcher:
                 await until(lambda: server.started.is_set())
                 job = runtime.inbox.active_jobs()[0]
                 assert job["state"] == "start_intent" and job["turn_id"] is None
@@ -364,6 +378,10 @@ def test_real_ipc_dispatcher_ack_result_and_exact_coverage(tmp_path, bundle, kin
                 await model_complete(server, job)
                 await until(lambda: dispatcher.completed == 1)
                 assert runtime.client.sent == 2
+                if detached:
+                    assert all(call.get("params", {}).get("threadId") != THREAD for call in server.calls)
+                    assert THREAD in server.archived_threads
+                    assert job["thread_id"] in server.created_threads
 
     asyncio.run(scenario())
 

@@ -520,16 +520,19 @@ async def _audit_instruction_sources() -> dict[str, Any]:
             }
             app = AppServer(config)
             await app.connect()
-            metadata = await app.request("thread/read", {"threadId": config.thread_id, "includeTurns": False})
-            thread = metadata.get("thread") if isinstance(metadata, dict) else None
-            if (
-                not isinstance(thread, dict)
-                or thread.get("id") != config.thread_id
-                or thread.get("cwd") != config.project_dir
-                or thread.get("turns") not in (None, [])
-            ):
-                raise ValueError("instruction_thread_metadata_invalid")
-            result["metadata"] = {"scope": "configured_bootstrap", "cwd_matches_config": True, "turns_read": 0}
+            if config.thread_id is None:
+                result["metadata"] = {"scope": "configured_worker_settings", "turns_read": 0}
+            else:
+                metadata = await app.request("thread/read", {"threadId": config.thread_id, "includeTurns": False})
+                thread = metadata.get("thread") if isinstance(metadata, dict) else None
+                if (
+                    not isinstance(thread, dict)
+                    or thread.get("id") != config.thread_id
+                    or thread.get("cwd") != config.project_dir
+                    or thread.get("turns") not in (None, [])
+                ):
+                    raise ValueError("instruction_thread_metadata_invalid")
+                result["metadata"] = {"scope": "configured_bootstrap", "cwd_matches_config": True, "turns_read": 0}
             discovery = await app.request(
                 "skills/list", {"cwds": [config.project_dir, bundle.root], "forceReload": False}
             )
