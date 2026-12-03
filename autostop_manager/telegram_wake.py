@@ -41,7 +41,6 @@ SOCKET_PATH = Path("/run/autostop-codex-wake/wake.sock")
 PROJECT_DIR = str(Path("/opt/AutostopManager"))
 APP_SOCKET = str(Path("/root/.codex/app-server-control/app-server-control.sock"))
 VISUALIZATION_ROOT = Path("/root/.codex/visualizations")
-TASK_NAME = "Рабочий Telegram AutoStop"
 WORKER_TASK_NAME = "Рабочий Telegram AutoStop — обработка"
 INSTRUCTION_RELEASE_ROOTS = (Path("/opt/autostop-manager-releases"), Path("/opt/autostop-work-telegram-releases"))
 RECONNECT_DELAYS = (1, 2, 4, 8, 16, 30)
@@ -298,11 +297,12 @@ def rpc_entity(result: Any, key: str) -> dict[str, Any]:
 
 @dataclass(frozen=True)
 class WakeConfig:
-    thread_id: str
+    thread_id: str | None = None
     project_dir: str = PROJECT_DIR
     app_socket: str = APP_SOCKET
     instruction_root: str | None = None
     instruction_revision: str | None = None
+    worker_settings: dict[str, Any] | None = None
 
     @classmethod
     def load(cls, path: Path = CONFIG_PATH) -> WakeConfig:
@@ -311,7 +311,13 @@ class WakeConfig:
         if not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o077:
             raise WakeError("wake_config_permissions")
         result = cls(**json.loads(path.read_text()))
-        UUID(result.thread_id)
+        if result.thread_id is None:
+            if not isinstance(result.worker_settings, dict):
+                raise WakeError("wake_worker_settings_unavailable")
+        else:
+            UUID(result.thread_id)
+            if result.worker_settings is not None:
+                raise WakeError("wake_worker_settings_invalid")
         if (result.project_dir, result.app_socket) != (PROJECT_DIR, APP_SOCKET):
             raise WakeError("wake_config_target_invalid")
         if (result.instruction_root is None) != (result.instruction_revision is None):
@@ -415,7 +421,7 @@ class AppServer:
         self.client_peer = False
         self.peer_unavailable: str | None = None
         self.thread_archive_sequence = 0
-        self.resumed_settings: dict[str, Any] = {}
+        self.resumed_settings = dict(config.worker_settings or {})
         self.resume_overrides: dict[str, Any] = {}
         self.expected_resume_settings: dict[str, Any] | None = None
         self.cleanup_tasks: set[asyncio.Future[Any]] = set()
@@ -608,6 +614,8 @@ class AppServer:
         server_name: str = "autostopmanager",
     ) -> dict[str, Any]:
         """Read this thread's MCP schema; no reload, turn or private data output."""
+        if self.config.thread_id is None:
+            raise WakeError("codex_thread_required")
         schemas: dict[str, Any] = {}
         connected: bool | None = None
         tools_error = False
@@ -885,6 +893,8 @@ class AppServer:
                 self.events.put_nowait({"method": "connection_lost", "generation": generation})
 
     async def resume(self, *, allow_active: bool = False) -> str:
+        if self.config.thread_id is None:
+            raise WakeError("codex_thread_required")
         params = {
             **self.resume_overrides,
             "threadId": self.config.thread_id,
@@ -937,7 +947,21 @@ class AppServer:
             raise WakeError("codex_thread_system_error")
         if not allow_active and status["type"] != "idle":
             raise WakeError("codex_thread_busy")
-        model = result.get("model") if isinstance(result, dict) else None
+        self._record_worker_settings(result, thread)
+        if self.expected_resume_settings is not None and any(
+            self.resumed_settings.get(key) != value
+            for key, value in self.expected_resume_settings.items()
+            if key != "collaborationMode"
+        ):
+            raise WakeError("wake_worker_settings_mismatch")
+        self.worker_archived = False
+        self.peer_unavailable = None
+        if recovered_archive_token is not None and self._rpc_error_token is recovered_archive_token:
+            self._clear_rpc_rejection()
+        return str(status["type"])
+
+    def _record_worker_settings(self, result: dict[str, Any], thread: dict[str, Any]) -> None:
+        model = result.get("model")
         self.resumed_model = model if isinstance(model, str) and model else None
         self.resumed_settings = {
             key: result.get(key)
@@ -956,21 +980,10 @@ class AppServer:
         }
         self.resumed_settings["runtimeWorkspaceRoots"] = _execution_workspace_roots(
             self.resumed_settings["runtimeWorkspaceRoots"],
-            thread_id=self.config.thread_id,
+            thread_id=thread["id"],
             session_id=thread.get("sessionId"),
         )
-        if self.expected_resume_settings is not None and any(
-            self.resumed_settings.get(key) != value
-            for key, value in self.expected_resume_settings.items()
-            if key != "collaborationMode"
-        ):
-            raise WakeError("wake_worker_settings_mismatch")
         self.collaboration_mode = result.get("collaborationMode")
-        self.worker_archived = False
-        self.peer_unavailable = None
-        if recovered_archive_token is not None and self._rpc_error_token is recovered_archive_token:
-            self._clear_rpc_rejection()
-        return str(status["type"])
 
     def peer_start_params(self, *, instruction_config: dict[str, Any] | None = None) -> dict[str, Any]:
         """Copy execution settings, never messages, items or an old rollout path."""
@@ -1099,7 +1112,10 @@ class AppServer:
             try:
                 async with asyncio.timeout(CONNECT_TIMEOUT):
                     await self.connect()
-                    await self.resume(allow_active=True)
+                    if self.config.thread_id is not None:
+                        await self.resume(allow_active=True)
+                    else:
+                        self.peer_start_params()
                 if self.pausing or self.blocked:
                     return
                 self.recovery_error = None
@@ -1265,6 +1281,8 @@ class AppServer:
         execution: ExitStack | None = None,
     ) -> int:
         turn_thread_id = self.config.thread_id
+        if turn_thread_id is None:
+            raise WakeError("codex_thread_required")
         while True:
             await self.ensure_ready()
             try:
@@ -2019,7 +2037,7 @@ class DurableWakeDispatcher:
         deadline = asyncio.get_running_loop().time() + CONNECT_TIMEOUT
         await self._retire_peer(deadline)
         await _cancel_task_until(self.lifecycle_monitor, deadline, self.cleanup_tasks)
-        config = replace(self.bootstrap_app.config, thread_id=thread_id)
+        config = replace(self.bootstrap_app.config, thread_id=thread_id, worker_settings=None)
         if bundle is not None:
             config = replace(config, instruction_root=bundle.root, instruction_revision=bundle.revision)
         app = AppServer(
@@ -2238,7 +2256,10 @@ class DurableWakeDispatcher:
         if self.bootstrap_checked:
             return
         await self.bootstrap_app.ensure_ready()
-        if await self.bootstrap_app.resume(allow_active=True) != "idle":
+        if (
+            self.bootstrap_app.config.thread_id is not None
+            and await self.bootstrap_app.resume(allow_active=True) != "idle"
+        ):
             raise WakeError("wake_legacy_execution_requires_review")
         self.bootstrap_checked = True
 
@@ -3116,7 +3137,8 @@ class DurableWakeDispatcher:
                     async with asyncio.timeout(FAILED_RECOVERY_TIMEOUT):
                         if not self.app.connected:
                             await self.app.connect()
-                        await self.app.resume()
+                        if self.app.config.thread_id is not None:
+                            await self.app.resume()
                         exact = self.app.active_turn or (self.app.failed_turn.turn_id if self.app.failed_turn else None)
                         if exact is not None and await self.app._turn_metadata(exact) not in {
                             "completed",
@@ -3334,7 +3356,7 @@ def _write_wake_config(config: WakeConfig, expected_sha256: str) -> None:
         fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         try:
             with os.fdopen(fd, "w") as target:
-                json.dump(asdict(config), target)
+                json.dump({key: value for key, value in asdict(config).items() if value is not None}, target)
                 target.write("\n")
                 target.flush()
                 os.fsync(target.fileno())
@@ -3354,11 +3376,12 @@ async def setup_task(
     instruction_root: str | None = None,
     instruction_revision: str | None = None,
     expected_config_sha256: str | None = None,
+    detach_worker: bool = False,
 ) -> dict[str, Any]:
     if not probe and os.geteuid() != 0:
         raise WakeError("wake_setup_denied")
     pin_args = (instruction_root, instruction_revision, expected_config_sha256)
-    if any(value is not None for value in pin_args):
+    if detach_worker or any(value is not None for value in pin_args):
         if probe or not all(pin_args):
             raise WakeError("wake_instruction_arguments_required")
         assert instruction_root is not None and instruction_revision is not None and expected_config_sha256 is not None
@@ -3367,7 +3390,19 @@ async def setup_task(
         owner.acquire()
         try:
             config = WakeConfig.load(CONFIG_PATH)
+            if hashlib.sha256(CONFIG_PATH.read_bytes()).hexdigest() != expected_config_sha256:
+                raise WakeError("wake_config_changed")
             validate_instruction_bundle(instruction_root, instruction_revision)
+            if detach_worker and config.thread_id is not None:
+                app = AppServer(config)
+                try:
+                    async with asyncio.timeout(CONNECT_TIMEOUT):
+                        await app.connect()
+                        await app.resume()
+                        app.peer_start_params()
+                    config = replace(config, thread_id=None, worker_settings=app.resumed_settings)
+                finally:
+                    await app.close()
             config = replace(config, instruction_root=instruction_root, instruction_revision=instruction_revision)
             _write_wake_config(config, expected_config_sha256)
         finally:
@@ -3376,21 +3411,23 @@ async def setup_task(
     if not probe and CONFIG_PATH.exists():
         WakeConfig.load()
         return {"ok": True, "existing": True}
-    app = AppServer(WakeConfig(thread_id=""))
+    app = AppServer(WakeConfig())
     try:
-        await app.connect()
-        params: dict[str, Any] = {"cwd": PROJECT_DIR, "ephemeral": False}
+        async with asyncio.timeout(CONNECT_TIMEOUT):
+            await app.connect()
+            params: dict[str, Any] = {"cwd": PROJECT_DIR, "ephemeral": not probe}
+            if probe:
+                params["sandbox"] = "read-only"
+                params["approvalPolicy"] = "never"
+                params["developerInstructions"] = (
+                    "Технический тест транспорта. Не вызывай инструменты и не читай файлы. Ответь только WAKE_PROBE_OK."
+                )
+            result = await app.request("thread/start", params)
+        thread = rpc_entity(result, "thread")
+        ident = thread["id"]
         if probe:
-            params["sandbox"] = "read-only"
-            params["approvalPolicy"] = "never"
-            params["developerInstructions"] = (
-                "Технический тест транспорта. Не вызывай инструменты и не читай файлы. Ответь только WAKE_PROBE_OK."
-            )
-        result = await app.request("thread/start", params)
-        ident = result["thread"]["id"]
-        app.config = WakeConfig(thread_id=ident)
-        await app.request("thread/name/set", {"threadId": ident, "name": "AutoStop wake probe" if probe else TASK_NAME})
-        if probe:
+            app.config = replace(app.config, thread_id=ident)
+            await app.request("thread/name/set", {"threadId": ident, "name": "AutoStop wake probe"})
             await asyncio.wait_for(app.run_turn("Ответь только WAKE_PROBE_OK."), 180)
             result = await app.request("thread/read", {"threadId": ident, "includeTurns": True})
             turns = result["thread"].get("turns", [])
@@ -3407,9 +3444,14 @@ async def setup_task(
                 "instruction_protocol_sha256": hashlib.sha256(job_instruction_template().encode()).hexdigest(),
                 "instruction_delivery_state": "not_prepared",
             }
+        if thread.get("ephemeral") is not True or thread.get("cwd") != PROJECT_DIR:
+            raise WakeError("codex_thread_target_invalid")
+        app._record_worker_settings(result, thread)
+        app.peer_start_params()
+        config = replace(app.config, worker_settings=app.resumed_settings)
         fd = os.open(CONFIG_PATH, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         with os.fdopen(fd, "w") as target:
-            json.dump(asdict(app.config), target)
+            json.dump(asdict(config), target)
             target.write("\n")
         return {"ok": True, "created": True}
     finally:
@@ -3500,8 +3542,13 @@ def main() -> int:
     parser.add_argument("--instruction-root")
     parser.add_argument("--instruction-revision")
     parser.add_argument("--worker-thread-id")
+    parser.add_argument(
+        "--detach-worker", action="store_true", help="convert the stopped Wake to stored worker settings"
+    )
 
     args = parser.parse_args()
+    if args.detach_worker and args.command != "setup":
+        parser.error("--detach-worker requires setup")
     try:
         if args.command == "daemon":
             asyncio.run(daemon())
@@ -3527,6 +3574,7 @@ def main() -> int:
                     instruction_root=args.instruction_root,
                     instruction_revision=args.instruction_revision,
                     expected_config_sha256=args.expected_config_sha256,
+                    detach_worker=args.detach_worker,
                 )
             )
         else:

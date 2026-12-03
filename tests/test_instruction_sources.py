@@ -117,6 +117,15 @@ def runtime(tmp_path, monkeypatch):
     return state
 
 
+def test_source_check_without_a_service_thread(runtime):
+    runtime.config.thread_id = None
+    result = diagnostics.audit_instruction_sources()
+
+    assert result["ok"] is True
+    assert result["metadata"] == {"scope": "configured_worker_settings", "turns_read": 0}
+    assert [method for method, _ in runtime.calls] == ["wake/status", "connect", "skills/list", "config/read", "close"]
+
+
 def test_source_check_reads_only_metadata_and_preserves_raw_discovery_limits(runtime):
     for name in ("manage-autostop-client", "manage-owner-telegram"):
         (runtime.stale / f".agents/skills/{name}/SKILL.md").write_text("Old project policy.\n")

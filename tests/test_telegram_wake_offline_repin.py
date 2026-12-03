@@ -69,6 +69,68 @@ def test_offline_repin_preserves_worker_and_uses_atomic_compare_and_swap(pinned_
     asyncio.run(scenario())
 
 
+def test_detach_worker_captures_settings_once_and_repins_without_connecting(pinned_setup, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    config_path, old, new = pinned_setup
+    settings = {
+        "model": "test-model",
+        "modelProvider": "test-provider",
+        "serviceTier": None,
+        "reasoningEffort": "ultra",
+        "approvalPolicy": "never",
+        "approvalsReviewer": "user",
+        "sandbox": {"type": "dangerFullAccess"},
+        "activePermissionProfile": {"id": ":danger-full-access", "extends": None},
+        "runtimeWorkspaceRoots": [wake.PROJECT_DIR],
+        "collaborationMode": {"mode": "default", "settings": {"model": "test-model"}},
+    }
+    connect = AsyncMock()
+    request = AsyncMock(
+        return_value={
+            **settings,
+            "thread": {"id": THREAD, "cwd": wake.PROJECT_DIR, "status": {"type": "idle"}},
+        }
+    )
+    monkeypatch.setattr(wake.AppServer, "connect", connect)
+    monkeypatch.setattr(wake.AppServer, "request", request)
+
+    async def scenario():
+        original = config_path.read_bytes()
+        with pytest.raises(wake.WakeError, match="wake_config_changed"):
+            await wake.setup_task(
+                instruction_root=str(new),
+                instruction_revision="b" * 40,
+                expected_config_sha256="0" * 64,
+                detach_worker=True,
+            )
+        connect.assert_not_awaited()
+        assert config_path.read_bytes() == original
+        await wake.setup_task(
+            instruction_root=str(new),
+            instruction_revision="b" * 40,
+            expected_config_sha256=hashlib.sha256(original).hexdigest(),
+            detach_worker=True,
+        )
+        detached = wake.WakeConfig.load(config_path)
+        assert detached.thread_id is None and detached.worker_settings == settings
+        assert detached.instruction_root == str(new)
+        assert THREAD not in config_path.read_text()
+        connect.assert_awaited_once()
+        request.assert_awaited_once_with(
+            "thread/resume", {"threadId": THREAD, "cwd": wake.PROJECT_DIR, "excludeTurns": True}
+        )
+        await wake.setup_task(
+            instruction_root=str(old),
+            instruction_revision="a" * 40,
+            expected_config_sha256=hashlib.sha256(config_path.read_bytes()).hexdigest(),
+        )
+        assert wake.WakeConfig.load(config_path).worker_settings == settings
+        connect.assert_awaited_once()
+
+    asyncio.run(scenario())
+
+
 def test_offline_repin_refuses_running_daemon_or_invalid_bundle(pinned_setup):
     config_path, _old, new = pinned_setup
     original = config_path.read_bytes()
