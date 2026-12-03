@@ -433,6 +433,9 @@ _BOOTSTRAP_ERROR_ITEM_FIELDS = frozenset({"error_at", "error_code", "part_id", "
 _CHANGED_ORDER_FIELDS = frozenset({"entity_id", "order_number", "status", "items"})
 _CHANGED_ORDER_ITEM_FIELDS = frozenset({"item_id", "source", "part_id", "sku", "name", "qty"})
 _SEARCH_SUMMARY_FIELDS = frozenset({"entity", "matches"})
+_ARMTEK_SEARCH_STATUSES = frozenset(
+    {"returned", "no_offers", "disabled", "invalid_query", "skipped_by_limit", "truncated", "unavailable"}
+)
 _ENTITY_CONTEXT_SUMMARY_FIELDS = frozenset({"entity", "entity_id", "detail"})
 _ACTION_SUMMARY_FIELDS = frozenset({"operation", "mode", "target_id", "changed", "result"})
 _ACTION_CHANGE_FIELDS = frozenset({"field", "before", "after"})
@@ -1804,6 +1807,28 @@ def _validate_action_payload(payload: dict[str, Any], operation: str) -> None:
         _require_allowed_keys(effect, allowed, path=f"meta.effects[{index}]")
 
 
+def _validate_search_payload(payload: dict[str, Any], expected_entity: str | None) -> None:
+    summary = payload["summary"]
+    allowed_fields = _SEARCH_SUMMARY_FIELDS
+    if expected_entity == "store_sourcing_offer":
+        allowed_fields = allowed_fields | {"armtek_status"}
+    _require_allowed_keys(summary, allowed_fields, path="summary")
+    if summary.get("entity") not in (None, "", expected_entity):
+        raise ValueError("Store search response entity mismatch")
+    items = payload.get("items") or []
+    if "armtek_status" in summary:
+        armtek_status = summary["armtek_status"]
+        if not isinstance(armtek_status, str) or armtek_status not in _ARMTEK_SEARCH_STATUSES:
+            raise ValueError("Store search returned an invalid ARMTEK status")
+        has_armtek_offer = any(item.get("provider") == "armtek" for item in items)
+        if (armtek_status == "returned") != has_armtek_offer:
+            raise ValueError("Store ARMTEK status does not match the sourcing items")
+    for index, item in enumerate(items):
+        _validate_entity_projection(item, expected_entity=expected_entity, path=f"items[{index}]")
+    if payload.get("changes"):
+        raise ValueError("Store search cannot contain change payloads")
+
+
 def _validate_contract_payload(
     payload: dict[str, Any],
     *,
@@ -1844,17 +1869,7 @@ def _validate_contract_payload(
                 _validate_digest_projection(item, path=f"{collection_name}[{index}]")
         return
     if response_contract == "search":
-        _require_allowed_keys(payload["summary"], _SEARCH_SUMMARY_FIELDS, path="summary")
-        if payload["summary"].get("entity") not in (None, "", expected_entity):
-            raise ValueError("Store search response entity mismatch")
-        for index, item in enumerate(payload.get("items") or []):
-            _validate_entity_projection(
-                item,
-                expected_entity=expected_entity,
-                path=f"items[{index}]",
-            )
-        if payload.get("changes"):
-            raise ValueError("Store search cannot contain change payloads")
+        _validate_search_payload(payload, expected_entity)
         return
     if response_contract == "entity":
         _require_allowed_keys(payload["summary"], _ENTITY_CONTEXT_SUMMARY_FIELDS, path="summary")

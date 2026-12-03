@@ -27,7 +27,7 @@ Defaults: `{"cursor":null,"filters":null,"limit":25,"query":""}`.
 - entity is one of store_part/store_order/store_quote_request/store_batch/store_warehouse_operation/store_marketplace_listing/store_state/store_sourcing_offer.
 - Use the live Store response for offer/stock/order claims; this operation makes no reservation, order or payment.
 - Для точного поиска ARMTEK используй store_sourcing_offer, артикул в query, бренд в filters.armtek_brand и требуемое количество в filters.required_qty.
-- ARMTEK проверяет одну единицу при опущенном required_qty. Для сравнения поставщиков используй limit>1: локальное совпадение может завершить одиночный поиск до вызова поставщиков.
-- Проверяй provider=armtek, закупочную цену, количество, срок и предупреждения о неполной выдаче.
+- ARMTEK проверяет одну единицу при опущенном required_qty. Используй limit>=4, чтобы оставить ему место в общей выдаче.
+- Проверяй summary.armtek_status и предложение provider=armtek. Значения статусов описаны в [справочнике ARMTEK](../references/armtek.md).
 
 Подробный контракт: [справочник](../references/store-api.md).

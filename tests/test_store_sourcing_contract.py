@@ -69,7 +69,7 @@ def test_armtek_offer_uses_existing_sourcing_contract(monkeypatch):
         "fitment_confidence": "UNVERIFIED",
     }
     payload = _envelope(
-        summary={"entity": "store_sourcing_offer", "matches": 1},
+        summary={"entity": "store_sourcing_offer", "matches": 1, "armtek_status": "returned"},
         items=[offer],
         next_cursor=None,
     )
@@ -88,6 +88,33 @@ def test_armtek_offer_uses_existing_sourcing_contract(monkeypatch):
     )
     assert result["ok"] is True
     assert result["items"] == [offer]
+    assert result["summary"]["armtek_status"] == "returned"
+
+
+@pytest.mark.parametrize(
+    "status",
+    ["no_offers", "disabled", "invalid_query", "skipped_by_limit", "truncated", "unavailable"],
+)
+def test_sourcing_exposes_the_reason_an_armtek_offer_is_missing(monkeypatch, status):
+    payload = _envelope(summary={"entity": "store_sourcing_offer", "matches": 0, "armtek_status": status})
+    monkeypatch.setattr(store_api_module, "urlopen", lambda *a, **kw: _Response(payload))
+    result = _client(quote_token="synthetic-quote-secret").search(
+        entity="store_sourcing_offer", query_text="TEST-PART", filters={"armtek_brand": "DEMO"}
+    )
+    assert result["ok"] is True
+    assert result["summary"]["armtek_status"] == status
+
+
+@pytest.mark.parametrize(
+    ("entity", "status"),
+    [("store_sourcing_offer", "returned"), ("store_sourcing_offer", []), ("store_order", "disabled")],
+)
+def test_sourcing_rejects_inconsistent_or_misplaced_armtek_status(monkeypatch, entity, status):
+    payload = _envelope(summary={"entity": entity, "matches": 0, "armtek_status": status})
+    monkeypatch.setattr(store_api_module, "urlopen", lambda *a, **kw: _Response(payload))
+    result = _client(quote_token="synthetic-quote-secret").search(entity=entity, query_text="TEST-PART")
+    assert result["ok"] is False
+    assert result["summary"]["error_code"] == "store_response_schema_invalid"
 
 
 @pytest.mark.parametrize("warning", sorted(store_api_module._SOURCING_WARNING_VALUES))
