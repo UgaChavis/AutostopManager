@@ -29,6 +29,9 @@ from autostop_manager.store_change_feed_contract import (
 
 
 STORE_AGENT_FORMAT = "store_agent_v1"
+_ARMTEK_DELIVERY_DATE_FIELDS = ("estimated_delivery_at", "guaranteed_delivery_at")
+_ARMTEK_TERMS_FIELDS = frozenset((*_ARMTEK_DELIVERY_DATE_FIELDS, "delivery_probability_percent"))
+_ARMTEK_PERCENT_PATTERN = re.compile(r"(?:[0-9]{1,2}(?:\.[0-9]{1,6})?|100(?:\.0{1,6})?)\Z")
 STORE_ENTITIES = frozenset(
     {
         "store_part",
@@ -175,6 +178,7 @@ _ENTITY_SUMMARY_FIELDS: dict[str, frozenset[str]] = {
             "price_basis",
             "fitment_confidence",
             "public_url",
+            *_ARMTEK_TERMS_FIELDS,
         }
     ),
     "store_batch": frozenset(
@@ -434,7 +438,7 @@ _CHANGED_ORDER_FIELDS = frozenset({"entity_id", "order_number", "status", "items
 _CHANGED_ORDER_ITEM_FIELDS = frozenset({"item_id", "source", "part_id", "sku", "name", "qty"})
 _SEARCH_SUMMARY_FIELDS = frozenset({"entity", "matches"})
 _ARMTEK_SEARCH_STATUSES = frozenset(
-    {"returned", "no_offers", "disabled", "invalid_query", "skipped_by_limit", "truncated", "unavailable"}
+    {"returned", "no_offers", "partial", "disabled", "invalid_query", "skipped_by_limit", "truncated", "unavailable"}
 )
 _ENTITY_CONTEXT_SUMMARY_FIELDS = frozenset({"entity", "entity_id", "detail"})
 _ACTION_SUMMARY_FIELDS = frozenset({"operation", "mode", "target_id", "changed", "result"})
@@ -557,6 +561,9 @@ _SOURCING_WARNING_VALUES = frozenset(
         "sourcing_provider_deadline_exceeded",
         "sourcing_provider_capacity_exhausted",
         "sourcing_provider_unavailable",
+        "armtek_stock_quantity_unverified",
+        "armtek_provider_warning",
+        "armtek_rate_limited",
     }
 )
 _WARNING_VALUES = _SOURCING_WARNING_VALUES | frozenset(
@@ -1424,6 +1431,8 @@ def _validate_quote_vin_photo(photo: Any, *, path: str) -> None:
 
 
 def _validate_entity_scalar_types(item: dict[str, Any], *, path: str) -> None:
+    if _ARMTEK_TERMS_FIELDS.intersection(item):
+        _validate_armtek_terms(item, path=path)
     if "has_estimate_draft" in item and not isinstance(item["has_estimate_draft"], bool):
         raise ValueError(f"{path}.has_estimate_draft must be boolean")
     if "payment_status" in item and item["payment_status"] not in ("PAYMENT_REQUIRED", "PAID"):
@@ -1805,6 +1814,24 @@ def _validate_action_payload(payload: dict[str, Any], operation: str) -> None:
         if allowed is None:
             raise ValueError("Store action returned a non-allowlisted external effect")
         _require_allowed_keys(effect, allowed, path=f"meta.effects[{index}]")
+
+
+def _validate_armtek_terms(item: dict[str, Any], *, path: str) -> None:
+    if item.get("provider") != "armtek":
+        raise ValueError(f"{path} delivery terms require provider=armtek")
+    for field in _ARMTEK_DELIVERY_DATE_FIELDS:
+        value = item.get(field)
+        if value is None:
+            continue
+        if not isinstance(value, str) or len(value) > 35 or "T" not in value:
+            raise ValueError(f"{path}.{field} must be an ISO datetime or null")
+        if datetime.fromisoformat(value).utcoffset() is None:
+            raise ValueError(f"{path}.{field} must include a timezone")
+    probability = item.get("delivery_probability_percent")
+    if probability is not None and (
+        not isinstance(probability, str) or _ARMTEK_PERCENT_PATTERN.fullmatch(probability) is None
+    ):
+        raise ValueError(f"{path}.delivery_probability_percent is invalid")
 
 
 def _validate_search_payload(payload: dict[str, Any], expected_entity: str | None) -> None:

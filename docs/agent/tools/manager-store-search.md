@@ -28,6 +28,6 @@ Defaults: `{"cursor":null,"filters":null,"limit":25,"query":""}`.
 - Use the live Store response for offer/stock/order claims; this operation makes no reservation, order or payment.
 - Для точного поиска ARMTEK используй store_sourcing_offer, артикул в query, бренд в filters.armtek_brand и требуемое количество в filters.required_qty.
 - ARMTEK проверяет одну единицу при опущенном required_qty. Используй limit>=4, чтобы оставить ему место в общей выдаче.
-- Проверяй summary.armtek_status и предложение provider=armtek. Значения статусов описаны в [справочнике ARMTEK](../references/armtek.md).
+- Проверяй summary.armtek_status, warnings и provider=armtek. Для срока различай estimated_delivery_at и guaranteed_delivery_at. Учитывай delivery_probability_percent. Значения описаны в [справочнике ARMTEK](../references/armtek.md).
 
 Подробный контракт: [справочник](../references/store-api.md).

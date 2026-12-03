@@ -28,6 +28,8 @@ def test_store_reference_action_list_matches_manager_consumer():
         ["sourcing_provider_deadline_exceeded"],
         ["sourcing_provider_capacity_exhausted"],
         ["sourcing_provider_unavailable"],
+        ["armtek_stock_quantity_unverified", "armtek_provider_warning"],
+        ["armtek_rate_limited"],
     ],
 )
 def test_sourcing_search_preserves_partial_warnings_and_old_producer(monkeypatch, warnings):
@@ -65,6 +67,9 @@ def test_armtek_offer_uses_existing_sourcing_contract(monkeypatch):
         "purchase_price": 123.45,
         "available_qty": 4,
         "lead_time_days": 2,
+        "estimated_delivery_at": "2026-12-05T12:00:00+07:00",
+        "guaranteed_delivery_at": "2026-12-06T16:00:00+07:00",
+        "delivery_probability_percent": "96.50",
         "price_basis": "CONFIRMED_PURCHASE",
         "fitment_confidence": "UNVERIFIED",
     }
@@ -93,7 +98,7 @@ def test_armtek_offer_uses_existing_sourcing_contract(monkeypatch):
 
 @pytest.mark.parametrize(
     "status",
-    ["no_offers", "disabled", "invalid_query", "skipped_by_limit", "truncated", "unavailable"],
+    ["no_offers", "partial", "disabled", "invalid_query", "skipped_by_limit", "truncated", "unavailable"],
 )
 def test_sourcing_exposes_the_reason_an_armtek_offer_is_missing(monkeypatch, status):
     payload = _envelope(summary={"entity": "store_sourcing_offer", "matches": 0, "armtek_status": status})
@@ -103,6 +108,33 @@ def test_sourcing_exposes_the_reason_an_armtek_offer_is_missing(monkeypatch, sta
     )
     assert result["ok"] is True
     assert result["summary"]["armtek_status"] == status
+
+
+@pytest.mark.parametrize(
+    ("provider", "terms", "valid"),
+    [
+        ("armtek", {}, True),
+        ("armtek", {"estimated_delivery_at": None, "guaranteed_delivery_at": "2026-12-05T12:00:00+07:00"}, True),
+        ("armtek", {"guaranteed_delivery_at": "2026-12-05T12:00:00"}, False),
+        ("armtek", {"estimated_delivery_at": "2026-02-30T12:00:00+07:00"}, False),
+        ("armtek", {"delivery_probability_percent": "100.001"}, False),
+        ("armtek", {"delivery_probability_percent": 99}, False),
+        ("armtek", {"delivery_probability_percent": None}, True),
+        ("berg", {"estimated_delivery_at": "2026-12-05T12:00:00+07:00"}, False),
+    ],
+)
+def test_armtek_terms_remain_private_to_the_provider_projection(monkeypatch, provider, terms, valid):
+    payload = _envelope(
+        summary={"entity": "store_sourcing_offer", "matches": 1},
+        items=[{"entity": "store_sourcing_offer", "id": "synthetic", "provider": provider, **terms}],
+    )
+    monkeypatch.setattr(store_api_module, "urlopen", lambda *a, **kw: _Response(payload))
+    result = _client(quote_token="synthetic-quote-secret").search(entity="store_sourcing_offer", query_text="TEST-PART")
+    assert result["ok"] is valid
+    if valid:
+        assert result["items"] == payload["items"]
+    else:
+        assert result["summary"]["error_code"] == "store_response_schema_invalid"
 
 
 @pytest.mark.parametrize(
