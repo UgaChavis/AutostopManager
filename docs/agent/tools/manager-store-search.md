@@ -13,7 +13,7 @@ Defaults: `{"cursor":null,"filters":null,"limit":25,"query":""}`.
 
 Синтетический вход (форма, не утверждение о реальном автомобиле/артикуле):
 ```json
-{"entity":"store_part","limit":5,"query":"DEMO деталь"}
+{"entity":"store_sourcing_offer","filters":{"armtek_brand":"DEMO","required_qty":2},"limit":8,"query":"DEMO-123"}
 ```
 Вход, отклоняемый схемой до исполнения инструмента:
 ```json
@@ -26,5 +26,8 @@ Defaults: `{"cursor":null,"filters":null,"limit":25,"query":""}`.
 - Private Store read; do not send returned business data to public web or persist it in the general source registry.
 - entity is one of store_part/store_order/store_quote_request/store_batch/store_warehouse_operation/store_marketplace_listing/store_state/store_sourcing_offer.
 - Use the live Store response for offer/stock/order claims; this operation makes no reservation, order or payment.
+- Для точного поиска ARMTEK используй store_sourcing_offer, артикул в query, бренд в filters.armtek_brand и требуемое количество в filters.required_qty.
+- ARMTEK проверяет одну единицу при опущенном required_qty. Для сравнения поставщиков используй limit>1: локальное совпадение может завершить одиночный поиск до вызова поставщиков.
+- Проверяй provider=armtek, закупочную цену, количество, срок и предупреждения о неполной выдаче.
 
 Подробный контракт: [справочник](../references/store-api.md).

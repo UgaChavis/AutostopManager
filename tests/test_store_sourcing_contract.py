@@ -1,7 +1,9 @@
 """Preserve partial supplier-read evidence while accepting the prior producer."""
 
+import json
 import re
 from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
@@ -49,6 +51,43 @@ def test_sourcing_search_preserves_partial_warnings_and_old_producer(monkeypatch
     assert result["warnings"] == warnings
     assert result["items"][0]["fitment_confidence"] == "UNVERIFIED"
     assert "synthetic-quote-secret" not in str(result)
+
+
+def test_armtek_offer_uses_existing_sourcing_contract(monkeypatch):
+    filters = {"armtek_brand": "DEMO", "required_qty": 2}
+    offer = {
+        "entity": "store_sourcing_offer",
+        "id": "armtek-demo",
+        "provider": "armtek",
+        "source_ref": "opaque-armtek-reference",
+        "article": "DEMO-123",
+        "brand": "DEMO",
+        "purchase_price": 123.45,
+        "available_qty": 4,
+        "lead_time_days": 2,
+        "price_basis": "CONFIRMED_PURCHASE",
+        "fitment_confidence": "UNVERIFIED",
+    }
+    payload = _envelope(
+        summary={"entity": "store_sourcing_offer", "matches": 1},
+        items=[offer],
+        next_cursor=None,
+    )
+
+    def fake_open(request, **kwargs):
+        query = parse_qs(urlsplit(request.full_url).query)
+        assert query["entity"] == ["store_sourcing_offer"]
+        assert query["query"] == ["DEMO-123"]
+        assert json.loads(query["filters"][0]) == filters
+        assert request.get_header("Authorization") == "Bearer synthetic-quote-secret"
+        return _Response(payload)
+
+    monkeypatch.setattr(store_api_module, "urlopen", fake_open)
+    result = _client(quote_token="synthetic-quote-secret").search(
+        entity="store_sourcing_offer", query_text="DEMO-123", filters=filters, limit=8
+    )
+    assert result["ok"] is True
+    assert result["items"] == [offer]
 
 
 @pytest.mark.parametrize("warning", sorted(store_api_module._SOURCING_WARNING_VALUES))
