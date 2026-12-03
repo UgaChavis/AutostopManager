@@ -27,5 +27,6 @@ Defaults: `{"consent_context_hash":"","correlation_id":"","coverage":null,"custo
 
 - Назначение и полномочия определяет профильный контур; automotive smoke не выполняет записи.
 - Наличие в общем native inventory не разрешает business action или чтение клиента.
+- Для отдельного dry_run и последующего apply используй разные idempotency_key по [F4](../modules/F4.md).
 
 Подробный контракт: [справочник](../references/manager-runtime.md).

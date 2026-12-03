@@ -217,6 +217,33 @@ def _published(conductor: StoreQuoteConductor) -> dict:
     return result
 
 
+def test_conductor_uses_separate_keys_for_preview_and_apply(tmp_path):
+    conductor, gateway, _store = _conductor(tmp_path)
+    drafted = _draft_saved(conductor)
+    request = {
+        "operation": "publish",
+        "quote_request_id": "quote-1",
+        "run_id": drafted["run_id"],
+        "expected_state_version": drafted["summary"]["state_version"],
+        "expected_revision": "revision-2",
+        "correlation_id": "quote-correlation-001",
+        "customer_response": "client-visible response",
+    }
+
+    preview = conductor.execute(**request, mode="dry_run", idempotency_key="quote-preview-001")
+    assert preview["ok"] and preview["status"] == "planned"
+    assert gateway.status == "WAITING_FOR_QUOTE"
+    applied = conductor.execute(**request, mode="apply", idempotency_key="quote-publish-001")
+    assert applied["ok"] and applied["summary"]["phase"] == "published"
+    calls = [kwargs for name, kwargs in gateway.calls if name == "submit"]
+    assert [(call["mode"], call["idempotency_key"]) for call in calls] == [
+        ("dry_run", "quote-preview-001.dry"),
+        ("dry_run", "quote-publish-001.dry"),
+        ("apply", "quote-publish-001"),
+    ]
+    assert {call["correlation_id"] for call in calls} == {request["correlation_id"]}
+
+
 def test_conductor_runs_verified_estimate_to_one_waiting_payment_order_without_ledger_pii(tmp_path):
     conductor, gateway, store = _conductor(tmp_path)
     published = _published(conductor)
