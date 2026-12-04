@@ -32,7 +32,8 @@ STORE_AGENT_FORMAT = "store_agent_v1"
 _ARMTEK_DELIVERY_DATE_FIELDS = ("estimated_delivery_at", "guaranteed_delivery_at")
 _ARMTEK_TERMS_FIELDS = frozenset((*_ARMTEK_DELIVERY_DATE_FIELDS, "delivery_probability_percent"))
 _ARMTEK_PERCENT_PATTERN = re.compile(r"(?:[0-9]{1,2}(?:\.[0-9]{1,6})?|100(?:\.0{1,6})?)\Z")
-_SUPPLIER_RECEIVING_FIELDS = frozenset({"pickup_date", "supplier_valid_until"})
+_SUPPLIER_RECEIVING_FIELDS = frozenset({"pickup_date", "supplier_valid_until", "sourcing_proof", "quote_delivery"})
+_SUPPLIER_PROOF_PATTERN = re.compile(r"(?:rossko|berg)\.[A-Za-z0-9_-]+\.[0-9a-f]{64}")
 _SUPPLIER_DEADLINE_PATTERN = re.compile(
     r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,6})?"
     r"(?:Z|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])"
@@ -1855,6 +1856,21 @@ def _validate_supplier_receiving_terms(item: dict[str, Any], *, path: str) -> No
         if not isinstance(deadline, str) or _SUPPLIER_DEADLINE_PATTERN.fullmatch(deadline) is None:
             raise ValueError(f"{path}.supplier_valid_until must be an ISO datetime with a timezone")
         datetime.fromisoformat(deadline)
+    if "sourcing_proof" in item or "quote_delivery" in item:
+        proof = item.get("sourcing_proof")
+        delivery = item.get("quote_delivery")
+        if (
+            not isinstance(proof, str)
+            or len(proof) > 900
+            or not proof.startswith(f"{item['provider']}.")
+            or _SUPPLIER_PROOF_PATTERN.fullmatch(proof) is None
+            or not isinstance(delivery, str)
+            or not delivery.strip()
+            or len(delivery) > 100
+            or pickup_day is None
+            or item.get("price_basis") != "CONFIRMED_PURCHASE"
+        ):
+            raise ValueError(f"{path} has incomplete supplier quote evidence")
 
 
 def _validate_search_payload(payload: dict[str, Any], expected_entity: str | None) -> None:

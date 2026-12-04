@@ -86,6 +86,41 @@ def test_sourcing_search_accepts_only_valid_receiving_terms(monkeypatch, provide
         assert result["summary"]["error_code"] == "store_response_schema_invalid"
 
 
+@pytest.mark.parametrize(
+    ("proof_provider", "delivery", "price_basis", "valid"),
+    [
+        ("berg", "Самовывоз 04.12.2026 с 11:00 до 13:00", "CONFIRMED_PURCHASE", True),
+        ("rossko", "Самовывоз 04.12.2026 с 11:00 до 13:00", "CONFIRMED_PURCHASE", False),
+        ("berg", None, "CONFIRMED_PURCHASE", False),
+        ("berg", "Самовывоз 04.12.2026 с 11:00 до 13:00", "PUBLIC_RETAIL", False),
+    ],
+)
+def test_sourcing_search_validates_the_quote_proof_and_terms_together(
+    monkeypatch, proof_provider, delivery, price_basis, valid
+):
+    offer = {
+        "entity": "store_sourcing_offer",
+        "id": "synthetic-berg-offer",
+        "provider": "berg",
+        "pickup_date": "2026-12-04",
+        "supplier_valid_until": "2026-12-04T12:00:00+07:00",
+        "price_basis": price_basis,
+        "sourcing_proof": f"{proof_provider}.c3ludGhldGlj.{'a' * 64}",
+    }
+    if delivery is not None:
+        offer["quote_delivery"] = delivery
+    payload = _envelope(summary={"entity": "store_sourcing_offer", "matches": 1}, items=[offer])
+    monkeypatch.setattr(store_api_module, "urlopen", lambda *args, **kwargs: _Response(payload))
+
+    result = _client(quote_token="synthetic-quote-secret").search(entity="store_sourcing_offer", query_text="TEST-PART")
+
+    assert result["ok"] is valid
+    if valid:
+        assert result["items"] == [offer]
+    else:
+        assert result["summary"]["error_code"] == "store_response_schema_invalid"
+
+
 def test_armtek_offer_uses_existing_sourcing_contract(monkeypatch):
     filters = {"armtek_brand": "DEMO", "required_qty": 2}
     offer = {

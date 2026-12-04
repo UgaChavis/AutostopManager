@@ -38,8 +38,10 @@ Sourcing — lookup-only: `store_sourcing_offer` не поддерживает e
 Для ROSSKO и BERG передавай требуемое количество в `filters.required_qty` и сверяй точную позицию, `available_qty`, `lead_time_days` и `availability`. `lead_time_days=0` означает получение сегодня по подтверждённым условиям источника, `null` означает неизвестный числовой срок. Для BERG текст `availability` уточняет доставку или самовывоз у поставщика. Для ARMTEK `lead_time_days` служит для сравнения, а клиентский срок определяется именованными датами по [F4](../modules/F4.md).
 Если ROSSKO или BERG подтвердили календарную дату и срок заказа, закрытый поиск
 передаёт `pickup_date` в формате `YYYY-MM-DD` и `supplier_valid_until` в ISO 8601
-с часовым поясом. Для каждой выбранной позиции с этим сроком передавай его в
-`entries[].deliveryValidUntil` при сохранении или обновлении проценки.
+с часовым поясом. Для проценки по подтверждённому предложению передай
+`sourcing_proof` и `quote_delivery` как `entries[].sourcingProof` и
+`entries[].delivery`. Для другого подтверждённого источника укажи
+`sourcingProof="other"`. Store сохраняет срок заказа у поставщика из предложения.
 Ответ с `sourcing_provider_deadline_exceeded`, `sourcing_provider_capacity_exhausted`
 или `sourcing_provider_unavailable` сохраняет готовые предложения, но неполон;
 пустой ответ не подтверждает отсутствие предложений. Manager принимает эти

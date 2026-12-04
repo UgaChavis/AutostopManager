@@ -51,6 +51,8 @@ _DELIVERY_TERM_ERRORS = frozenset(
     {
         "QUOTE_ESTIMATE_DELIVERY_EXPIRED",
         "QUOTE_ESTIMATE_RELATIVE_DELIVERY_DATE",
+        "QUOTE_ESTIMATE_SOURCING_REQUIRED",
+        "QUOTE_ESTIMATE_SOURCING_CHANGED",
     }
 )
 _PHASES = frozenset(
@@ -516,7 +518,7 @@ class StoreQuoteConductor:
         if not executing.get("ok"):
             return _error(str(executing.get("error")), run=run)
         run = executing["run"]
-        if _phase(run) not in {"new", "revision_needed"}:
+        if _phase(run) not in {"new", "revision_needed", "draft_saved"}:
             return _error("store_quote_conductor_evidence_phase_invalid", run=run, status="conflict")
         assessment = assess_quote_evidence(evidence)
         if not assessment["ok"]:
@@ -526,6 +528,7 @@ class StoreQuoteConductor:
             phase="evidence_ready",
             technical={
                 "evidence_hash": str(assessment["evidence_hash"]),
+                "entries_hash": None,
                 "counts": {"offers": int(assessment["offer_count"])},
             },
         )
@@ -1109,6 +1112,8 @@ def _write_request(
             or not _valid_estimate_rows(coverage)
         ):
             return {"ok": False, "error_code": "store_quote_conductor_estimate_draft_invalid"}
+        if any(row.get("type") == "position" and not str(row.get("sourcingProof") or "").strip() for row in entries):
+            return {"ok": False, "error_code": "store_quote_conductor_sourcing_proof_required"}
         evidence_hash = str(saved.get("evidence_hash") or "")
         if _HASH.fullmatch(evidence_hash) is None:
             return {"ok": False, "error_code": "store_quote_conductor_evidence_required"}
@@ -1276,7 +1281,7 @@ def _post_write_state(
 
 def _write_phase_error(operation: str, phase: str) -> str | None:
     allowed = {
-        "draft": {"evidence_ready", "revision_needed", "draft_saved"},
+        "draft": {"evidence_ready"},
         "publish": {"draft_saved"},
         "reopen": {"published", "revision_needed"},
         "order": {"published"},
@@ -1414,8 +1419,11 @@ def _estimate_entries_contract_hash(entries: Any) -> str:
                 "warranty": "",
                 "source": source,
             }
+            proof = raw.get("sourcingProof")
+            if proof is not None:
+                position["sourcingProof"] = proof
             deadline = raw.get("deliveryValidUntil")
-            if deadline is not None:
+            if deadline is not None and (proof is None or proof == "other"):
                 # Both the input and the Store's UTC readback bind the same instant.
                 try:
                     parsed_deadline = datetime.fromisoformat(deadline)

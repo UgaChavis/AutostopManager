@@ -766,8 +766,9 @@ def register_manager_tools(  # noqa: C901
         description=(
             "INTERNAL_ONLY: Advance one Store quote through Admin V2; use the work Telegram workflow for dialogue. "
             "Supports start, status, evidence, draft, publish, reopen, order, handoff and decline; writes use the exact "
-            "current quote and a confirmed reread. For each supplier position, copy any supplier_valid_until into "
-            "entries[].deliveryValidUntil when drafting or refreshing the offer."
+            "current quote and a confirmed reread. For ROSSKO and BERG positions, copy sourcing_proof into "
+            "entries[].sourcingProof and quote_delivery into entries[].delivery. Use sourcingProof=other for "
+            "a position confirmed outside those two Store lookups. Record fresh evidence before replacing a draft."
         ),
         annotations=ToolAnnotations(
             readOnlyHint=False,

@@ -24,6 +24,7 @@ _ENTRIES = [
         "manufacturer": "TEST",
         "quantity": 1,
         "delivery": "2 days",
+        "sourcingProof": "other",
         "cost": "1300.00",
         "requestItemId": "item-1",
         "source": "original_request",
@@ -342,6 +343,46 @@ def test_estimate_consent_binds_supplier_deadline_across_owner_readback():
     readback[0]["deliveryValidUntil"] = "2026-12-04T17:50:00+00:00"
     assert _estimate_entries_contract_hash(entries) != _estimate_entries_contract_hash(readback)
     assert _estimate_entries_contract_hash(entries) != _estimate_entries_contract_hash(_ENTRIES)
+
+
+def test_estimate_hash_binds_store_proof_without_requiring_deadline_to_be_transcribed():
+    entries = deepcopy(_ENTRIES)
+    entries[0]["sourcingProof"] = "berg.synthetic." + "a" * 64
+    readback = deepcopy(entries)
+    readback[0]["deliveryValidUntil"] = "2026-12-04T17:45:00+00:00"
+    assert _estimate_entries_contract_hash(entries) == _estimate_entries_contract_hash(readback)
+    readback[0]["sourcingProof"] = "berg.synthetic." + "b" * 64
+    assert _estimate_entries_contract_hash(entries) != _estimate_entries_contract_hash(readback)
+
+
+def test_replacing_a_saved_draft_requires_renewed_evidence(tmp_path):
+    conductor, gateway, _store = _conductor(tmp_path)
+    saved = _draft_saved(conductor)
+    scope = {"run_id": saved["run_id"], "quote_request_id": "quote-1"}
+    version = saved["summary"]["state_version"]
+    replacement = {
+        "expected_revision": gateway.revision,
+        "idempotency_key": "quote-replacement-001",
+        "correlation_id": "quote-correlation-001",
+        "entries": deepcopy(_ENTRIES),
+        "coverage": deepcopy(_COVERAGE),
+    }
+
+    blocked = conductor.execute(operation="draft", **scope, expected_state_version=version, **replacement)
+    assert blocked["summary"]["error_code"] == "store_quote_conductor_draft_phase_invalid"
+
+    renewed = conductor.execute(
+        operation="evidence", **scope, expected_state_version=version, evidence=deepcopy(_EVIDENCE)
+    )
+    assert renewed["summary"]["phase"] == "evidence_ready", renewed
+    version = renewed["summary"]["state_version"]
+    without_source = deepcopy(replacement)
+    without_source["entries"][0].pop("sourcingProof")
+    rejected = conductor.execute(operation="draft", **scope, expected_state_version=version, **without_source)
+    assert rejected["summary"]["error_code"] == "store_quote_conductor_sourcing_proof_required"
+
+    saved_again = conductor.execute(operation="draft", **scope, expected_state_version=version, **replacement)
+    assert saved_again["summary"]["phase"] == "draft_saved", saved_again
 
 
 @pytest.mark.parametrize("readback_available", [True, False])
