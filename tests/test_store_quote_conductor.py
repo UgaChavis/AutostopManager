@@ -244,6 +244,40 @@ def test_conductor_uses_separate_keys_for_preview_and_apply(tmp_path):
     assert {call["correlation_id"] for call in calls} == {request["correlation_id"]}
 
 
+@pytest.mark.parametrize("failure_mode", ["dry_run", "apply"])
+@pytest.mark.parametrize("operation", ["publish", "order"])
+def test_delivery_term_rejection_can_be_recovered_without_compensation(tmp_path, monkeypatch, failure_mode, operation):
+    conductor, gateway, _store = _conductor(tmp_path)
+    published = operation == "order"
+    ready = _published(conductor) if published else _draft_saved(conductor)
+    method = "confirm_estimate_order_from_telegram" if published else "submit_estimate"
+
+    def expired(**kwargs):
+        if kwargs["mode"] == failure_mode:
+            return {"ok": False, "error": {"code": "QUOTE_ESTIMATE_DELIVERY_EXPIRED"}}
+        assert kwargs["mode"] == "dry_run"
+        return {"ok": True, "summary": {"dry_run_proof": "d" * 64}}
+
+    monkeypatch.setattr(gateway, method, expired)
+    response = conductor.execute(
+        operation=operation,
+        quote_request_id="quote-1",
+        run_id=ready["run_id"],
+        expected_state_version=ready["summary"]["state_version"],
+        expected_revision=gateway.revision,
+        idempotency_key="quote-delivery-rejection-test",
+        correlation_id="quote-correlation-001",
+        customer_response="client-visible response",
+        published_snapshot_hash=_SNAPSHOT_HASH,
+        consent_context_hash="e" * 64,
+    )
+    assert response["status"] == "conflict"
+    assert response["summary"]["error_code"] == "QUOTE_ESTIMATE_DELIVERY_EXPIRED"
+    assert response["summary"]["phase"] == ready["summary"]["phase"]
+    assert response["next_actions"] == ["reopen_estimate" if published else "refresh_evidence_and_replace_estimate"]
+    assert gateway.converted_order_id is None
+
+
 def test_conductor_runs_verified_estimate_to_one_waiting_payment_order_without_ledger_pii(tmp_path):
     conductor, gateway, store = _conductor(tmp_path)
     published = _published(conductor)

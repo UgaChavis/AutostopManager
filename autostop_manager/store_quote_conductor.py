@@ -46,6 +46,12 @@ _EVIDENCE_FLAGS = frozenset(
     }
 )
 _EVIDENCE_LABEL = re.compile(r"^[a-z][a-z0-9_.:-]{0,79}$")
+_DELIVERY_TERM_ERRORS = frozenset(
+    {
+        "QUOTE_ESTIMATE_DELIVERY_EXPIRED",
+        "QUOTE_ESTIMATE_RELATIVE_DELIVERY_DATE",
+    }
+)
 _PHASES = frozenset(
     {
         "new",
@@ -609,7 +615,8 @@ class StoreQuoteConductor:
         )
         proof = _dry_run_proof(dry_result)
         if proof is None:
-            return _error(_result_error_code(dry_result, "store_quote_conductor_dry_run_failed"), run=run)
+            code = _result_error_code(dry_result, "store_quote_conductor_dry_run_failed")
+            return _error(code, run=run, status="conflict" if code in _DELIVERY_TERM_ERRORS else "blocked")
         if str(mode).strip().casefold() == "dry_run":
             return _envelope(
                 ok=True,
@@ -646,10 +653,9 @@ class StoreQuoteConductor:
         if not readback["ok"]:
             return self._compensating(run, operation=operation, error_code="store_quote_conductor_readback_failed")
         after: QuoteEstimateSnapshot = readback["snapshot"]
-        if not _write_readback_matches(operation, before, after, request):
-            return self._compensating(run, operation=operation, error_code="store_quote_conductor_readback_mismatch")
-        if not applied.get("ok") and not _apply_outcome_uncertain(applied):
-            return _error(_result_error_code(applied, "store_quote_conductor_apply_failed"), run=run)
+        failure = self._write_verification_failure(run, operation, request, applied, before, after)
+        if failure is not None:
+            return failure
         phase, technical = _post_write_state(operation, after, request)
         technical.update(
             {
@@ -669,6 +675,24 @@ class StoreQuoteConductor:
             run=current if current.get("ok") else run,
             technical={"operation": operation, "readback_verified": True},
         )
+
+    def _write_verification_failure(
+        self,
+        run: dict[str, Any],
+        operation: str,
+        request: dict[str, Any],
+        applied: dict[str, Any],
+        before: QuoteEstimateSnapshot,
+        after: QuoteEstimateSnapshot,
+    ) -> dict[str, Any] | None:
+        apply_error = None
+        if not applied.get("ok") and not _apply_outcome_uncertain(applied):
+            apply_error = _result_error_code(applied, "store_quote_conductor_apply_failed")
+            if apply_error in _DELIVERY_TERM_ERRORS and after == before:
+                return _error(apply_error, run=run, status="conflict")
+        if not _write_readback_matches(operation, before, after, request):
+            return self._compensating(run, operation=operation, error_code="store_quote_conductor_readback_mismatch")
+        return _error(apply_error, run=run) if apply_error else None
 
     def _invoke_write(
         self,
@@ -1505,15 +1529,17 @@ def _envelope(
         run_id=int(item["id"]) if type(item.get("id")) is int else None,
         summary=summary,
         warnings=warnings or [],
-        next_actions=_next_actions(checkpoint, status),
+        next_actions=_next_actions(checkpoint, status, summary.get("error_code")),
         meta={"conductor_format": STORE_QUOTE_CONDUCTOR_FORMAT},
     )
 
 
-def _next_actions(checkpoint: dict[str, Any], status: str) -> list[str]:
+def _next_actions(checkpoint: dict[str, Any], status: str, error_code: str | None = None) -> list[str]:
     phase = str(checkpoint.get("phase") or "")
     if status == "handoff" or phase == "handoff":
         return ["human_review_required"]
+    if error_code in _DELIVERY_TERM_ERRORS:
+        return ["reopen_estimate" if phase == "published" else "refresh_evidence_and_replace_estimate"]
     if phase == "waiting_payment":
         return ["human_payment_confirmation_required"]
     if phase == "revision_needed":
