@@ -1264,10 +1264,11 @@ def _write_readback_matches(
         )
     if operation == "publish":
         changes = _mapping(request.get("contract_changes"))
+        expected_response_hash = str(changes.get("customer_response_sha256") or "")
         return (
             snapshot.provenance == "AUTOSTOP_MANAGER"
             and snapshot.entries_hash == changes.get("entries_sha256")
-            and _valid_hash_match(snapshot.published_response_hash, changes.get("customer_response_sha256"))
+            and _valid_hash_match(snapshot.published_response_hash, expected_response_hash)
             and snapshot.warranty_present
             and _HASH.fullmatch(str(snapshot.published_snapshot_hash or "")) is not None
             and snapshot.status == "WAITING_FOR_APPROVAL"
