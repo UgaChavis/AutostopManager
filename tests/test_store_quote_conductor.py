@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from copy import deepcopy
+from hashlib import sha256
 import json
 
 import pytest
@@ -119,6 +120,7 @@ class _QuoteGateway:
                 if entry.get("type") == "position":
                     entry["warranty"] = "Configured Store warranty"
             self.estimate["publishedSnapshotHash"] = _SNAPSHOT_HASH
+            self.estimate["publishedResponseHash"] = sha256(kwargs["customer_response"].encode()).hexdigest()
         return {"ok": True, "summary": {"dry_run_proof": "d" * 64}}
 
     def reopen_estimate(self, **kwargs) -> dict:
@@ -128,6 +130,7 @@ class _QuoteGateway:
             self.status = "WAITING_FOR_QUOTE"
             assert self.estimate is not None
             self.estimate["publishedSnapshotHash"] = None
+            self.estimate["publishedResponseHash"] = None
         return {"ok": True, "summary": {"dry_run_proof": "e" * 64}}
 
     def confirm_estimate_order_from_telegram(self, **kwargs) -> dict:
@@ -383,6 +386,95 @@ def test_replacing_a_saved_draft_requires_renewed_evidence(tmp_path):
 
     saved_again = conductor.execute(operation="draft", **scope, expected_state_version=version, **replacement)
     assert saved_again["summary"]["phase"] == "draft_saved", saved_again
+
+
+@pytest.mark.parametrize("failure_mode", ["dry_run", "apply"])
+def test_rejected_draft_can_only_retry_after_updating_evidence(tmp_path, monkeypatch, failure_mode):
+    conductor, gateway, store = _conductor(tmp_path)
+    ready = _evidence_ready(conductor)
+    replace = gateway.replace_estimate_draft
+    stale = True
+
+    def guarded_replace(**kwargs):
+        if stale and kwargs["mode"] == failure_mode:
+            return {"ok": False, "error": {"code": "QUOTE_ESTIMATE_SOURCING_CHANGED"}}
+        return replace(**kwargs)
+
+    monkeypatch.setattr(gateway, "replace_estimate_draft", guarded_replace)
+    scope = {"run_id": ready["run_id"], "quote_request_id": "quote-1"}
+    request = {
+        **scope,
+        "operation": "draft",
+        "expected_revision": gateway.revision,
+        "correlation_id": "quote-correlation-001",
+        "entries": deepcopy(_ENTRIES),
+        "coverage": deepcopy(_COVERAGE),
+    }
+    rejected = conductor.execute(
+        **request, expected_state_version=ready["summary"]["state_version"], idempotency_key="draft-old-evidence"
+    )
+    assert rejected["summary"]["error_code"] == "QUOTE_ESTIMATE_SOURCING_CHANGED"
+    assert rejected["summary"]["phase"] == "revision_needed"
+    assert rejected["next_actions"] == ["refresh_evidence_and_replace_estimate"]
+    checkpoint = store.get_manager_run(ready["run_id"])["item"]["checkpoint"]
+    assert "evidence_hash" not in checkpoint
+
+    stale = False
+    blocked = conductor.execute(
+        **request, expected_state_version=rejected["summary"]["state_version"], idempotency_key="draft-retry-too-soon"
+    )
+    assert blocked["summary"]["error_code"] == "store_quote_conductor_draft_phase_invalid"
+    refreshed = conductor.execute(
+        operation="evidence",
+        **scope,
+        expected_state_version=rejected["summary"]["state_version"],
+        evidence={**_EVIDENCE, "offer_count": 3},
+    )
+    assert refreshed["summary"]["phase"] == "evidence_ready", refreshed
+    saved = conductor.execute(
+        **request, expected_state_version=refreshed["summary"]["state_version"], idempotency_key="draft-new-evidence"
+    )
+    assert saved["ok"] is True
+    assert saved["summary"]["phase"] == "draft_saved"
+    checkpoint = store.get_manager_run(ready["run_id"])["item"]["checkpoint"]
+    assert checkpoint["counts"]["offers"] == 3
+
+
+@pytest.mark.parametrize("observed_response", ["exact", "other", "legacy"])
+def test_uncertain_publication_requires_matching_customer_response(tmp_path, monkeypatch, observed_response):
+    conductor, gateway, _store = _conductor(tmp_path)
+    saved = _draft_saved(conductor)
+    submit = gateway.submit_estimate
+    expected_response = "Деталь можно забрать 5 декабря 2026 года до 14:00."
+
+    def interrupted_submit(**kwargs):
+        if kwargs["mode"] == "dry_run":
+            return submit(**kwargs)
+        if observed_response == "other":
+            kwargs["customer_response"] = "Деталь можно забрать 7 декабря 2026 года до 17:00."
+        submit(**kwargs)
+        if observed_response == "legacy":
+            del gateway.estimate["publishedResponseHash"]
+        return {"ok": False, "meta": {"outcome_uncertain": True, "readback_required": True}}
+
+    monkeypatch.setattr(gateway, "submit_estimate", interrupted_submit)
+    result = conductor.execute(
+        operation="publish",
+        quote_request_id="quote-1",
+        run_id=saved["run_id"],
+        expected_state_version=saved["summary"]["state_version"],
+        expected_revision=gateway.revision,
+        idempotency_key="quote-verify-response",
+        correlation_id="quote-correlation-001",
+        customer_response=expected_response,
+    )
+    assert result["ok"] is (observed_response == "exact"), result
+    if observed_response == "exact":
+        assert result["summary"]["readback_verified"] is True
+    else:
+        assert result["status"] == "compensating"
+        assert result["summary"]["error_code"] == "store_quote_conductor_readback_mismatch"
+    assert [args["mode"] for name, args in gateway.calls if name == "submit"] == ["dry_run", "apply"]
 
 
 @pytest.mark.parametrize("readback_available", [True, False])

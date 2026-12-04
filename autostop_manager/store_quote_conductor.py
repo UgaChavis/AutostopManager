@@ -47,14 +47,14 @@ _EVIDENCE_FLAGS = frozenset(
     }
 )
 _EVIDENCE_LABEL = re.compile(r"^[a-z][a-z0-9_.:-]{0,79}$")
-_DELIVERY_TERM_ERRORS = frozenset(
+_STALE_EVIDENCE_ERRORS = frozenset(
     {
         "QUOTE_ESTIMATE_DELIVERY_EXPIRED",
-        "QUOTE_ESTIMATE_RELATIVE_DELIVERY_DATE",
         "QUOTE_ESTIMATE_SOURCING_REQUIRED",
         "QUOTE_ESTIMATE_SOURCING_CHANGED",
     }
 )
+_DELIVERY_TERM_ERRORS = _STALE_EVIDENCE_ERRORS | {"QUOTE_ESTIMATE_RELATIVE_DELIVERY_DATE"}
 _PHASES = frozenset(
     {
         "new",
@@ -85,6 +85,7 @@ class QuoteEstimateSnapshot:
     published_snapshot_hash: str | None
     has_quote_offers: bool
     converted_order_ref_sha256: str | None
+    published_response_hash: str | None = None
 
     def compact(self) -> dict[str, Any]:
         return {
@@ -518,7 +519,7 @@ class StoreQuoteConductor:
         if not executing.get("ok"):
             return _error(str(executing.get("error")), run=run)
         run = executing["run"]
-        if _phase(run) not in {"new", "revision_needed", "draft_saved"}:
+        if _phase(run) not in {"new", "revision_needed", "evidence_ready", "draft_saved"}:
             return _error("store_quote_conductor_evidence_phase_invalid", run=run, status="conflict")
         assessment = assess_quote_evidence(evidence)
         if not assessment["ok"]:
@@ -620,7 +621,9 @@ class StoreQuoteConductor:
         proof = _dry_run_proof(dry_result)
         if proof is None:
             code = _result_error_code(dry_result, "store_quote_conductor_dry_run_failed")
-            return _error(code, run=run, status="conflict" if code in _DELIVERY_TERM_ERRORS else "blocked")
+            if code in _DELIVERY_TERM_ERRORS:
+                return self._delivery_term_rejection(run, operation=operation, code=code)
+            return _error(code, run=run)
         if str(mode).strip().casefold() == "dry_run":
             return _envelope(
                 ok=True,
@@ -693,10 +696,24 @@ class StoreQuoteConductor:
         if not applied.get("ok") and not _apply_outcome_uncertain(applied):
             apply_error = _result_error_code(applied, "store_quote_conductor_apply_failed")
             if apply_error in _DELIVERY_TERM_ERRORS and after == before:
-                return _error(apply_error, run=run, status="conflict")
+                return self._delivery_term_rejection(run, operation=operation, code=apply_error)
         if not _write_readback_matches(operation, before, after, request):
             return self._compensating(run, operation=operation, error_code="store_quote_conductor_readback_mismatch")
         return _error(apply_error, run=run) if apply_error else None
+
+    def _delivery_term_rejection(self, run: dict[str, Any], *, operation: str, code: str) -> dict[str, Any]:
+        if operation == "draft" and code in _STALE_EVIDENCE_ERRORS:
+            checkpoint = self._checkpoint(
+                run,
+                phase="revision_needed",
+                technical={"evidence_hash": None, "entries_hash": None, "counts": None},
+            )
+            current = self._get_run(int(run["id"]), None)
+            if current.get("ok"):
+                run = current
+            if not checkpoint.get("ok"):
+                code = str(checkpoint.get("error") or "store_quote_conductor_checkpoint_failed")
+        return _error(code, run=run, status="conflict")
 
     def _invoke_write(
         self,
@@ -1206,6 +1223,9 @@ def _snapshot_from_data(value: Any, *, quote_request_id: str) -> QuoteEstimateSn
     snapshot_hash = str(estimate_data.get("publishedSnapshotHash") or "").strip() or None
     if snapshot_hash is not None and _HASH.fullmatch(snapshot_hash) is None:
         raise ValueError("published snapshot hash")
+    response_hash = estimate_data.get("publishedResponseHash")
+    if response_hash is not None and (not isinstance(response_hash, str) or _HASH.fullmatch(response_hash) is None):
+        raise ValueError("published response hash")
     return QuoteEstimateSnapshot(
         updated_at=updated_at,
         status=status,
@@ -1218,6 +1238,7 @@ def _snapshot_from_data(value: Any, *, quote_request_id: str) -> QuoteEstimateSn
         published_snapshot_hash=snapshot_hash,
         has_quote_offers=bool(payload["hasQuoteOffers"]),
         converted_order_ref_sha256=_optional_ref_hash(payload.get("convertedOrderId")),
+        published_response_hash=response_hash,
     )
 
 
@@ -1242,9 +1263,11 @@ def _write_readback_matches(
             and snapshot.coverage_hash == changes.get("coverage_sha256")
         )
     if operation == "publish":
+        changes = _mapping(request.get("contract_changes"))
         return (
             snapshot.provenance == "AUTOSTOP_MANAGER"
-            and snapshot.entries_hash == _mapping(request.get("contract_changes")).get("entries_sha256")
+            and snapshot.entries_hash == changes.get("entries_sha256")
+            and _valid_hash_match(snapshot.published_response_hash, changes.get("customer_response_sha256"))
             and snapshot.warranty_present
             and _HASH.fullmatch(str(snapshot.published_snapshot_hash or "")) is not None
             and snapshot.status == "WAITING_FOR_APPROVAL"
@@ -1343,7 +1366,7 @@ def _checkpoint_value(run: dict[str, Any], key: str) -> str:
     return str(_mapping(run.get("checkpoint")).get(key) or "")
 
 
-def _valid_hash_match(value: str, expected: str) -> bool:
+def _valid_hash_match(value: str | None, expected: str) -> bool:
     return _HASH.fullmatch(str(value or "")) is not None and str(value) == str(expected)
 
 
