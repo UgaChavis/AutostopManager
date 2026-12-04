@@ -55,6 +55,37 @@ def test_sourcing_search_preserves_partial_warnings_and_old_producer(monkeypatch
     assert "synthetic-quote-secret" not in str(result)
 
 
+@pytest.mark.parametrize(
+    ("provider", "pickup_date", "deadline", "valid"),
+    [
+        ("berg", "2026-12-05", "2026-12-05T00:45:00+07:00", True),
+        ("rossko", "2026-12-04", "2026-12-04T10:00:00Z", True),
+        ("rossko", "2026-02-30", None, False),
+        ("berg", "2026-12-05", "2026-12-05T00:45:00", False),
+        ("berg", "2026-12-05", "2026-12-05T00:45+07:00", False),
+        ("armtek", "2026-12-05", "2026-12-05T00:45:00+07:00", False),
+    ],
+)
+def test_sourcing_search_accepts_only_valid_receiving_terms(monkeypatch, provider, pickup_date, deadline, valid):
+    offer = {
+        "entity": "store_sourcing_offer",
+        "id": "synthetic-offer",
+        "provider": provider,
+        "pickup_date": pickup_date,
+        "supplier_valid_until": deadline,
+    }
+    payload = _envelope(summary={"entity": "store_sourcing_offer", "matches": 1}, items=[offer])
+    monkeypatch.setattr(store_api_module, "urlopen", lambda *args, **kwargs: _Response(payload))
+
+    result = _client(quote_token="synthetic-quote-secret").search(entity="store_sourcing_offer", query_text="TEST-PART")
+
+    assert result["ok"] is valid
+    if valid:
+        assert result["items"] == [offer]
+    else:
+        assert result["summary"]["error_code"] == "store_response_schema_invalid"
+
+
 def test_armtek_offer_uses_existing_sourcing_contract(monkeypatch):
     filters = {"armtek_brand": "DEMO", "required_qty": 2}
     offer = {

@@ -36,6 +36,10 @@ Allowlisted management actions: `assign_quote_request`, `set_quote_request_statu
 Sourcing — lookup-only: `store_sourcing_offer` не поддерживает entity context.
 Для точного запроса ARMTEK передавай артикул в `query`, бренд в `filters.armtek_brand` и нужное количество в `filters.required_qty`. Без заданного количества ARMTEK проверяет одну единицу. Для сравнения поставщиков используй `limit>=4` и сверяй `summary.armtek_status` вместе с `provider=armtek` в выдаче. Проверяй `warnings`, ориентировочную `estimated_delivery_at`, гарантированную `guaranteed_delivery_at` и вероятность `delivery_probability_percent`. При `partial` уточни неполные условия. При `armtek_rate_limited` дождись окончания паузы. См. [справочник ARMTEK](armtek.md).
 Для ROSSKO и BERG передавай требуемое количество в `filters.required_qty` и сверяй точную позицию, `available_qty`, `lead_time_days` и `availability`. `lead_time_days=0` означает получение сегодня по подтверждённым условиям источника, `null` означает неизвестный числовой срок. Для BERG текст `availability` уточняет доставку или самовывоз у поставщика. Для ARMTEK `lead_time_days` служит для сравнения, а клиентский срок определяется именованными датами по [F4](../modules/F4.md).
+Если ROSSKO или BERG подтвердили календарную дату и срок заказа, закрытый поиск
+передаёт `pickup_date` в формате `YYYY-MM-DD` и `supplier_valid_until` в ISO 8601
+с часовым поясом. Для каждой выбранной позиции с этим сроком передавай его в
+`entries[].deliveryValidUntil` при сохранении или обновлении проценки.
 Ответ с `sourcing_provider_deadline_exceeded`, `sourcing_provider_capacity_exhausted`
 или `sourcing_provider_unavailable` сохраняет готовые предложения, но неполон;
 пустой ответ не подтверждает отсутствие предложений. Manager принимает эти

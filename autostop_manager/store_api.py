@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import base64
 from contextvars import ContextVar
-from datetime import datetime
+from datetime import date, datetime
 import hashlib
 from http.client import HTTPException
 import json
@@ -32,6 +32,11 @@ STORE_AGENT_FORMAT = "store_agent_v1"
 _ARMTEK_DELIVERY_DATE_FIELDS = ("estimated_delivery_at", "guaranteed_delivery_at")
 _ARMTEK_TERMS_FIELDS = frozenset((*_ARMTEK_DELIVERY_DATE_FIELDS, "delivery_probability_percent"))
 _ARMTEK_PERCENT_PATTERN = re.compile(r"(?:[0-9]{1,2}(?:\.[0-9]{1,6})?|100(?:\.0{1,6})?)\Z")
+_SUPPLIER_RECEIVING_FIELDS = frozenset({"pickup_date", "supplier_valid_until"})
+_SUPPLIER_DEADLINE_PATTERN = re.compile(
+    r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,6})?"
+    r"(?:Z|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])"
+)
 STORE_ENTITIES = frozenset(
     {
         "store_part",
@@ -179,6 +184,7 @@ _ENTITY_SUMMARY_FIELDS: dict[str, frozenset[str]] = {
             "fitment_confidence",
             "public_url",
             *_ARMTEK_TERMS_FIELDS,
+            *_SUPPLIER_RECEIVING_FIELDS,
         }
     ),
     "store_batch": frozenset(
@@ -1433,6 +1439,8 @@ def _validate_quote_vin_photo(photo: Any, *, path: str) -> None:
 def _validate_entity_scalar_types(item: dict[str, Any], *, path: str) -> None:
     if _ARMTEK_TERMS_FIELDS.intersection(item):
         _validate_armtek_terms(item, path=path)
+    if _SUPPLIER_RECEIVING_FIELDS.intersection(item):
+        _validate_supplier_receiving_terms(item, path=path)
     if "has_estimate_draft" in item and not isinstance(item["has_estimate_draft"], bool):
         raise ValueError(f"{path}.has_estimate_draft must be boolean")
     if "payment_status" in item and item["payment_status"] not in ("PAYMENT_REQUIRED", "PAID"):
@@ -1832,6 +1840,21 @@ def _validate_armtek_terms(item: dict[str, Any], *, path: str) -> None:
         not isinstance(probability, str) or _ARMTEK_PERCENT_PATTERN.fullmatch(probability) is None
     ):
         raise ValueError(f"{path}.delivery_probability_percent is invalid")
+
+
+def _validate_supplier_receiving_terms(item: dict[str, Any], *, path: str) -> None:
+    if item.get("provider") not in {"rossko", "berg"}:
+        raise ValueError(f"{path} receiving terms require provider=rossko or provider=berg")
+    pickup_day = item.get("pickup_date")
+    if pickup_day is not None:
+        if not isinstance(pickup_day, str) or re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", pickup_day) is None:
+            raise ValueError(f"{path}.pickup_date must be an ISO date")
+        date.fromisoformat(pickup_day)
+    deadline = item.get("supplier_valid_until")
+    if deadline is not None:
+        if not isinstance(deadline, str) or _SUPPLIER_DEADLINE_PATTERN.fullmatch(deadline) is None:
+            raise ValueError(f"{path}.supplier_valid_until must be an ISO datetime with a timezone")
+        datetime.fromisoformat(deadline)
 
 
 def _validate_search_payload(payload: dict[str, Any], expected_entity: str | None) -> None:

@@ -9,6 +9,7 @@ from autostop_manager.storage import StoreState
 from autostop_manager.store_quote_conductor import (
     StoreQuoteConductor,
     StoreQuoteOwnerApi,
+    _estimate_entries_contract_hash,
     assess_quote_evidence,
 )
 
@@ -329,6 +330,18 @@ def test_conductor_accepts_owner_canonical_draft_and_store_owned_warranty(tmp_pa
     persisted = store.get_manager_run(published["run_id"], include_events=False, include_external_steps=True)
     assert persisted["item"]["status"] == "executing"
     assert persisted["item"]["checkpoint"]["phase"] == "published"
+
+
+def test_estimate_consent_binds_supplier_deadline_across_owner_readback():
+    entries = deepcopy(_ENTRIES)
+    entries[0]["deliveryValidUntil"] = "2026-12-05T00:45:00+07:00"
+    readback = deepcopy(entries)
+    readback[0]["deliveryValidUntil"] = "2026-12-04T17:45:00+00:00"
+    assert _estimate_entries_contract_hash(entries) == _estimate_entries_contract_hash(readback)
+
+    readback[0]["deliveryValidUntil"] = "2026-12-04T17:50:00+00:00"
+    assert _estimate_entries_contract_hash(entries) != _estimate_entries_contract_hash(readback)
+    assert _estimate_entries_contract_hash(entries) != _estimate_entries_contract_hash(_ENTRIES)
 
 
 @pytest.mark.parametrize("readback_available", [True, False])

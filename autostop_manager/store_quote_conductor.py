@@ -4,6 +4,7 @@ import hashlib
 import json
 import re
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from typing import Any, ClassVar, Protocol
 
 from .action_contract import prepare_action_contract
@@ -1413,6 +1414,16 @@ def _estimate_entries_contract_hash(entries: Any) -> str:
                 "warranty": "",
                 "source": source,
             }
+            deadline = raw.get("deliveryValidUntil")
+            if deadline is not None:
+                # Both the input and the Store's UTC readback bind the same instant.
+                try:
+                    parsed_deadline = datetime.fromisoformat(deadline)
+                    if parsed_deadline.utcoffset() is not None:
+                        deadline = parsed_deadline.astimezone(UTC).isoformat()
+                except (TypeError, ValueError, OverflowError):
+                    pass  # The Store validates request fields before accepting the draft.
+                position["deliveryValidUntil"] = deadline
             if source == "conversation_added":
                 position["conversationContextHash"] = str(raw.get("conversationContextHash") or "").strip().casefold()
             else:
