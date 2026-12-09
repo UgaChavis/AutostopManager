@@ -775,6 +775,7 @@ def test_exact_quote_full_read_uses_quote_token_and_keeps_authorized_pii(monkeyp
 
     def fake_urlopen(request, **_kwargs):
         captured["authorization"] = request.headers["Authorization"]
+        captured["query"] = parse_qs(urlparse(request.full_url).query)
         return _Response(payload)
 
     monkeypatch.setattr(store_api_module, "urlopen", fake_urlopen)
@@ -787,12 +788,53 @@ def test_exact_quote_full_read_uses_quote_token_and_keeps_authorized_pii(monkeyp
     assert result["items"][0]["has_estimate_draft"] is False
     assert result["items"][0]["archived_at"] is None
     assert captured["authorization"] == "Bearer quote-secret"
+    assert captured["query"] == {"detail": ["full"], "quote_offers": ["active"]}
+
+    payload["warnings"] = ["quote_active_offers_truncated"]
+    truncated = _client(quote_token="quote-secret").entity_context(
+        entity="store_quote_request", entity_id="quote-1", detail="full"
+    )
+    assert truncated["ok"] is True
+    assert truncated["warnings"] == payload["warnings"]
 
     payload["items"][0]["has_estimate_draft"] = "false"
     invalid = _client(quote_token="quote-secret").entity_context(
         entity="store_quote_request", entity_id="quote-1", detail="full"
     )
     assert invalid["summary"]["error_code"] == "store_response_schema_invalid"
+
+
+def test_active_quote_truncation_warning_is_rejected_on_another_read(monkeypatch):
+    payload = _envelope(summary={"entity": "store_part", "entity_id": "part-1", "detail": "summary"})
+    payload["warnings"] = ["quote_active_offers_truncated"]
+    monkeypatch.setattr(store_api_module, "urlopen", lambda *_args, **_kwargs: _Response(payload))
+    result = _client().entity_context(entity="store_part", entity_id="part-1")
+    assert result["summary"]["error_code"] == "store_response_schema_invalid"
+
+
+def test_active_quote_preserves_store_oversized_response_error(monkeypatch):
+    payload = _envelope(
+        ok=False,
+        status="blocked",
+        summary={
+            "error_code": "AGENT_QUOTE_RESPONSE_TOO_LARGE",
+            "message": "Exact quote exceeds the response size limit.",
+        },
+    )
+    payload["meta"] = {"http_status": 413}
+
+    def reject_oversized(request, **_kwargs):
+        assert parse_qs(urlparse(request.full_url).query)["quote_offers"] == ["active"]
+        raise HTTPError(request.full_url, 413, "too large", {}, io.BytesIO(json.dumps(payload).encode()))
+
+    monkeypatch.setattr(store_api_module, "urlopen", reject_oversized)
+    result = _client(quote_token="quote-secret").entity_context(
+        entity="store_quote_request", entity_id="quote-1", detail="full"
+    )
+    assert result["ok"] is False
+    assert result["summary"] == payload["summary"]
+    assert result["meta"]["http_status"] == 413
+    assert result["meta"]["outcome_uncertain"] is False
 
 
 def test_exact_quote_full_read_fails_closed_without_quote_token():

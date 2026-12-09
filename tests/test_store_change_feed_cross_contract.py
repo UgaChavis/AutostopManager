@@ -60,7 +60,8 @@ from app.agent_change_feed_registry import (
 )
 from app.db import Base
 from app.models import AgentChangeClock, AgentEntityChange, Category, Manufacturer, Part
-from app.routers.agent import get_bootstrap_snapshot, get_digest
+from app.models import QuoteOffer, QuoteRequest, QuoteRequestItem
+from app.routers.agent import get_bootstrap_snapshot, get_digest, get_store_entity
 
 engine = create_engine("sqlite:///:memory:")
 Base.metadata.create_all(engine)
@@ -126,11 +127,43 @@ with Session(engine) as db:
         cursor = page["page"]["next_cursor"]
         if not page["page"]["has_more"]:
             break
+
+    settings.store_agent_quote_full_read_enabled = True
+    quote_principal = AgentPrincipalContext(
+        "synthetic-quote", "cross-contract", "synthetic", frozenset({"store:read", "store:read:quote_full"}),
+    )
+    db.add(QuoteRequest(
+        id="synthetic-quote", request_number=1, customer_name="Synthetic customer",
+        phone="+79990000000", delivery_method="PICKUP", status="WAITING_FOR_QUOTE",
+    ))
+    db.flush()
+    db.add(QuoteRequestItem(
+        id="synthetic-item", quote_request_id="synthetic-quote", part_description="Synthetic filter",
+        quantity=1, sort_order=1,
+    ))
+    db.flush()
+    active_quote = requested_mode == "changes_only" and "quote_offers" in inspect.signature(get_store_entity).parameters
+    db.add(QuoteOffer(
+        id="current", item_id="synthetic-item", part_name="Current synthetic offer", sale_price=100,
+    ))
+    db.add_all([
+        QuoteOffer(
+            id=f"legacy-{index}", item_id="synthetic-item", part_name="Replaced synthetic offer", sale_price=100,
+            publication_status="SUPERSEDED",
+        )
+        for index in range(501 if active_quote else 1)
+    ])
+    db.commit()
+    quote = get_store_entity(
+        "store_quote_request", "synthetic-quote", detail="full", db=db, principal=quote_principal,
+        **({"quote_offers": "active"} if active_quote else {}),
+    )
     print(json.dumps(jsonable_encoder({
         "bootstrap": bootstrap, "baseline": baseline, "pages": pages, "final_cursor": cursor,
         "entity_types": sorted(ALL_FEED_ENTITY_TYPES),
         "retention_negotiated": "export_retention" in digest_options,
         "requested_mode": requested_mode, "changes_only": "summary_mode" in digest_options,
+        "active_quote": active_quote, "quote": json.loads(quote.body) if active_quote else quote,
     })))
 engine.dispose()
 """
@@ -183,6 +216,29 @@ def _client():
         read_token="synthetic-only",
         manage_token="",
     )
+
+
+def test_real_store_exact_quote_accepts_active_projection_and_legacy_payload(serialized_store_feed, monkeypatch):
+    fixture = serialized_store_feed
+
+    def transport(request, **_kwargs):
+        url = urlparse(request.full_url)
+        assert url.path.endswith("/entities/store_quote_request/synthetic-quote")
+        assert parse_qs(url.query) == {"detail": ["full"], "quote_offers": ["active"]}
+        assert request.get_header("Authorization") == "Bearer synthetic-quote-token"
+        return _Response(json.dumps(fixture["quote"]).encode("utf-8"))
+
+    monkeypatch.setattr(store_api_module, "urlopen", transport)
+    client = StoreApiClient(
+        api_url="http://store.invalid/internal/agent/v1",
+        read_token="synthetic-only",
+        manage_token="",
+        quote_token="synthetic-quote-token",
+    )
+    response = client.entity_context(entity="store_quote_request", entity_id="synthetic-quote", detail="full")
+    assert response["ok"] is True
+    offer_ids = {offer["offer_id"] for offer in response["items"][0]["items"][0]["offers"]}
+    assert offer_ids == ({"current"} if fixture["active_quote"] else {"current", "legacy-0"})
 
 
 def test_real_store_feed_survives_validation_replay_and_ack(serialized_store_feed, monkeypatch, tmp_path):

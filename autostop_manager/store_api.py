@@ -575,6 +575,7 @@ _SOURCING_WARNING_VALUES = frozenset(
         "armtek_rate_limited",
     }
 )
+_ACTIVE_QUOTE_OFFERS_WARNING = "quote_active_offers_truncated"
 _WARNING_VALUES = _SOURCING_WARNING_VALUES | frozenset(
     {
         "since_replayed_from_change_feed_origin_for_no_skip",
@@ -857,18 +858,21 @@ class StoreApiClient:
             raise ValueError("unsupported store detail level")
         if normalized_detail == "full_with_vin_photo" and normalized_entity != "store_quote_request":
             raise ValueError("full_with_vin_photo is available only for store_quote_request")
+        full_quote = normalized_entity == "store_quote_request" and normalized_detail in {"full", "full_with_vin_photo"}
+        query = {"detail": normalized_detail}
+        if full_quote:
+            query["quote_offers"] = "active"
         path = f"/entities/{quote(normalized_entity, safe='')}/{quote(normalized_id, safe='')}"
         return self._request(
             "GET",
             path,
-            query={"detail": normalized_detail},
+            query=query,
             expected_item_limit=1,
             expected_change_limit=0,
             response_contract="entity",
             expected_entity=normalized_entity,
             expected_detail=normalized_detail,
-            quote_access=normalized_entity == "store_quote_request"
-            and normalized_detail in {"full", "full_with_vin_photo"},
+            quote_access=full_quote,
         )
 
     def quote_vin_photo_preview(
@@ -1933,7 +1937,14 @@ def _validate_contract_payload(
     if not payload["ok"]:
         _validate_error_payload(payload)
         return
-    if any(warning not in _WARNING_VALUES for warning in payload.get("warnings") or []):
+    allowed_warnings = _WARNING_VALUES
+    if (
+        response_contract == "entity"
+        and expected_entity == "store_quote_request"
+        and expected_detail in {"full", "full_with_vin_photo"}
+    ):
+        allowed_warnings |= {_ACTIVE_QUOTE_OFFERS_WARNING}
+    if any(warning not in allowed_warnings for warning in payload.get("warnings") or []):
         raise ValueError("Store response contains a non-allowlisted warning")
     if _SOURCING_WARNING_VALUES.intersection(payload.get("warnings") or []) and (
         response_contract != "search" or expected_entity != "store_sourcing_offer"

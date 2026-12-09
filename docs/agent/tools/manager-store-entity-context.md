@@ -21,6 +21,7 @@ Defaults: `{"detail":"summary"}`.
 ```
 
 Выход: Store envelope format=store_agent_v1: ok/status/summary/items/changes/page/warnings/meta/generated_at.; page gives has_more/next_cursor/replay_cursor/limit; meta preserves source snapshot/principal context. Errors use summary.error_code/message/details..
+Для точной проценки `full` и `full_with_vin_photo` Manager запрашивает действующие предложения. Предупреждение `quote_active_offers_truncated` означает, что часть действующих предложений не поместилась в ответ. История заменённых вариантов доступна в карточке Store Admin V2.
 Ошибки и неполнота: Unsupported entity, lookup-only store_sourcing_offer, missing/oversized entity_id or unsupported detail are rejected before HTTP. full_with_vin_photo is allowed only for store_quote_request. The integration returns a Store blocked/error envelope; transport/auth and source errors retain summary.error_code and sanitized meta.http_status..
 
 - Private Store read; do not send returned business data to public web or persist it in the general source registry.
