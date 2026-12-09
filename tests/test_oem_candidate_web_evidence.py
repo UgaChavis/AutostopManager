@@ -1,6 +1,9 @@
 from __future__ import annotations
 
 import json
+
+import pytest
+
 import autostop_manager.oem_candidate_web_evidence as evidence
 import autostop_manager.web_research_gateway as web_gateway
 
@@ -140,6 +143,60 @@ def test_live_search_uses_gateway_with_vin_free_query_and_returns_only_weak_publ
     assert item["next_manual_step"]["code"] == "confirm_in_vin_specific_epc"
     assert result["status"] == "public_reference_found_needs_epc_confirmation"
     assert any(action["code"] == "confirm_in_vin_specific_epc" for action in result["manual_actions"])
+
+
+@pytest.mark.parametrize("gateway_ok", [True, False])
+def test_live_search_reuses_exact_query_within_one_invocation(monkeypatch, gateway_ok):
+    queries = []
+
+    def fake_gateway(*, query, **_kwargs):
+        queries.append(query)
+        return {
+            "ok": gateway_ok,
+            "results": [{"url": "https://www.nhtsa.gov/recalls/4H0615301", "title": "AUDI 4H0 615 301"}],
+        }
+
+    monkeypatch.setattr(evidence, "research_part_public_evidence", fake_gateway)
+    candidates = [
+        _candidate(name="First catalog description"),
+        _candidate(name="Second catalog description", position_match="conflict"),
+        _candidate(name="Third catalog description"),
+    ]
+
+    requested_part = f"передние колодки {_VIN_LIKE}"
+    result = evidence.verify_oem_candidates_web(candidates=candidates, requested_part=requested_part, live_search=True)
+
+    items = result["candidate_evidence"]
+    assert [item["name"] for item in items] == [candidate["name"].upper() for candidate in candidates]
+    assert [item["candidate_index"] for item in items] == [1, 2, 3]
+    assert all(item["query"] == queries[0] for item in items)
+    assert "4H0 615 301" in queries[0]
+    assert _VIN_LIKE not in queries[0]
+    assert len(queries) == 1
+    expected_evidence_status = "public_reference_found" if gateway_ok else "search_failed"
+    assert [item["evidence_status"] for item in items] == [expected_evidence_status] * 3
+    assert items[0]["contradictions"] == []
+    assert items[1]["contradictions"][0]["code"] == "candidate_position_conflict"
+
+    evidence.verify_oem_candidates_web(candidates=candidates, requested_part=requested_part, live_search=True)
+
+    assert queries == [items[0]["query"]] * 2
+
+
+def test_live_search_queries_distinct_candidates_separately(monkeypatch):
+    queries = []
+
+    def fake_gateway(*, query, **_kwargs):
+        queries.append(query)
+        return {"ok": True, "results": []}
+
+    monkeypatch.setattr(evidence, "research_part_public_evidence", fake_gateway)
+    candidates = [_candidate(part_number=number) for number in ("4H0 615 301", "4H0 615 302", "4H0 615 303")]
+
+    result = evidence.verify_oem_candidates_web(candidates=candidates, live_search=True)
+
+    assert queries == [item["query"] for item in result["candidate_evidence"]]
+    assert len(set(queries)) == 3
 
 
 def test_unallowlisted_search_result_is_not_used_as_evidence(monkeypatch):
