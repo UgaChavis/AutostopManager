@@ -24,6 +24,7 @@ from autostop_manager.store_integration import STORE_DOMAIN_ACTIONS, StoreIntegr
 
 
 _STORE_PRODUCER = r"""
+import inspect
 import json
 import socket
 import sys
@@ -59,7 +60,7 @@ from app.agent_change_feed_registry import (
 )
 from app.db import Base
 from app.models import AgentChangeClock, AgentEntityChange, Category, Manufacturer, Part
-from app.routers.agent import get_digest
+from app.routers.agent import get_bootstrap_snapshot, get_digest
 
 engine = create_engine("sqlite:///:memory:")
 Base.metadata.create_all(engine)
@@ -67,6 +68,13 @@ principal = AgentPrincipalContext("synthetic", "cross-contract", "synthetic", fr
 timestamp = datetime(2026, 11, 6, 12, 0, tzinfo=timezone.utc)
 def entity_id(entity):
     return "store_state" if entity == "store_state" else "synthetic-" + entity.removeprefix("store_")
+
+def retention_options(handler):
+    if sys.argv[2] == "negotiated" and "export_retention" in inspect.signature(handler).parameters:
+        return {"export_retention": "1"}
+    return {}
+
+digest_options = retention_options(get_digest)
 
 with Session(engine) as db:
     db.add_all([
@@ -85,7 +93,8 @@ with Session(engine) as db:
     clock.generation = "11111111-1111-4111-8111-111111111111"
     clock.current_sequence = 0
     db.commit()
-    baseline = get_digest(baseline=True, since=None, cursor=None, limit=5, db=db, principal=principal)
+    bootstrap = get_bootstrap_snapshot(db=db, principal=principal, **retention_options(get_bootstrap_snapshot))
+    baseline = get_digest(baseline=True, since=None, cursor=None, limit=5, db=db, principal=principal, **digest_options)
     for index, entity in enumerate(sorted(ALL_FEED_ENTITY_TYPES), 1):
         deleted = entity in COMPATIBILITY_ENTITY_TYPES - {"store_part"} or entity == "store_service_principal_credential"
         relations = RELATED_REF_FIELDS.get(TABLE_BY_ENTITY_TYPE.get(entity), ())
@@ -104,26 +113,27 @@ with Session(engine) as db:
     pages = {}
     cursor = baseline["page"]["next_cursor"]
     while True:
-        page = get_digest(baseline=False, since=None, cursor=cursor, limit=5, db=db, principal=principal)
+        page = get_digest(baseline=False, since=None, cursor=cursor, limit=5, db=db, principal=principal, **digest_options)
         pages[cursor] = page
         replay_cursor = page["page"]["replay_cursor"]
         if replay_cursor:
             pages[replay_cursor] = get_digest(
-                baseline=False, since=None, cursor=replay_cursor, limit=5, db=db, principal=principal,
+                baseline=False, since=None, cursor=replay_cursor, limit=5, db=db, principal=principal, **digest_options,
             )
         cursor = page["page"]["next_cursor"]
         if not page["page"]["has_more"]:
             break
     print(json.dumps(jsonable_encoder({
-        "baseline": baseline, "pages": pages, "final_cursor": cursor,
+        "bootstrap": bootstrap, "baseline": baseline, "pages": pages, "final_cursor": cursor,
         "entity_types": sorted(ALL_FEED_ENTITY_TYPES),
+        "retention_negotiated": bool(digest_options),
     })))
 engine.dispose()
 """
 
 
-@pytest.fixture(scope="module")
-def serialized_store_feed(tmp_path_factory):
+@pytest.fixture(scope="module", params=["legacy", "negotiated"])
+def serialized_store_feed(tmp_path_factory, request):
     root = os.environ.get("AUTOSTOP_STORE_CONTRACT_ROOT")
     python = os.environ.get("AUTOSTOP_STORE_CONTRACT_PYTHON")
     if not root or not python:
@@ -145,7 +155,7 @@ def serialized_store_feed(tmp_path_factory):
         }
     )
     result = subprocess.run(
-        [python, "-B", "-c", _STORE_PRODUCER, str(Path(root).resolve())],
+        [python, "-B", "-c", _STORE_PRODUCER, str(Path(root).resolve()), request.param],
         cwd=scratch,
         env=environment,
         capture_output=True,
@@ -188,7 +198,11 @@ def test_real_store_feed_survives_validation_replay_and_ack(serialized_store_fee
 
     def transport(request, **_kwargs):
         assert request.get_method() == "GET"
-        query = parse_qs(urlparse(request.full_url).query)
+        assert request.get_header("X-store-export-retention") == "1"
+        url = urlparse(request.full_url)
+        if url.path.endswith("/bootstrap-snapshot"):
+            return _Response(json.dumps(fixture["bootstrap"]).encode("utf-8"))
+        query = parse_qs(url.query)
         requests.append(query)
         if query["baseline"] == ["true"]:
             page = fixture["baseline"]
@@ -199,8 +213,17 @@ def test_real_store_feed_survives_validation_replay_and_ack(serialized_store_fee
     monkeypatch.setattr(store_api_module, "urlopen", transport)
     state = StoreState(tmp_path / "manager.sqlite3")
     integration = StoreIntegration(client=_client(), store=state)
+    bootstrap = integration.runtime_status(bootstrap_snapshot=True)
     baseline = integration.digest(limit=5)
+    assert bootstrap["ok"] is True, bootstrap
     assert baseline["ok"] is True, baseline
+    expected_retention = (
+        {"enabled": False, "full_history_hours": 24, "counts_scope": "retained_records"}
+        if fixture["retention_negotiated"]
+        else None
+    )
+    assert bootstrap["summary"]["marketplaces"]["export_errors"].get("retention") == expected_retention
+    assert baseline["summary"]["marketplace_errors"].get("retention") == expected_retention
     assert baseline["status"] == "baseline"
     start_cursor = state.get_store_checkpoint()["cursor"]
     delivery = integration.digest(limit=5)
@@ -217,6 +240,7 @@ def test_real_store_feed_survives_validation_replay_and_ack(serialized_store_fee
         replay = integration.digest(limit=5)
         assert replay["ok"] is True, replay
         assert replay["items"] == delivery["items"]
+        assert replay["summary"]["marketplace_errors"].get("retention") == expected_retention
         assert replay["page"]["ack_token"] == delivery["page"]["ack_token"]
         assert replay["meta"]["replayed_delivery"] is True
         observed.extend(delivery["items"])

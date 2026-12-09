@@ -21,7 +21,7 @@ Codex → native Manager MCP (`:41931/mcp`) → adapter → loopback `AUTOSTOP_S
 | `store_quote_conductor` → owner Admin V2 | `start/status/evidence/draft/publish/reopen/order/handoff/decline`; quote/run/revision | Status читает. `apply` включает собственную проверку Store. Отдельный `dry_run` и `apply` используют разные ключи по [F4](../modules/F4.md). |
 | `store_owner_api` → `/api/v1` | Текущий operation_id, typed path/query/body, mode, target/revision/contract/proof | GET читает; prepare проверяет input, dry_run — metadata, apply — запись. High-risk нужен dry-run proof/readback. |
 
-В отчётах об ошибках выгрузки `/digest` и `/bootstrap-snapshot` поле `retention` может указывать срок полной истории в часах. Если `counts_scope` равен `retained_records`, счётчики учитывают только сохранённые записи.
+В отчётах об ошибках выгрузки `/digest` и `/bootstrap-snapshot` поле `retention` может указывать срок полной истории в часах. При `counts_scope: retained_records` счётчики учитывают только сохранённые записи, в том числе в поле `all_time`. Ответ без `retention` не подтверждает полноту истории.
 
 Owner query проверяется по текущему OpenAPI до нормализации. Допустимый `null` необязательного параметра означает отсутствие параметра: он исключается до query/plan hash, dry-run и отправки. Обязательный `null` возвращает `store_owner_query_null_unrepresentable` до отправки; строка `"None"`, `false`, `0`, значения списков и JSON body сохраняют прежнюю семантику. При изменении подготовленного плана нельзя переиспользовать старый write proof или считать изменённый URL повтором неизвестного исхода.
 
@@ -37,7 +37,7 @@ Allowlisted management actions: `assign_quote_request`, `set_quote_request_statu
 
 Sourcing — lookup-only: `store_sourcing_offer` не поддерживает entity context.
 Для точной закупки передай артикул в `query` и бренд в `filters.exact_brand`. Этот режим ограничивает поиск точным артикулом и брендом. При включении ARMTEK его `filters.armtek_brand` должен совпадать с `exact_brand` без учёта регистра.
-Если установленный Store ещё не поддерживает `exact_brand`, используй обычный поиск и сверяй бренд и артикул в выдаче.
+Если Store вернул `AGENT_FILTERS_INVALID` и в `summary.details.allowed` отсутствует `exact_brand`, используй обычный поиск и сверяй бренд и артикул в выдаче.
 Для точного запроса ARMTEK передавай артикул в `query`, бренд в `filters.armtek_brand` и нужное количество в `filters.required_qty`. Без заданного количества ARMTEK проверяет одну единицу. Для сравнения поставщиков используй `limit>=4` и сверяй `summary.armtek_status` вместе с `provider=armtek` в выдаче. Проверяй `warnings`, ориентировочную `estimated_delivery_at`, гарантированную `guaranteed_delivery_at` и вероятность `delivery_probability_percent`. При `partial` уточни неполные условия. При `armtek_rate_limited` дождись окончания паузы. См. [справочник ARMTEK](armtek.md).
 Для ROSSKO и BERG передавай требуемое количество в `filters.required_qty` и сверяй точную позицию, `available_qty`, `lead_time_days` и `availability`. `lead_time_days=0` означает получение сегодня по подтверждённым условиям источника, `null` означает неизвестный числовой срок. Для BERG текст `availability` уточняет доставку или самовывоз у поставщика. Для ARMTEK `lead_time_days` служит для сравнения, а клиентский срок определяется именованными датами по [F4](../modules/F4.md).
 Если ROSSKO или BERG подтвердили календарную дату и срок заказа, закрытый поиск
