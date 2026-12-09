@@ -270,6 +270,7 @@ async def _check_restart(root):
             first.kill()
             with pytest.raises(EOFError, match="bridge exited before replying"):
                 await task
+            await asyncio.wait_for(first.wait(), TIMEOUT)
         finally:
             if not task.done():
                 task.cancel()

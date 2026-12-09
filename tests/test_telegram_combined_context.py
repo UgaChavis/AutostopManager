@@ -74,12 +74,17 @@ def test_handoff_rechecks_shared_recipient_after_client_context_await(tmp_path, 
             ]
             entered, release = asyncio.Event(), asyncio.Event()
             original = runtime.client.get_messages
+            owner_history_at_preview = await original(OWNER, limit=1)
             other_exact_reads = 0
 
             async def blocked(entity, *, ids=None, limit=None, offset_id=None):
                 nonlocal other_exact_reads
+                peer = getattr(entity, "id", entity)
+                # Even if recipient history has not caught up, an uncertain send must block the next handoff.
+                if release.is_set() and peer == OWNER and ids is None and limit == 1:
+                    return owner_history_at_preview
                 result = await original(entity, ids=ids, limit=limit, offset_id=offset_id)
-                if getattr(entity, "id", entity) == OTHER and isinstance(ids, list):
+                if peer == OTHER and isinstance(ids, list):
                     other_exact_reads += 1
                     # First exact read binds the job; the second is final
                     # revalidation after the owner's send guard has passed.
