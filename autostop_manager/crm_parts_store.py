@@ -6,7 +6,6 @@ cannot change cards in another column, place orders, or publish Store offers.
 
 from __future__ import annotations
 
-import asyncio
 import re
 from collections.abc import Awaitable, Callable, Mapping
 from contextlib import AsyncExitStack
@@ -14,6 +13,7 @@ from datetime import timedelta
 from functools import partial
 from typing import Any, Protocol
 
+import anyio
 import httpx
 from mcp import ClientSession
 from mcp.client.streamable_http import streamable_http_client
@@ -119,7 +119,9 @@ class LoopbackCrmPartsStoreTransport:
         result = None
         write_attempted = False
         try:
-            async with asyncio.timeout(_OPERATION_TIMEOUT_SECONDS) as deadline, AsyncExitStack() as stack:
+            async with AsyncExitStack() as stack:
+                # Keep the deadline active through MCP teardown and its background tasks.
+                deadline = stack.enter_context(anyio.fail_after(_OPERATION_TIMEOUT_SECONDS))
                 session: ClientSession | None = None
                 hashes: dict[str, str] = {}
 
@@ -143,7 +145,7 @@ class LoopbackCrmPartsStoreTransport:
                         hashes[name] = schema_hash
                     except Exception:  # noqa: BLE001 - no raw operation has been attempted
                         return _failure("crm_mcp_transport_failed")
-                    if deadline.expired():
+                    if anyio.current_time() >= deadline.deadline:
                         return _failure("crm_mcp_transport_failed")
                     write_attempted |= is_write
                     try:
@@ -171,7 +173,7 @@ class LoopbackCrmPartsStoreTransport:
             streamable_http_client(self._config.url, http_client=http_client)
         )
         session = await stack.enter_async_context(ClientSession(read, write))
-        async with asyncio.timeout(_TIMEOUT_SECONDS):
+        with anyio.fail_after(_TIMEOUT_SECONDS):
             await session.initialize()
         return session
 

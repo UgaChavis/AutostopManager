@@ -1,11 +1,14 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
 from typing import Any
 
+import httpx
 import pytest
+from mcp.types import LATEST_PROTOCOL_VERSION
 
 from autostop_manager import crm_parts_store
 from autostop_manager.config import CrmMcpConnectionConfig
@@ -262,6 +265,54 @@ def test_crm_session_initialization_has_its_own_deadline(monkeypatch, loopback_g
     assert result["error"] == "crm_mcp_transport_failed"
     assert result["status"] == "blocked"
     assert calls == []
+
+
+def test_crm_deadline_also_bounds_streamable_http_session_cleanup(monkeypatch):
+    calls = []
+
+    async def respond(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET":
+            return httpx.Response(405)
+        if request.method == "DELETE":
+            await asyncio.sleep(5)
+            return httpx.Response(204)
+
+        message = json.loads(request.content)
+        method = message["method"]
+        calls.append(method)
+        if method == "notifications/initialized":
+            return httpx.Response(202)
+        if method == "tools/call":
+            await asyncio.sleep(5)
+            return httpx.Response(503)
+        assert method == "initialize"
+        return httpx.Response(
+            200,
+            headers={"mcp-session-id": "synthetic-session"},
+            json={
+                "jsonrpc": "2.0",
+                "id": message["id"],
+                "result": {
+                    "protocolVersion": LATEST_PROTOCOL_VERSION,
+                    "capabilities": {},
+                    "serverInfo": {"name": "synthetic", "version": "1"},
+                },
+            },
+        )
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(respond))
+    monkeypatch.setattr(crm_parts_store.httpx, "AsyncClient", lambda **_kwargs: client)
+    monkeypatch.setattr(crm_parts_store, "_OPERATION_TIMEOUT_SECONDS", 0.2)
+    transport = crm_parts_store.LoopbackCrmPartsStoreTransport(
+        CrmMcpConnectionConfig(configured=True, url="http://crm.invalid/mcp", bearer_token="synthetic")
+    )
+
+    result = asyncio.run(
+        asyncio.wait_for(transport._run_async(lambda call: call("get_card", {"card_id": "synthetic"})), 1)
+    )
+    assert result["error"] == "crm_mcp_transport_failed"
+    assert result["outcome_uncertain"] is False
+    assert calls == ["initialize", "notifications/initialized", "tools/call"]
 
 
 @pytest.mark.parametrize("stalled_capability", ["get_card", "update_card"])
