@@ -618,6 +618,9 @@ def test_work_deploy_restores_transport_and_rolls_back_failed_checks(
     monitor_env = tmp_path / "monitor.env"
     automation_group_helper_called = tmp_path / "automation-group-helper-called"
     voice_checked = tmp_path / "voice-checked"
+    readiness_reported = tmp_path / "readiness-reported"
+    bridge_cwd = tmp_path / "proc" / "123" / "cwd"
+    bridge_cwd.parent.mkdir(parents=True)
     transport_status: dict[str, object] = {
         "ok": True,
         "authorized": True,
@@ -634,9 +637,11 @@ def test_work_deploy_restores_transport_and_rolls_back_failed_checks(
         receipt_status["intake_reconciliation"] = (
             "complete" if receipt_case in {"false_complete", "unavailable"} else receipt_case
         )
+    inbox_schema_source = "INBOX_SCHEMA_VERSION = 1\nSUPPORTED_INBOX_SCHEMA_VERSIONS = (1,)\n"
     source.mkdir()
     for relative_path, content in {
         ".fixture notes": "Tracked fixture file\n",
+        "autostop_manager/telegram_inbox.py": inbox_schema_source,
         "deploy/systemd/autostop-work-telegram.service": "[Service]\nExecStart=/bin/true\n",
         "scripts/ensure-automation-group.sh": (
             '#!/usr/bin/env bash\nset -eu\nprintf called > "$FAKE_AUTOMATION_GROUP_HELPER_CALLED"\n'
@@ -659,9 +664,6 @@ def test_work_deploy_restores_transport_and_rolls_back_failed_checks(
         (source / preflight_error).write_text("Reserved metadata must be generated during deploy\n")
     incompatible_inbox = preflight_error in {"incompatible_inbox", "incompatible_inbox_first_release"}
     if incompatible_inbox:
-        candidate_inbox = source / "autostop_manager" / "telegram_inbox.py"
-        candidate_inbox.parent.mkdir()
-        candidate_inbox.write_text("SUPPORTED_INBOX_SCHEMA_VERSIONS = (1,)\n", encoding="utf-8")
         with sqlite3.connect(inbox_db) as connection:
             connection.execute("CREATE TABLE metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
             connection.execute("INSERT INTO metadata VALUES ('schema_version', '2')")
@@ -696,6 +698,14 @@ def test_work_deploy_restores_transport_and_rolls_back_failed_checks(
             "#!/bin/sh\n"
             'case "$*" in *"telegram_bridge --account work status"*)\n'
             '  if [ -f "$FAKE_VOICE_CHECKED" ]; then\n'
+            '    if [ ! -f "$FAKE_READINESS_REPORTED" ]; then\n'
+            '      touch "$FAKE_READINESS_REPORTED"\n'
+            "      exec /usr/bin/python3 -I -c '\n"
+            "import json, os\n"
+            'status = json.loads(os.environ["FAKE_TRANSPORT_STATUS"])\n'
+            'status["release_activated_for"] = os.path.realpath(os.environ["PYTHONPATH"])\n'
+            "print(json.dumps(status))\n'\n"
+            "    fi\n"
             "    printf '%s\\n' \"$FAKE_RECEIPT_STATUS\"\n"
             '    exit "$FAKE_RECEIPT_EXIT"\n'
             "  fi\n"
@@ -721,6 +731,8 @@ def test_work_deploy_restores_transport_and_rolls_back_failed_checks(
     first_release = preflight_error in {"checksum", "incompatible_inbox_first_release"}
     initial_releases = set()
     if not first_release:
+        (previous_release / "autostop_manager").mkdir(parents=True)
+        (previous_release / "autostop_manager" / "telegram_inbox.py").write_text(inbox_schema_source, encoding="utf-8")
         (previous_release / "deploy" / "systemd").mkdir(parents=True)
         (previous_release / "scripts").mkdir()
         (previous_release / "deploy" / "systemd" / "autostop-work-telegram.service").write_text(
@@ -753,13 +765,23 @@ def test_work_deploy_restores_transport_and_rolls_back_failed_checks(
         "set -eu\n"
         'case "$1" in\n'
         "  show)\n"
-        '    case "$*" in *LoadState*) printf "%s" "$FAKE_LOAD_STATE" ;; *ActiveState*) cat "$FAKE_ACTIVE_STATE_PATH" ;; *) cat "$FAKE_UNIT_STATE_PATH" ;; esac\n'
+        '    case "$*" in\n'
+        '      *LoadState*) printf "%s" "$FAKE_LOAD_STATE" ;;\n'
+        '      *ActiveState*) cat "$FAKE_ACTIVE_STATE_PATH" ;;\n'
+        "      *MainPID*) printf 123 ;;\n"
+        '      *) cat "$FAKE_UNIT_STATE_PATH" ;;\n'
+        "    esac\n"
         "    exit 0\n"
         "    ;;\n"
         '  is-active) [[ "$(cat "$FAKE_ACTIVE_STATE_PATH")" == active ]]; exit $? ;;\n'
         '  stop) touch "$FAKE_BRIDGE_STOPPED"; printf inactive > "$FAKE_ACTIVE_STATE_PATH"; exit 0 ;;\n'
-        '  enable) printf enabled > "$FAKE_UNIT_STATE_PATH"; '
-        '    [[ "${2:-}" != --now ]] || printf active > "$FAKE_ACTIVE_STATE_PATH"; exit 0 ;;\n'
+        "  enable)\n"
+        '    printf enabled > "$FAKE_UNIT_STATE_PATH"\n'
+        '    if [[ "${2:-}" == --now ]]; then\n'
+        '      ln -sfn -- "$(readlink -e -- "$FAKE_CURRENT_LINK")" "$FAKE_BRIDGE_CWD"\n'
+        '      printf active > "$FAKE_ACTIVE_STATE_PATH"\n'
+        "    fi\n"
+        "    exit 0 ;;\n"
         "  daemon-reload)\n"
         "    count=0\n"
         '    [[ -f "$FAKE_SYSTEMCTL_COUNT_FILE" ]] && count=$(cat "$FAKE_SYSTEMCTL_COUNT_FILE")\n'
@@ -788,6 +810,7 @@ def test_work_deploy_restores_transport_and_rolls_back_failed_checks(
         'monitor_env="/etc/autostop-work-telegram/monitor.env"': f'monitor_env="{monitor_env}"',
         'control_lock="/run/autostop-work-telegram-control.lock"': f'control_lock="{tmp_path / "control.lock"}"',
         "/var/lib/autostop-work-telegram/inbound.sqlite3": str(inbox_db),
+        "/proc/${pid}/cwd": str(tmp_path / "proc" / "${pid}" / "cwd"),
     }
     for old, new in replacements.items():
         assert old in script_text
@@ -807,6 +830,9 @@ def test_work_deploy_restores_transport_and_rolls_back_failed_checks(
         "FAKE_ACTIVE_STATE_PATH": str(active_state_path),
         "FAKE_UNIT_STATE_PATH": str(unit_state_path),
         "FAKE_VOICE_CHECKED": str(voice_checked),
+        "FAKE_READINESS_REPORTED": str(readiness_reported),
+        "FAKE_CURRENT_LINK": str(release_root / "current"),
+        "FAKE_BRIDGE_CWD": str(bridge_cwd),
         "FAKE_TRANSPORT_STATUS": json.dumps(transport_status),
         "FAKE_RECEIPT_STATUS": "{invalid" if receipt_case == "malformed" else json.dumps(receipt_status),
         "FAKE_RECEIPT_EXIT": "1" if receipt_case == "unavailable" else "0",
