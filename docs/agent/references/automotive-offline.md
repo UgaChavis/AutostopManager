@@ -115,8 +115,14 @@ systemd `MemoryDenyWriteExecute=yes`, без разрешения executable mem
 запрещено: ordinary decode использует тот же pinned no-network code path,
 не создаёт namespace и не требует снятия systemd guards.
 
-Каждый decode независимо проверяет hashes только своего provider; отсутствие
-Corgi DB не блокирует vininfo. Timeout<=30s, output<=100KB, credentials/NODE_OPTIONS
+Одиночный вызов Corgi полностью проверяет хеши своих файлов. В пакете Corgi
+эта проверка выполняется один раз на первой допустимой строке. До и после
+каждой расшифровки пакет сверяет метаданные файлов и указатель runtime. При
+изменении пакет отклоняет текущий результат и прекращает расшифровку. Если
+итоговая проверка завершилась в момент дедлайна пакета или позже, строка
+получает статус `deadline_exceeded` без данных автомобиля.
+vininfo проверяет хеши своих файлов независимо и работает без базы Corgi.
+Timeout<=30s, output<=100KB, credentials/NODE_OPTIONS
 не наследуются, errors не возвращают raw stderr/customer identifier.
 Нет factory EPC, OE/fitment доказательства или полномочия CRM/Store записи.
 Полное сохранение prepared/current/previous runtime необходимо для rollback;

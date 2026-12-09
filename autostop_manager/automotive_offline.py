@@ -461,6 +461,8 @@ def _decode_corgi(
             return rechecked.response(normalized)
     if error:
         return _decoder_error(tool_id, error, normalized)
+    if batch is not None and time.monotonic() >= batch.expires:
+        return _CorgiUnavailable("deadline_exceeded", warning="batch_deadline_exceeded").response(normalized)
     profile = decoded.get("vehicle_profile", {})
     data = {
         **decoded,
