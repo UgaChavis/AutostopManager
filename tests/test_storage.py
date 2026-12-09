@@ -38,6 +38,34 @@ def _insert_store_conductor_run(
             )
 
 
+def test_run_reads_use_committed_snapshot_without_migration_during_write(tmp_path, monkeypatch):
+    store = StoreState(tmp_path / "memory.sqlite3")
+    _insert_store_conductor_run(store, status="executing", checkpoint={})
+    with store.connect() as writer:
+        writer.execute("PRAGMA journal_mode = WAL")
+        writer.execute("BEGIN IMMEDIATE")
+        writer.execute("UPDATE manager_runs SET summary='uncommitted' WHERE id = 1")
+
+        def unexpected_migration(_store):
+            pytest.fail("an initialized schema needs no migration on reads")
+
+        monkeypatch.setattr(StoreState, "initialize", unexpected_migration)
+        assert store.get_manager_run(1)["item"]["summary"] == ""
+        assert store.list_manager_runs(include_events=True)["items"][0]["summary"] == ""
+        assert store.list_active_manager_runs()["items"][0]["id"] == 1
+
+
+def test_run_reads_repair_existing_schema_when_needed(tmp_path):
+    store = StoreState(tmp_path / "memory.sqlite3")
+    _insert_store_conductor_run(store, status="executing", checkpoint={})
+    with store.connect() as conn:
+        conn.execute("DROP INDEX idx_manager_runs_idempotency")
+
+    assert store.get_manager_run(1)["ok"] is True
+    with store.connect() as conn:
+        assert conn.execute("SELECT name FROM sqlite_schema WHERE name = 'idx_manager_runs_idempotency'").fetchone()
+
+
 def test_store_quote_conductor_release_readiness_is_aggregate_and_read_only(tmp_path):
     db_path = tmp_path / "memory.sqlite3"
     store = StoreState(db_path)

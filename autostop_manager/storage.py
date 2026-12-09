@@ -1415,6 +1415,57 @@ def _store_checkpoint_result(row: sqlite3.Row | None, stream: str) -> dict[str, 
     return {"ok": True, "exists": True, **item}
 
 
+_SCHEMA_UPGRADE_COLUMNS = {
+    "manager_runs": {
+        "workflow_id": "TEXT NOT NULL DEFAULT ''",
+        "request_id": "TEXT NOT NULL DEFAULT ''",
+        "idempotency_key": "TEXT NOT NULL DEFAULT ''",
+        "correlation_id": "TEXT NOT NULL DEFAULT ''",
+        "actor": "TEXT NOT NULL DEFAULT 'codex-owner-agent'",
+        "scope_json": "TEXT NOT NULL DEFAULT '{}'",
+        "selected_ids_json": "TEXT NOT NULL DEFAULT '[]'",
+        "checkpoint_json": "TEXT NOT NULL DEFAULT '{}'",
+        "compensation_json": "TEXT NOT NULL DEFAULT '[]'",
+        "state_version": "INTEGER NOT NULL DEFAULT 1",
+    },
+    "store_checkpoints": {
+        "traversal_cursor": "TEXT",
+        "traversal_refs_json": "TEXT NOT NULL DEFAULT '[]'",
+        "traversal_baseline": "INTEGER NOT NULL DEFAULT 0",
+        "traversal_snapshot_at": "TEXT",
+        "pending_cursor": "TEXT",
+        "pending_request_cursor": "TEXT",
+        "pending_request_since": "TEXT",
+        "pending_refs_json": "TEXT NOT NULL DEFAULT '[]'",
+        "pending_page_refs_json": "TEXT NOT NULL DEFAULT '[]'",
+        "pending_baseline": "INTEGER NOT NULL DEFAULT 0",
+        "pending_page_has_more": "INTEGER NOT NULL DEFAULT 0",
+        "pending_page_limit": "INTEGER NOT NULL DEFAULT 25",
+        "pending_snapshot_at": "TEXT",
+        "pending_delivery_token": "TEXT",
+        "last_ack_cursor": "TEXT",
+        "last_ack_delivery_token": "TEXT",
+        "last_ack_snapshot_at": "TEXT",
+        "last_ack_was_final": "INTEGER NOT NULL DEFAULT 0",
+    },
+}
+
+
+_RUN_SCHEMA_OBJECTS = frozenset(
+    {
+        "manager_runs",
+        "manager_run_events",
+        "manager_run_external_steps",
+        "store_checkpoints",
+        "idx_manager_runs_status",
+        "idx_manager_run_events_run_id",
+        "idx_manager_run_external_steps_run_id",
+        "idx_store_checkpoints_status",
+        "idx_manager_runs_idempotency",
+    }
+)
+
+
 @dataclass(frozen=True)
 class StoreState:
     db_path: Path | None = None
@@ -1549,45 +1600,30 @@ class StoreState:
             )
 
     def _ensure_columns(self, conn: sqlite3.Connection) -> None:
-        desired = {
-            "manager_runs": {
-                "workflow_id": "TEXT NOT NULL DEFAULT ''",
-                "request_id": "TEXT NOT NULL DEFAULT ''",
-                "idempotency_key": "TEXT NOT NULL DEFAULT ''",
-                "correlation_id": "TEXT NOT NULL DEFAULT ''",
-                "actor": "TEXT NOT NULL DEFAULT 'codex-owner-agent'",
-                "scope_json": "TEXT NOT NULL DEFAULT '{}'",
-                "selected_ids_json": "TEXT NOT NULL DEFAULT '[]'",
-                "checkpoint_json": "TEXT NOT NULL DEFAULT '{}'",
-                "compensation_json": "TEXT NOT NULL DEFAULT '[]'",
-                "state_version": "INTEGER NOT NULL DEFAULT 1",
-            },
-            "store_checkpoints": {
-                "traversal_cursor": "TEXT",
-                "traversal_refs_json": "TEXT NOT NULL DEFAULT '[]'",
-                "traversal_baseline": "INTEGER NOT NULL DEFAULT 0",
-                "traversal_snapshot_at": "TEXT",
-                "pending_cursor": "TEXT",
-                "pending_request_cursor": "TEXT",
-                "pending_request_since": "TEXT",
-                "pending_refs_json": "TEXT NOT NULL DEFAULT '[]'",
-                "pending_page_refs_json": "TEXT NOT NULL DEFAULT '[]'",
-                "pending_baseline": "INTEGER NOT NULL DEFAULT 0",
-                "pending_page_has_more": "INTEGER NOT NULL DEFAULT 0",
-                "pending_page_limit": "INTEGER NOT NULL DEFAULT 25",
-                "pending_snapshot_at": "TEXT",
-                "pending_delivery_token": "TEXT",
-                "last_ack_cursor": "TEXT",
-                "last_ack_delivery_token": "TEXT",
-                "last_ack_snapshot_at": "TEXT",
-                "last_ack_was_final": "INTEGER NOT NULL DEFAULT 0",
-            },
-        }
-        for table, columns in desired.items():
+        for table, columns in _SCHEMA_UPGRADE_COLUMNS.items():
             existing = {row["name"] for row in conn.execute(f"PRAGMA table_info({table})").fetchall()}
             for column, definition in columns.items():
                 if column not in existing:
                     conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
+
+    @contextmanager
+    def _run_read_connection(self) -> Iterator[sqlite3.Connection]:
+        # A current schema can be read even while another connection is writing.
+        # Repair legacy databases outside the read snapshot before trying again.
+        for repair in (True, False):
+            with self.connect() as conn:
+                conn.execute("PRAGMA query_only = ON")
+                conn.execute("BEGIN")
+                objects = {row[0] for row in conn.execute("SELECT name FROM sqlite_schema")}
+                if _RUN_SCHEMA_OBJECTS <= objects and all(
+                    columns.keys() <= {row["name"] for row in conn.execute(f"PRAGMA table_info({table})")}
+                    for table, columns in _SCHEMA_UPGRADE_COLUMNS.items()
+                ):
+                    yield conn
+                    return
+            if repair:
+                self.initialize()
+        raise sqlite3.OperationalError("manager run schema is incomplete")
 
     def get_store_checkpoint(self, stream: str = "store_digest") -> dict[str, Any]:
         self.initialize()
@@ -2239,10 +2275,9 @@ class StoreState:
     def list_active_manager_runs(self, *, limit: int = 100) -> dict[str, Any]:
         """Read every active run directly instead of sampling recent history."""
 
-        self.initialize()
         limit = max(1, min(int(limit), 500))
         placeholders = ",".join("?" for _ in ACTIVE_WORKFLOW_STATES)
-        with self.connect() as conn:
+        with self._run_read_connection() as conn:
             rows = conn.execute(
                 f"""
                 SELECT id, workflow_id, intent, status, checkpoint_json, state_version, updated_at
@@ -3310,7 +3345,6 @@ class StoreState:
         *,
         expected_state_version: int | None = None,
     ) -> dict[str, Any]:
-        self.initialize()
         run = self.get_manager_run(run_id, include_events=False, include_external_steps=True)
         if not run.get("ok"):
             return run
@@ -3389,10 +3423,8 @@ class StoreState:
         )
 
     def list_manager_runs(self, *, limit: int = 20, include_events: bool = False) -> dict[str, Any]:
-        self.initialize()
         limit = max(1, min(limit, 100))
-        with self.connect() as conn:
-            conn.execute("BEGIN")
+        with self._run_read_connection() as conn:
             rows = conn.execute(
                 "SELECT * FROM manager_runs ORDER BY started_at DESC LIMIT ?",
                 (limit,),
@@ -3423,9 +3455,7 @@ class StoreState:
         include_events: bool = True,
         include_external_steps: bool = True,
     ) -> dict[str, Any]:
-        self.initialize()
-        with self.connect() as conn:
-            conn.execute("BEGIN")
+        with self._run_read_connection() as conn:
             row = conn.execute("SELECT * FROM manager_runs WHERE id = ? LIMIT 1", (run_id,)).fetchone()
             if not row:
                 return {"ok": False, "error": "manager run not found", "run_id": run_id}
