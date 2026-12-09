@@ -250,7 +250,6 @@ class LoopbackCrmMcpWebResearchTransport:
                 schema = await self._discover_schema(session, capability, timeout, schema)
                 if schema is None:
                     return _failure("crm_mcp_schema_discovery_failed", retryable=True)
-                allow_refresh = False
 
             result = await session.call_tool(
                 "call_raw_capability",
