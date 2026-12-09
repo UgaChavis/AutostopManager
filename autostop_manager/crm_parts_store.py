@@ -6,6 +6,7 @@ cannot change cards in another column, place orders, or publish Store offers.
 
 from __future__ import annotations
 
+import asyncio
 import re
 from collections.abc import Awaitable, Callable, Mapping
 from contextlib import AsyncExitStack
@@ -24,6 +25,7 @@ PARTS_STORE_COLUMN = "parts_store"
 _RISKS = {"search_cards": "read", "get_card": "read", "create_card": "write", "update_card": "write"}
 _SCHEMA_HASH = re.compile(r"[0-9a-f]{16}")
 _TIMEOUT_SECONDS = 12.0
+_OPERATION_TIMEOUT_SECONDS = 6 * _TIMEOUT_SECONDS
 _GATEWAY_WARNINGS = frozenset(
     {
         "agent_gateway_disabled",
@@ -109,74 +111,99 @@ class LoopbackCrmPartsStoreTransport:
     def run(self, action: Callable[[_AsyncInvoke], Awaitable[dict[str, Any]]], *, write: bool) -> dict[str, Any]:
         try:
             # At most three raw calls and two schema calls on one session.
-            return _run_sync(lambda: self._run_async(action), timeout_seconds=6 * _TIMEOUT_SECONDS)
+            return _run_sync(lambda: self._run_async(action), timeout_seconds=_OPERATION_TIMEOUT_SECONDS)
         except Exception:  # noqa: BLE001 - never expose endpoint, bearer or CRM content
             return _failure("crm_mcp_transport_failed", uncertain=write)
 
     async def _run_async(self, action: Callable[[_AsyncInvoke], Awaitable[dict[str, Any]]]) -> dict[str, Any]:
-        async with AsyncExitStack() as stack:
-            session: ClientSession | None = None
-            hashes: dict[str, str] = {}
+        result = None
+        write_attempted = False
+        try:
+            async with asyncio.timeout(_OPERATION_TIMEOUT_SECONDS) as deadline, AsyncExitStack() as stack:
+                session: ClientSession | None = None
+                hashes: dict[str, str] = {}
 
-            async def invoke(name: str, arguments: dict[str, Any], *, idempotency_key: str = "") -> dict[str, Any]:
-                nonlocal session
-                if not self._config.configured:
-                    return _failure("crm_mcp_not_configured")
-                if self._config.error_code:
-                    return _failure(self._config.error_code)
-                if name not in _RISKS or not isinstance(arguments, dict):
-                    return _failure("crm_capability_not_allowed")
-                if _RISKS[name] == "write" and not str(idempotency_key or "").strip():
-                    return _failure("idempotency_key_required")
-                try:
-                    if session is None:
-                        http_client = await stack.enter_async_context(
-                            httpx.AsyncClient(
-                                timeout=_TIMEOUT_SECONDS,
-                                follow_redirects=False,
-                                headers={"Authorization": f"Bearer {self._config.bearer_token}"},
-                                trust_env=False,
-                            )
-                        )
-                        read, write, _ = await stack.enter_async_context(
-                            streamable_http_client(self._config.url, http_client=http_client)
-                        )
-                        session = await stack.enter_async_context(ClientSession(read, write))
-                        await session.initialize()
-                    return await _call_capability(session, hashes, name, arguments, idempotency_key)
-                except Exception:  # noqa: BLE001 - the result may be unknown once a write is attempted
-                    return _failure("crm_mcp_transport_failed", uncertain=_RISKS[name] == "write")
+                async def invoke(name: str, arguments: dict[str, Any], *, idempotency_key: str = "") -> dict[str, Any]:
+                    nonlocal session, write_attempted
+                    if not self._config.configured:
+                        return _failure("crm_mcp_not_configured")
+                    if self._config.error_code:
+                        return _failure(self._config.error_code)
+                    if name not in _RISKS or not isinstance(arguments, dict):
+                        return _failure("crm_capability_not_allowed")
+                    is_write = _RISKS[name] == "write"
+                    if is_write and not str(idempotency_key or "").strip():
+                        return _failure("idempotency_key_required")
+                    try:
+                        if session is None:
+                            session = await self._open_session(stack)
+                        schema_hash = hashes.get(name) or await _capability_schema_hash(session, name)
+                        if schema_hash is None:
+                            return _failure("crm_schema_discovery_failed")
+                        hashes[name] = schema_hash
+                    except Exception:  # noqa: BLE001 - no raw operation has been attempted
+                        return _failure("crm_mcp_transport_failed")
+                    if deadline.expired():
+                        return _failure("crm_mcp_transport_failed")
+                    write_attempted |= is_write
+                    try:
+                        return await _call_capability(session, schema_hash, name, arguments, idempotency_key)
+                    except Exception:  # noqa: BLE001 - a dispatched write may have completed
+                        return _failure("crm_mcp_transport_failed", uncertain=is_write)
 
-            return await action(invoke)
+                result = await action(invoke)
+        except Exception:  # noqa: BLE001 - keep endpoint, bearer and CRM content private
+            if result is None:
+                return _failure("crm_mcp_transport_failed", uncertain=write_attempted)
+            # Teardown cannot invalidate a result already established by readback.
+        return result
+
+    async def _open_session(self, stack: AsyncExitStack) -> ClientSession:
+        http_client = await stack.enter_async_context(
+            httpx.AsyncClient(
+                timeout=_TIMEOUT_SECONDS,
+                follow_redirects=False,
+                headers={"Authorization": f"Bearer {self._config.bearer_token}"},
+                trust_env=False,
+            )
+        )
+        read, write, _ = await stack.enter_async_context(
+            streamable_http_client(self._config.url, http_client=http_client)
+        )
+        session = await stack.enter_async_context(ClientSession(read, write))
+        async with asyncio.timeout(_TIMEOUT_SECONDS):
+            await session.initialize()
+        return session
+
+
+async def _capability_schema_hash(session: ClientSession, name: str) -> str | None:
+    schema_result = await session.call_tool(
+        "get_raw_capability_schema",
+        {"name": name},
+        read_timeout_seconds=timedelta(seconds=_TIMEOUT_SECONDS),
+    )
+    schema = _payload_from_tool_result(schema_result)
+    summary = schema.get("summary") if isinstance(schema, dict) else None
+    data = schema.get("data") if isinstance(schema, dict) else None
+    schema_hash = str(summary.get("schema_hash") or "") if isinstance(summary, Mapping) else ""
+    if (
+        getattr(schema_result, "isError", False)
+        or not isinstance(schema, Mapping)
+        or schema.get("ok") is not True
+        or not isinstance(summary, Mapping)
+        or summary.get("name") != name
+        or summary.get("risk") != _RISKS[name]
+        or not _SCHEMA_HASH.fullmatch(schema_hash)
+        or not isinstance(data, Mapping)
+        or not isinstance(data.get("input_schema"), Mapping)
+    ):
+        return None
+    return schema_hash
 
 
 async def _call_capability(
-    session: ClientSession, hashes: dict[str, str], name: str, arguments: dict[str, Any], idempotency_key: str
+    session: ClientSession, schema_hash: str, name: str, arguments: dict[str, Any], idempotency_key: str
 ) -> dict[str, Any]:
-    schema_hash = hashes.get(name)
-    if schema_hash is None:
-        schema_result = await session.call_tool(
-            "get_raw_capability_schema",
-            {"name": name},
-            read_timeout_seconds=timedelta(seconds=_TIMEOUT_SECONDS),
-        )
-        schema = _payload_from_tool_result(schema_result)
-        summary = schema.get("summary") if isinstance(schema, dict) else None
-        data = schema.get("data") if isinstance(schema, dict) else None
-        schema_hash = str(summary.get("schema_hash") or "") if isinstance(summary, Mapping) else ""
-        if (
-            getattr(schema_result, "isError", False)
-            or not isinstance(schema, Mapping)
-            or schema.get("ok") is not True
-            or not isinstance(summary, Mapping)
-            or summary.get("name") != name
-            or summary.get("risk") != _RISKS[name]
-            or not _SCHEMA_HASH.fullmatch(schema_hash)
-            or not isinstance(data, Mapping)
-            or not isinstance(data.get("input_schema"), Mapping)
-        ):
-            return _failure("crm_schema_discovery_failed")
-        hashes[name] = schema_hash
     call_args: dict[str, Any] = {
         "name": name,
         "arguments": arguments,
@@ -263,7 +290,7 @@ def parts_store_cards(
     async def invoke(name: str, arguments: dict[str, Any], *, idempotency_key: str = "") -> dict[str, Any]:
         return transport.invoke(name, arguments, idempotency_key=idempotency_key)
 
-    return _run_sync(lambda: run(invoke), timeout_seconds=6 * _TIMEOUT_SECONDS)
+    return _run_sync(lambda: run(invoke), timeout_seconds=_OPERATION_TIMEOUT_SECONDS)
 
 
 async def _parts_store_cards(  # noqa: C901 - one bounded CRUD action router

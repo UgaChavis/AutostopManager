@@ -212,9 +212,20 @@ def test_loopback_transport_uses_live_schema_and_preserves_full_get_card_shape(l
     assert calls[3][1]["arguments"]["column"] == PARTS_STORE_COLUMN
 
 
-def test_append_uses_one_session_and_independently_reads_the_written_card(monkeypatch, loopback_gateway):
+@pytest.mark.parametrize("cleanup_fails", [False, True])
+def test_append_uses_one_session_and_independently_reads_the_written_card(monkeypatch, loopback_gateway, cleanup_fails):
     transport, calls, raw_replies, sessions = loopback_gateway
     monkeypatch.setattr(crm_parts_store, "LoopbackCrmPartsStoreTransport", lambda _config: transport)
+    if cleanup_fails:
+        original_stream = crm_parts_store.streamable_http_client
+
+        @asynccontextmanager
+        async def failing_stream(*args, **kwargs):
+            async with original_stream(*args, **kwargs) as streams:
+                yield streams
+                raise OSError("Synthetic cleanup failure")
+
+        monkeypatch.setattr(crm_parts_store, "streamable_http_client", failing_stream)
     original = {"id": "store-1", "column": PARTS_STORE_COLUMN, "description": "Original", "updated_at": "r1"}
     updated = {**original, "description": "Original\n\nNew note", "updated_at": "r2"}
     for card in (original, updated, updated):
@@ -235,6 +246,51 @@ def test_append_uses_one_session_and_independently_reads_the_written_card(monkey
     ]
     assert calls[3][1]["arguments"]["expected_updated_at"] == "r1"
     assert calls[3][1]["idempotency_key"] == "append-synthetic"
+
+
+def test_crm_session_initialization_has_its_own_deadline(monkeypatch, loopback_gateway):
+    transport, calls, _, _ = loopback_gateway
+    monkeypatch.setattr(crm_parts_store, "_TIMEOUT_SECONDS", 0.05)
+
+    async def stalled_initialize(_session):
+        await asyncio.sleep(0.5)
+
+    monkeypatch.setattr(crm_parts_store.ClientSession, "initialize", stalled_initialize)
+
+    result = transport.invoke("create_card", {"title": "Synthetic"}, idempotency_key="synthetic-key")
+
+    assert result["error"] == "crm_mcp_transport_failed"
+    assert result["status"] == "blocked"
+    assert calls == []
+
+
+@pytest.mark.parametrize("stalled_capability", ["get_card", "update_card"])
+def test_crm_operation_deadline_preserves_write_dispatch_state(monkeypatch, loopback_gateway, stalled_capability):
+    transport, calls, raw_replies, _ = loopback_gateway
+    monkeypatch.setattr(crm_parts_store, "_OPERATION_TIMEOUT_SECONDS", 0.05)
+    monkeypatch.setattr(crm_parts_store, "LoopbackCrmPartsStoreTransport", lambda _config: transport)
+    original_call_tool = crm_parts_store.ClientSession.call_tool
+    original = {"id": "store-1", "column": PARTS_STORE_COLUMN, "description": "Original", "updated_at": "r1"}
+    raw_replies.append(
+        SimpleNamespace(isError=False, structuredContent={"ok": True, "data": {"data": {"card": original}}})
+    )
+
+    async def call_tool(session, name, arguments, **kwargs):
+        if name == "call_raw_capability" and arguments["name"] == stalled_capability:
+            calls.append((name, arguments))
+            await asyncio.sleep(0.5)
+            raise OSError("Synthetic late transport failure")
+        return await original_call_tool(session, name, arguments, **kwargs)
+
+    monkeypatch.setattr(crm_parts_store.ClientSession, "call_tool", call_tool)
+
+    result = parts_store_cards("append_note", card_id="store-1", note="New note", idempotency_key="append-synthetic")
+
+    write_attempted = stalled_capability == "update_card"
+    expected_calls = ["get_card", "update_card"] if write_attempted else ["get_card"]
+    assert result["error"] == "crm_mcp_transport_failed"
+    assert result["outcome_uncertain"] is write_attempted
+    assert [args["name"] for tool, args in calls if tool == "call_raw_capability"] == expected_calls
 
 
 def _card_lookup_error(code, *, card_id="store-1", name="get_card"):
