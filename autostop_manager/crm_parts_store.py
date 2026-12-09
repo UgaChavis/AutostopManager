@@ -7,8 +7,10 @@ cannot change cards in another column, place orders, or publish Store offers.
 from __future__ import annotations
 
 import re
-from collections.abc import Mapping
+from collections.abc import Awaitable, Callable, Mapping
+from contextlib import AsyncExitStack
 from datetime import timedelta
+from functools import partial
 from typing import Any, Protocol
 
 import httpx
@@ -86,86 +88,121 @@ class CrmPartsStoreTransport(Protocol):
     def invoke(self, name: str, arguments: dict[str, Any], *, idempotency_key: str = "") -> dict[str, Any]: ...
 
 
+class _AsyncInvoke(Protocol):
+    def __call__(
+        self, name: str, arguments: dict[str, Any], *, idempotency_key: str = ""
+    ) -> Awaitable[dict[str, Any]]: ...
+
+
 class LoopbackCrmPartsStoreTransport:
-    """Discover the live CRM schema before each allowlisted raw-capability call."""
+    """Use one CRM session per operation, discovering each required schema within it."""
 
     def __init__(self, config: CrmMcpConnectionConfig) -> None:
         self._config = config
 
     def invoke(self, name: str, arguments: dict[str, Any], *, idempotency_key: str = "") -> dict[str, Any]:
-        if not self._config.configured:
-            return _failure("crm_mcp_not_configured")
-        if self._config.error_code:
-            return _failure(self._config.error_code)
-        if name not in _RISKS or not isinstance(arguments, dict):
-            return _failure("crm_capability_not_allowed")
-        if _RISKS[name] == "write" and not str(idempotency_key or "").strip():
-            return _failure("idempotency_key_required")
-        try:
-            return _run_sync(
-                lambda: self._invoke_async(name, arguments, idempotency_key),
-                timeout_seconds=_TIMEOUT_SECONDS,
-            )
-        except Exception:  # noqa: BLE001 - never expose endpoint, bearer or CRM content
-            return _failure("crm_mcp_transport_failed", uncertain=_RISKS[name] == "write")
+        return self.run(
+            lambda call: call(name, arguments, idempotency_key=idempotency_key),
+            write=name in _RISKS and _RISKS[name] == "write",
+        )
 
-    async def _invoke_async(self, name: str, arguments: dict[str, Any], idempotency_key: str) -> dict[str, Any]:
-        async with httpx.AsyncClient(
-            timeout=_TIMEOUT_SECONDS,
-            follow_redirects=False,
-            headers={"Authorization": f"Bearer {self._config.bearer_token}"},
-            trust_env=False,
-        ) as http_client:
-            async with streamable_http_client(self._config.url, http_client=http_client) as (read, write, _):
-                async with ClientSession(read, write) as session:
-                    await session.initialize()
-                    schema_result = await session.call_tool(
-                        "get_raw_capability_schema",
-                        {"name": name},
-                        read_timeout_seconds=timedelta(seconds=_TIMEOUT_SECONDS),
-                    )
-                    schema = _payload_from_tool_result(schema_result)
-                    summary = schema.get("summary") if isinstance(schema, dict) else None
-                    data = schema.get("data") if isinstance(schema, dict) else None
-                    schema_hash = str(summary.get("schema_hash") or "") if isinstance(summary, Mapping) else ""
-                    if (
-                        getattr(schema_result, "isError", False)
-                        or not isinstance(schema, Mapping)
-                        or schema.get("ok") is not True
-                        or not isinstance(summary, Mapping)
-                        or summary.get("name") != name
-                        or summary.get("risk") != _RISKS[name]
-                        or not _SCHEMA_HASH.fullmatch(schema_hash)
-                        or not isinstance(data, Mapping)
-                        or not isinstance(data.get("input_schema"), Mapping)
-                    ):
-                        return _failure("crm_schema_discovery_failed")
-                    call_args: dict[str, Any] = {
-                        "name": name,
-                        "arguments": arguments,
-                        "schema_hash": schema_hash,
-                        # Full description is required to append without truncating history.
-                        "allow_large_output": True,
-                    }
-                    if _RISKS[name] == "write":
-                        call_args["idempotency_key"] = idempotency_key
-                    result = await session.call_tool(
-                        "call_raw_capability",
-                        call_args,
-                        read_timeout_seconds=timedelta(seconds=_TIMEOUT_SECONDS),
-                    )
-                    payload = _payload_from_tool_result(result)
-                    if getattr(result, "isError", False) or not isinstance(payload, dict):
-                        # Gateway marks a completed lookup with a missing card as an MCP error.
-                        structured = getattr(result, "structuredContent", None)
-                        if (
-                            name == "get_card"
-                            and isinstance(structured, Mapping)
-                            and _is_missing_card_response(structured, arguments.get("card_id"))
-                        ):
-                            return _failure("card_not_found")
-                        return _failure("crm_capability_failed", uncertain=_RISKS[name] == "write")
-                    return payload
+    def run(self, action: Callable[[_AsyncInvoke], Awaitable[dict[str, Any]]], *, write: bool) -> dict[str, Any]:
+        try:
+            # At most three raw calls and two schema calls on one session.
+            return _run_sync(lambda: self._run_async(action), timeout_seconds=6 * _TIMEOUT_SECONDS)
+        except Exception:  # noqa: BLE001 - never expose endpoint, bearer or CRM content
+            return _failure("crm_mcp_transport_failed", uncertain=write)
+
+    async def _run_async(self, action: Callable[[_AsyncInvoke], Awaitable[dict[str, Any]]]) -> dict[str, Any]:
+        async with AsyncExitStack() as stack:
+            session: ClientSession | None = None
+            hashes: dict[str, str] = {}
+
+            async def invoke(name: str, arguments: dict[str, Any], *, idempotency_key: str = "") -> dict[str, Any]:
+                nonlocal session
+                if not self._config.configured:
+                    return _failure("crm_mcp_not_configured")
+                if self._config.error_code:
+                    return _failure(self._config.error_code)
+                if name not in _RISKS or not isinstance(arguments, dict):
+                    return _failure("crm_capability_not_allowed")
+                if _RISKS[name] == "write" and not str(idempotency_key or "").strip():
+                    return _failure("idempotency_key_required")
+                try:
+                    if session is None:
+                        http_client = await stack.enter_async_context(
+                            httpx.AsyncClient(
+                                timeout=_TIMEOUT_SECONDS,
+                                follow_redirects=False,
+                                headers={"Authorization": f"Bearer {self._config.bearer_token}"},
+                                trust_env=False,
+                            )
+                        )
+                        read, write, _ = await stack.enter_async_context(
+                            streamable_http_client(self._config.url, http_client=http_client)
+                        )
+                        session = await stack.enter_async_context(ClientSession(read, write))
+                        await session.initialize()
+                    return await _call_capability(session, hashes, name, arguments, idempotency_key)
+                except Exception:  # noqa: BLE001 - the result may be unknown once a write is attempted
+                    return _failure("crm_mcp_transport_failed", uncertain=_RISKS[name] == "write")
+
+            return await action(invoke)
+
+
+async def _call_capability(
+    session: ClientSession, hashes: dict[str, str], name: str, arguments: dict[str, Any], idempotency_key: str
+) -> dict[str, Any]:
+    schema_hash = hashes.get(name)
+    if schema_hash is None:
+        schema_result = await session.call_tool(
+            "get_raw_capability_schema",
+            {"name": name},
+            read_timeout_seconds=timedelta(seconds=_TIMEOUT_SECONDS),
+        )
+        schema = _payload_from_tool_result(schema_result)
+        summary = schema.get("summary") if isinstance(schema, dict) else None
+        data = schema.get("data") if isinstance(schema, dict) else None
+        schema_hash = str(summary.get("schema_hash") or "") if isinstance(summary, Mapping) else ""
+        if (
+            getattr(schema_result, "isError", False)
+            or not isinstance(schema, Mapping)
+            or schema.get("ok") is not True
+            or not isinstance(summary, Mapping)
+            or summary.get("name") != name
+            or summary.get("risk") != _RISKS[name]
+            or not _SCHEMA_HASH.fullmatch(schema_hash)
+            or not isinstance(data, Mapping)
+            or not isinstance(data.get("input_schema"), Mapping)
+        ):
+            return _failure("crm_schema_discovery_failed")
+        hashes[name] = schema_hash
+    call_args: dict[str, Any] = {
+        "name": name,
+        "arguments": arguments,
+        "schema_hash": schema_hash,
+        # Full description is required to append without truncating history.
+        "allow_large_output": True,
+    }
+    if _RISKS[name] == "write":
+        call_args["idempotency_key"] = idempotency_key
+    result = await session.call_tool(
+        "call_raw_capability",
+        call_args,
+        read_timeout_seconds=timedelta(seconds=_TIMEOUT_SECONDS),
+    )
+    payload = _payload_from_tool_result(result)
+    if getattr(result, "isError", False) or not isinstance(payload, dict):
+        # Gateway marks a completed lookup with a missing card as an MCP error.
+        structured = getattr(result, "structuredContent", None)
+        if (
+            name == "get_card"
+            and isinstance(structured, Mapping)
+            and _is_missing_card_response(structured, arguments.get("card_id"))
+        ):
+            return _failure("card_not_found")
+        return _failure("crm_capability_failed", uncertain=_RISKS[name] == "write")
+    return payload
 
 
 def _source_data(response: Mapping[str, Any]) -> dict[str, Any]:
@@ -188,7 +225,7 @@ def _card_view(card: Mapping[str, Any], *, full: bool) -> dict[str, Any]:
     return {field: card[field] for field in fields if field in card}
 
 
-def parts_store_cards(  # noqa: C901 - one bounded CRUD action router
+def parts_store_cards(
     operation: str,
     *,
     transport: CrmPartsStoreTransport | None = None,
@@ -204,12 +241,49 @@ def parts_store_cards(  # noqa: C901 - one bounded CRUD action router
 ) -> dict[str, Any]:
     """List/get/create cards or append one note to an exact parts-store card."""
 
-    gateway = transport or LoopbackCrmPartsStoreTransport(get_crm_mcp_connection_config())
     action = str(operation or "").strip().lower()
+    run = partial(
+        _parts_store_cards,
+        action,
+        query=query,
+        limit=limit,
+        card_id=card_id,
+        title=title,
+        vehicle=vehicle,
+        description=description,
+        note=note,
+        expected_updated_at=expected_updated_at,
+        idempotency_key=idempotency_key,
+    )
+    if transport is None:
+        return LoopbackCrmPartsStoreTransport(get_crm_mcp_connection_config()).run(
+            run, write=action in {"create", "append_note"}
+        )
+
+    async def invoke(name: str, arguments: dict[str, Any], *, idempotency_key: str = "") -> dict[str, Any]:
+        return transport.invoke(name, arguments, idempotency_key=idempotency_key)
+
+    return _run_sync(lambda: run(invoke), timeout_seconds=6 * _TIMEOUT_SECONDS)
+
+
+async def _parts_store_cards(  # noqa: C901 - one bounded CRUD action router
+    action: str,
+    invoke: _AsyncInvoke,
+    *,
+    query: str,
+    limit: int,
+    card_id: str,
+    title: str,
+    vehicle: str,
+    description: str,
+    note: str,
+    expected_updated_at: str,
+    idempotency_key: str,
+) -> dict[str, Any]:
     if action == "list":
         if isinstance(limit, bool) or not isinstance(limit, int):
             return _failure("invalid_limit")
-        response = gateway.invoke(
+        response = await invoke(
             "search_cards",
             {
                 "query": query[:240],
@@ -248,14 +322,14 @@ def parts_store_cards(  # noqa: C901 - one bounded CRUD action router
             "description": description.strip(),
             "column": PARTS_STORE_COLUMN,
         }
-        response = gateway.invoke("create_card", arguments, idempotency_key=idempotency_key)
+        response = await invoke("create_card", arguments, idempotency_key=idempotency_key)
         if response.get("ok") is not True:
             return _write_failure("crm_create_failed", response)
         created = _card(response)
         created_id = str((created or {}).get("id") or "")
         if not created_id:
             return _failure("crm_create_unverified", uncertain=True)
-        readback = gateway.invoke("get_card", {"card_id": created_id})
+        readback = await invoke("get_card", {"card_id": created_id})
         actual = _card(readback) if readback.get("ok") is True else None
         # CRM canonicalizes this display field; keep the original write body
         # unchanged so its idempotency binding remains stable.
@@ -274,7 +348,7 @@ def parts_store_cards(  # noqa: C901 - one bounded CRUD action router
     exact_id = str(card_id or "").strip()
     if not exact_id:
         return _failure("card_id_required")
-    read = gateway.invoke("get_card", {"card_id": exact_id})
+    read = await invoke("get_card", {"card_id": exact_id})
     if read.get("ok") is False and read.get("error") == "card_not_found":
         return _failure("card_not_found")
     if read.get("ok") is not True:
@@ -305,14 +379,14 @@ def parts_store_cards(  # noqa: C901 - one bounded CRUD action router
             "card": _card_view(current, full=True),
         }
     appended = f"{history.rstrip()}\n\n{clean_note}" if history.strip() else clean_note
-    response = gateway.invoke(
+    response = await invoke(
         "update_card",
         {"card_id": exact_id, "description": appended, "expected_updated_at": revision},
         idempotency_key=idempotency_key,
     )
     if response.get("ok") is not True:
         return _write_failure("crm_append_failed", response)
-    readback = gateway.invoke("get_card", {"card_id": exact_id})
+    readback = await invoke("get_card", {"card_id": exact_id})
     actual = _card(readback) if readback.get("ok") is True else None
     if (
         actual is None

@@ -117,6 +117,7 @@ def test_parts_store_card_create_list_append_and_other_column_is_rejected():
 def loopback_gateway(monkeypatch):
     calls: list[tuple[str, dict[str, Any]]] = []
     raw_replies: list[SimpleNamespace | Exception] = []
+    sessions: list[object] = []
 
     class FakeHttpClient:
         def __init__(self, **_kwargs):
@@ -143,7 +144,7 @@ def loopback_gateway(monkeypatch):
             return None
 
         async def initialize(self):
-            pass
+            sessions.append(self)
 
         async def call_tool(self, name, arguments, **_kwargs):
             calls.append((name, arguments))
@@ -155,7 +156,7 @@ def loopback_gateway(monkeypatch):
                         "ok": True,
                         "summary": {
                             "name": capability,
-                            "risk": "write" if capability == "create_card" else "read",
+                            "risk": "write" if capability in {"create_card", "update_card"} else "read",
                             "schema_hash": "a" * 16,
                         },
                         "data": {"input_schema": {"type": "object"}},
@@ -176,11 +177,11 @@ def loopback_gateway(monkeypatch):
             bearer_token="synthetic-token",
         )
     )
-    return transport, calls, raw_replies
+    return transport, calls, raw_replies, sessions
 
 
 def test_loopback_transport_uses_live_schema_and_preserves_full_get_card_shape(loopback_gateway):
-    transport, calls, raw_replies = loopback_gateway
+    transport, calls, raw_replies, _ = loopback_gateway
     reply = SimpleNamespace(
         isError=False,
         structuredContent={
@@ -209,6 +210,31 @@ def test_loopback_transport_uses_live_schema_and_preserves_full_get_card_shape(l
     )
     assert calls[3][1]["idempotency_key"] == "synthetic-create-1"
     assert calls[3][1]["arguments"]["column"] == PARTS_STORE_COLUMN
+
+
+def test_append_uses_one_session_and_independently_reads_the_written_card(monkeypatch, loopback_gateway):
+    transport, calls, raw_replies, sessions = loopback_gateway
+    monkeypatch.setattr(crm_parts_store, "LoopbackCrmPartsStoreTransport", lambda _config: transport)
+    original = {"id": "store-1", "column": PARTS_STORE_COLUMN, "description": "Original", "updated_at": "r1"}
+    updated = {**original, "description": "Original\n\nNew note", "updated_at": "r2"}
+    for card in (original, updated, updated):
+        raw_replies.append(
+            SimpleNamespace(isError=False, structuredContent={"ok": True, "data": {"data": {"card": card}}})
+        )
+
+    result = parts_store_cards("append_note", card_id="store-1", note="New note", idempotency_key="append-synthetic")
+
+    assert result["ok"] is True
+    assert len(sessions) == 1
+    assert [(tool, args["name"]) for tool, args in calls] == [
+        ("get_raw_capability_schema", "get_card"),
+        ("call_raw_capability", "get_card"),
+        ("get_raw_capability_schema", "update_card"),
+        ("call_raw_capability", "update_card"),
+        ("call_raw_capability", "get_card"),
+    ]
+    assert calls[3][1]["arguments"]["expected_updated_at"] == "r1"
+    assert calls[3][1]["idempotency_key"] == "append-synthetic"
 
 
 def _card_lookup_error(code, *, card_id="store-1", name="get_card"):
@@ -248,7 +274,7 @@ def _card_lookup_error(code, *, card_id="store-1", name="get_card"):
 def test_parts_store_exact_lookup_distinguishes_absence_and_unavailable_data(
     loopback_gateway, operation, reply, expected
 ):
-    transport, calls, raw_replies = loopback_gateway
+    transport, calls, raw_replies, _ = loopback_gateway
     raw_replies.append(reply)
 
     result = parts_store_cards(
@@ -376,7 +402,14 @@ def _create_with_transport(gateway, *, native, monkeypatch, tmp_path, **argument
     monkeypatch.setattr(
         crm_parts_store, "get_crm_mcp_connection_config", lambda: CrmMcpConnectionConfig(configured=False)
     )
-    monkeypatch.setattr(crm_parts_store, "LoopbackCrmPartsStoreTransport", lambda _config: gateway)
+
+    def run(action, *, write):
+        async def invoke(name, arguments, *, idempotency_key=""):
+            return gateway.invoke(name, arguments, idempotency_key=idempotency_key)
+
+        return asyncio.run(action(invoke))
+
+    monkeypatch.setattr(crm_parts_store, "LoopbackCrmPartsStoreTransport", lambda _config: SimpleNamespace(run=run))
     server = FastMCP("synthetic-crm-create-readback")
     server.store_workers = StoreWorkers()
     mcp_tools.register_manager_tools(
