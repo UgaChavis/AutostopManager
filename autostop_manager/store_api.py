@@ -10,7 +10,7 @@ import math
 import re
 import threading
 import time
-from typing import Any
+from typing import Any, Literal
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlencode
 from urllib.request import Request
@@ -29,6 +29,7 @@ from autostop_manager.store_change_feed_contract import (
 
 
 STORE_AGENT_FORMAT = "store_agent_v1"
+StoreDigestSummaryMode = Literal["full", "changes_only"]
 _ARMTEK_DELIVERY_DATE_FIELDS = ("estimated_delivery_at", "guaranteed_delivery_at")
 _ARMTEK_TERMS_FIELDS = frozenset((*_ARMTEK_DELIVERY_DATE_FIELDS, "delivery_probability_percent"))
 _ARMTEK_PERCENT_PATTERN = re.compile(r"(?:[0-9]{1,2}(?:\.[0-9]{1,6})?|100(?:\.0{1,6})?)\Z")
@@ -775,13 +776,18 @@ class StoreApiClient:
         since: str | None = None,
         cursor: str | None = None,
         limit: int = DEFAULT_STORE_LIMIT,
+        summary_mode: StoreDigestSummaryMode = "full",
     ) -> dict[str, Any]:
+        if summary_mode not in ("full", "changes_only"):
+            return self._error("invalid_store_digest_summary_mode", attempt_count=0, status="blocked")
         page_limit = clamp_store_limit(limit)
         query: dict[str, Any] = {"baseline": "true" if baseline else "false", "limit": page_limit}
         if since:
             query["since"] = str(since)
         if cursor:
             query["cursor"] = self._validate_cursor(cursor)
+        if summary_mode == "changes_only":
+            query["summary_mode"] = summary_mode
         return self._request(
             "GET",
             "/digest",

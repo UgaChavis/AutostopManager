@@ -11,7 +11,7 @@ from typing import Any
 
 from .action_contract import prepare_action_contract
 from .storage import StoreState, _now
-from .store_api import MAX_STORE_LIMIT, STORE_AGENT_FORMAT, StoreApiClient, clamp_store_limit
+from .store_api import MAX_STORE_LIMIT, STORE_AGENT_FORMAT, StoreApiClient, StoreDigestSummaryMode, clamp_store_limit
 
 
 STORE_DOMAIN_ACTIONS = {
@@ -65,7 +65,10 @@ class StoreIntegration:
         ack_token: str | None = None,
         limit: int = 25,
         stream: str = "store_digest",
+        summary_mode: StoreDigestSummaryMode = "full",
     ) -> dict[str, Any]:
+        if summary_mode not in ("full", "changes_only"):
+            return _error_envelope("invalid_store_digest_summary_mode", status="blocked")
         normalized_stream = str(stream or "").strip().casefold()
         if normalized_stream not in STORE_DIGEST_STREAMS:
             return _error_envelope("invalid_store_digest_stream", status="blocked")
@@ -99,6 +102,7 @@ class StoreIntegration:
             since=effective_since,
             cursor=request_cursor,
             limit=page_limit,
+            **({"summary_mode": summary_mode} if summary_mode == "changes_only" else {}),
         )
         if not page_result.get("ok"):
             error_code = _error_code(page_result)

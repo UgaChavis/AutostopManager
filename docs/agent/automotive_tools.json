@@ -6190,7 +6190,8 @@
         "cursor",
         "ack_token",
         "limit",
-        "stream"
+        "stream",
+        "summary_mode"
       ],
       "defaults": {
         "baseline": false,
@@ -6198,7 +6199,8 @@
         "cursor": null,
         "ack_token": null,
         "limit": 25,
-        "stream": "store_digest"
+        "stream": "store_digest",
+        "summary_mode": "full"
       },
       "outputs": [
         "Bounded page/summary/items/changes; meta сообщает stream, baseline, checkpoint/delivery/ack и advancement."

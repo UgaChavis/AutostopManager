@@ -8,8 +8,8 @@
 
 Вызов: native Manager MCP `store_digest`.
 
-Входы: `baseline`, `since`, `cursor`, `ack_token`, `limit`, `stream`.
-Defaults: `{"ack_token":null,"baseline":false,"cursor":null,"limit":25,"since":null,"stream":"store_digest"}`.
+Входы: `baseline`, `since`, `cursor`, `ack_token`, `limit`, `stream`, `summary_mode`.
+Defaults: `{"ack_token":null,"baseline":false,"cursor":null,"limit":25,"since":null,"stream":"store_digest","summary_mode":"full"}`.
 Обязательные facade поля: нет; ограничения конкретной операции всё равно применяются.
 Текущая inputSchema и проверка версии — [D1](../modules/D1.md).
 

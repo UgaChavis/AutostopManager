@@ -11,7 +11,7 @@ Codex → native Manager MCP (`:41931/mcp`) → adapter → loopback `AUTOSTOP_S
 | Инструмент / маршрут | Вход и результат | Эффект |
 | --- | --- | --- |
 | `store_runtime_status` → `/runtime-status`, `/bootstrap-snapshot` | `live`, `bootstrap_snapshot`; redacted readiness | Default читает локальную готовность/circuit. `live=true` читает HTTP runtime; `bootstrap_snapshot=true` читает HTTP snapshot и имеет приоритет. Checkpoint не меняет. |
-| `store_digest` → `/digest` | `baseline`, `since`, `cursor`, `ack_token`, `limit`, `stream`; bounded page | Читает Store по HTTP, пишет Manager baseline/pending/cursor/ack и состояние отказа; первый вызов может создать baseline. Без кейса не продвигай production checkpoint. |
+| `store_digest` → `/digest` | `baseline`, `since`, `cursor`, `ack_token`, `limit`, `stream`, `summary_mode`; bounded page | Читает Store по HTTP, пишет Manager baseline/pending/cursor/ack и состояние отказа; первый вызов может создать baseline. Без кейса не продвигай production checkpoint. |
 | `store_search` → `/search` | Entity/query/filters/cursor/limit; redacted matches | Чтение с bounded scope. |
 | `store_entity_context` → `/entities/{entity}/{id}` | Точные entity/id/detail; один объект | Приватное чтение текущего кейса. |
 | `download_store_quote_vin_photo` | Quote ID, expected SHA-256 исходного вложения; bounded JPEG preview | HTTP-чтение; возвращает `data.content_base64`/`content_type` в памяти, локальный файл не создаёт. |
@@ -22,6 +22,8 @@ Codex → native Manager MCP (`:41931/mcp`) → adapter → loopback `AUTOSTOP_S
 | `store_owner_api` → `/api/v1` | Текущий operation_id, typed path/query/body, mode, target/revision/contract/proof | GET читает; prepare проверяет input, dry_run — metadata, apply — запись. High-risk нужен dry-run proof/readback. |
 
 В отчётах об ошибках выгрузки `/digest` и `/bootstrap-snapshot` поле `retention` может указывать срок полной истории в часах. При `counts_scope: retained_records` счётчики учитывают только сохранённые записи, в том числе в поле `all_time`. Ответ без `retention` не подтверждает полноту истории.
+
+Для чтения, повтора и подтверждения страниц ленты используй `summary_mode="changes_only"`, когда нужны только изменения. `full` по умолчанию включает операционную сводку. Старый Store может вернуть полную сводку и в облегчённом режиме. Режим можно менять между запросами одного обхода.
 
 Owner query проверяется по текущему OpenAPI до нормализации. Допустимый `null` необязательного параметра означает отсутствие параметра: он исключается до query/plan hash, dry-run и отправки. Обязательный `null` возвращает `store_owner_query_null_unrepresentable` до отправки; строка `"None"`, `false`, `0`, значения списков и JSON body сохраняют прежнюю семантику. При изменении подготовленного плана нельзя переиспользовать старый write proof или считать изменённый URL повтором неизвестного исхода.
 

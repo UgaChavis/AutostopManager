@@ -70,11 +70,14 @@ def entity_id(entity):
     return "store_state" if entity == "store_state" else "synthetic-" + entity.removeprefix("store_")
 
 def retention_options(handler):
-    if sys.argv[2] == "negotiated" and "export_retention" in inspect.signature(handler).parameters:
+    if sys.argv[2] != "legacy" and "export_retention" in inspect.signature(handler).parameters:
         return {"export_retention": "1"}
     return {}
 
 digest_options = retention_options(get_digest)
+requested_mode = "changes_only" if sys.argv[2] == "changes_only" else "full"
+if requested_mode == "changes_only" and "summary_mode" in inspect.signature(get_digest).parameters:
+    digest_options["summary_mode"] = requested_mode
 
 with Session(engine) as db:
     db.add_all([
@@ -126,13 +129,14 @@ with Session(engine) as db:
     print(json.dumps(jsonable_encoder({
         "bootstrap": bootstrap, "baseline": baseline, "pages": pages, "final_cursor": cursor,
         "entity_types": sorted(ALL_FEED_ENTITY_TYPES),
-        "retention_negotiated": bool(digest_options),
+        "retention_negotiated": "export_retention" in digest_options,
+        "requested_mode": requested_mode, "changes_only": "summary_mode" in digest_options,
     })))
 engine.dispose()
 """
 
 
-@pytest.fixture(scope="module", params=["legacy", "negotiated"])
+@pytest.fixture(scope="module", params=["legacy", "negotiated", "changes_only"])
 def serialized_store_feed(tmp_path_factory, request):
     root = os.environ.get("AUTOSTOP_STORE_CONTRACT_ROOT")
     python = os.environ.get("AUTOSTOP_STORE_CONTRACT_PYTHON")
@@ -183,6 +187,7 @@ def _client():
 
 def test_real_store_feed_survives_validation_replay_and_ack(serialized_store_feed, monkeypatch, tmp_path):
     fixture = serialized_store_feed
+    mode = fixture["requested_mode"]
     assert STORE_CHANGE_FEED_ENTITY_TYPES == set(fixture["entity_types"])
     requests = []
     for page in fixture["pages"].values():
@@ -203,6 +208,7 @@ def test_real_store_feed_survives_validation_replay_and_ack(serialized_store_fee
         if url.path.endswith("/bootstrap-snapshot"):
             return _Response(json.dumps(fixture["bootstrap"]).encode("utf-8"))
         query = parse_qs(url.query)
+        assert query.get("summary_mode") == (["changes_only"] if mode == "changes_only" else None)
         requests.append(query)
         if query["baseline"] == ["true"]:
             page = fixture["baseline"]
@@ -214,7 +220,7 @@ def test_real_store_feed_survives_validation_replay_and_ack(serialized_store_fee
     state = StoreState(tmp_path / "manager.sqlite3")
     integration = StoreIntegration(client=_client(), store=state)
     bootstrap = integration.runtime_status(bootstrap_snapshot=True)
-    baseline = integration.digest(limit=5)
+    baseline = integration.digest(limit=5, summary_mode=mode)
     assert bootstrap["ok"] is True, bootstrap
     assert baseline["ok"] is True, baseline
     expected_retention = (
@@ -223,10 +229,13 @@ def test_real_store_feed_survives_validation_replay_and_ack(serialized_store_fee
         else None
     )
     assert bootstrap["summary"]["marketplaces"]["export_errors"].get("retention") == expected_retention
-    assert baseline["summary"]["marketplace_errors"].get("retention") == expected_retention
+    if fixture["changes_only"]:
+        assert "marketplace_errors" not in baseline["summary"]
+    else:
+        assert baseline["summary"]["marketplace_errors"].get("retention") == expected_retention
     assert baseline["status"] == "baseline"
     start_cursor = state.get_store_checkpoint()["cursor"]
-    delivery = integration.digest(limit=5)
+    delivery = integration.digest(limit=5, summary_mode=mode)
     observed = []
     page_count = 0
     while True:
@@ -237,16 +246,19 @@ def test_real_store_feed_survives_validation_replay_and_ack(serialized_store_fee
         # synthetic SQLite checkpoint is carried forward.
         state = StoreState(tmp_path / "manager.sqlite3")
         integration = StoreIntegration(client=_client(), store=state)
-        replay = integration.digest(limit=5)
+        replay = integration.digest(limit=5, summary_mode=mode)
         assert replay["ok"] is True, replay
         assert replay["items"] == delivery["items"]
-        assert replay["summary"]["marketplace_errors"].get("retention") == expected_retention
+        if fixture["changes_only"]:
+            assert "marketplace_errors" not in replay["summary"]
+        else:
+            assert replay["summary"]["marketplace_errors"].get("retention") == expected_retention
         assert replay["page"]["ack_token"] == delivery["page"]["ack_token"]
         assert replay["meta"]["replayed_delivery"] is True
         observed.extend(delivery["items"])
         page_count += 1
         source_has_more = delivery["page"]["source_has_more"]
-        delivery = integration.digest(cursor=replay["page"]["next_cursor"], limit=5)
+        delivery = integration.digest(cursor=replay["page"]["next_cursor"], limit=5, summary_mode=mode)
         if not source_has_more:
             break
         assert page_count <= len(fixture["entity_types"])

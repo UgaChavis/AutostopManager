@@ -64,7 +64,7 @@ from .part_market_assessment import assess_part_market
 from .public_automotive_evidence import lookup_public_automotive_evidence
 from .source_catalog import recommend_automotive_sources
 from .storage import StoreState
-from .store_api import StoreApiClient
+from .store_api import StoreApiClient, StoreDigestSummaryMode
 from .store_analytics import get_store_analytics_report
 from .store_integration import StoreIntegration
 from .store_owner_api import StoreOwnerApiClient
@@ -675,7 +675,8 @@ def register_manager_tools(  # noqa: C901
         name="store_digest",
         description=(
             "INTERNAL_ONLY: Read one bounded Store digest page. Acknowledge its cursor before advancing; "
-            "the first read creates a baseline and Manager persists no raw payload."
+            "the first read creates a baseline and Manager persists no raw payload. "
+            "Use summary_mode=changes_only when only the change feed is needed."
         ),
         annotations=ToolAnnotations(
             readOnlyHint=False,
@@ -691,6 +692,7 @@ def register_manager_tools(  # noqa: C901
         ack_token: str | None = None,
         limit: int = 25,
         stream: str = "store_digest",
+        summary_mode: StoreDigestSummaryMode = "full",
     ) -> dict[str, Any]:
         return store_adapter.digest(
             baseline=baseline,
@@ -699,6 +701,7 @@ def register_manager_tools(  # noqa: C901
             ack_token=ack_token,
             limit=limit,
             stream=stream,
+            summary_mode=summary_mode,
         )
 
     register_store_read_tools(server, store_adapter)
