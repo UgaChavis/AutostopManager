@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import asyncio
 import json
 from contextlib import asynccontextmanager
+from datetime import timedelta
 from types import SimpleNamespace
 
 import pytest
@@ -74,6 +76,8 @@ def test_crm_mcp_config_uses_manager_environment_and_rejects_non_loopback(monkey
 
 def test_transport_discovers_schema_then_calls_only_part_evidence_with_hash(monkeypatch):
     captured: dict[str, object] = {"calls": []}
+    now = 0.0
+    monkeypatch.setattr(crm_transport, "monotonic", lambda: now)
 
     class FakeHttpClient:
         def __init__(self, **kwargs):
@@ -134,9 +138,9 @@ def test_transport_discovers_schema_then_calls_only_part_evidence_with_hash(monk
     monkeypatch.setattr(crm_transport, "streamable_http_client", fake_stream)
     monkeypatch.setattr(crm_transport, "ClientSession", FakeSession)
 
-    result = crm_transport.LoopbackCrmMcpWebResearchTransport(_connection()).invoke(
-        "research_part_public_evidence", {"query": "FORD 1712024", "limit": 3}
-    )
+    transport = crm_transport.LoopbackCrmMcpWebResearchTransport(_connection())
+    capability = "research_part_public_evidence"
+    result = transport.invoke(capability, {"query": "FORD 1712024", "limit": 3})
 
     assert result == {
         "ok": True,
@@ -163,6 +167,75 @@ def test_transport_discovers_schema_then_calls_only_part_evidence_with_hash(monk
             captured["calls"][1][2],
         ),
     ]
+    for index in range(4):
+        assert transport.invoke(capability, {"query": f"SYNTHETIC-{index}"})["ok"]
+    assert [call[0] for call in captured["calls"]] == ["get_raw_capability_schema"] + ["call_raw_capability"] * 5
+
+    now = 60.0
+    assert transport.invoke(capability, {"query": "EXPIRED"})["ok"]
+    assert [call[0] for call in captured["calls"]][-2:] == ["get_raw_capability_schema", "call_raw_capability"]
+    another = crm_transport.LoopbackCrmMcpWebResearchTransport(_connection())
+    assert another.invoke(capability, {"query": "INDEPENDENT"})["ok"]
+    assert [call[0] for call in captured["calls"]][-2:] == ["get_raw_capability_schema", "call_raw_capability"]
+
+
+@pytest.mark.parametrize("failure", ["changed", "changed_again", "unrelated"])
+def test_only_exact_cached_schema_mismatch_retries_read_once(failure):
+    capability = "research_part_public_evidence"
+    hash_a, hash_b, hash_c = "a" * 16, "b" * 16, "c" * 16
+    schema_hash = hash_a
+    calls = []
+    timeout = timedelta(seconds=2)
+    arguments = {"query": "SYNTHETIC"}
+
+    async def call_tool(name, request, *, read_timeout_seconds):
+        assert read_timeout_seconds == timeout
+        if name == "get_raw_capability_schema":
+            calls.append(("schema", schema_hash))
+            return SimpleNamespace(
+                isError=False,
+                structuredContent={
+                    "ok": True,
+                    "summary": {"name": capability, "risk": "read", "schema_hash": schema_hash},
+                    "data": {"input_schema": {"type": "object"}},
+                },
+            )
+        sent_hash = request["schema_hash"]
+        assert request["arguments"] == arguments
+        calls.append(("read", sent_hash))
+        mismatch_hash = hash_c if failure == "changed_again" and sent_hash == hash_b else schema_hash
+        if sent_hash == mismatch_hash:
+            return SimpleNamespace(isError=False, structuredContent={"ok": True, "data": {"results": []}})
+        return SimpleNamespace(
+            isError=True,
+            structuredContent={
+                "ok": False,
+                "status": "blocked",
+                "summary": {"name": capability, "current_schema_hash": mismatch_hash},
+                "warnings": [
+                    "not_authorized" if failure == "unrelated" else "schema_hash_mismatch_rediscover_capability"
+                ],
+            },
+        )
+
+    transport = crm_transport.LoopbackCrmMcpWebResearchTransport(_connection())
+    session = SimpleNamespace(call_tool=call_tool)
+    assert asyncio.run(transport._invoke_capability(session, capability, arguments, timeout))["ok"]
+    calls.clear()
+    schema_hash = hash_b
+
+    result = asyncio.run(transport._invoke_capability(session, capability, arguments, timeout))
+    if failure == "unrelated":
+        assert not result["ok"]
+        assert calls == [("read", hash_a)]
+    else:
+        assert calls == [("read", hash_a), ("schema", hash_b), ("read", hash_b)]
+        assert result["ok"] is (failure == "changed")
+        calls.clear()
+        schema_hash = hash_c if failure == "changed_again" else hash_b
+        assert asyncio.run(transport._invoke_capability(session, capability, arguments, timeout))["ok"]
+        expected = [("schema", hash_c), ("read", hash_c)] if failure == "changed_again" else [("read", hash_b)]
+        assert calls == expected
 
 
 @pytest.mark.parametrize(

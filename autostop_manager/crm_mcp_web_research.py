@@ -12,7 +12,9 @@ import math
 import re
 import threading
 from collections.abc import Callable, Mapping
+from dataclasses import dataclass
 from datetime import timedelta
+from time import monotonic
 from typing import Any, cast
 
 import httpx
@@ -34,7 +36,9 @@ from .web_research_gateway import (
 CRM_MCP_E8_TIMEOUT_SECONDS = 8.0
 _MAX_TIMEOUT_SECONDS = 10.0
 _SYNC_GRACE_SECONDS = 1.0
+_SCHEMA_TTL_SECONDS = 60.0
 _SCHEMA_HASH = re.compile(r"[0-9a-f]{16}")
+_SCHEMA_MISMATCH = "schema_hash_mismatch_rediscover_capability"
 _SUPPORTED_CAPABILITIES = frozenset(
     {
         RESEARCH_PART_PUBLIC_EVIDENCE_CAPABILITY,
@@ -46,6 +50,12 @@ _GENERIC_WEB_TIMEOUT_SECONDS = {
     SEARCH_WEB_MULTI_CAPABILITY: 30.0,
     FETCH_PAGE_EXCERPT_CAPABILITY: 20.0,
 }
+
+
+@dataclass(frozen=True)
+class _CachedSchema:
+    schema_hash: str
+    expires_at: float
 
 
 def _bounded_timeout(value: Any) -> float:
@@ -113,6 +123,23 @@ def _schema_hash_for_capability(payload: Mapping[str, Any], capability: str) -> 
     return schema_hash
 
 
+def _schema_mismatch(payload: dict[str, Any] | None, capability: str, sent_hash: str) -> bool:
+    if payload is None or payload.get("ok") is not False or payload.get("status") != "blocked":
+        return False
+    summary = payload.get("summary")
+    warnings = payload.get("warnings")
+    if not isinstance(summary, Mapping) or not isinstance(warnings, list):
+        return False
+    current_hash = summary.get("current_schema_hash")
+    return (
+        summary.get("name") == capability
+        and isinstance(current_hash, str)
+        and _SCHEMA_HASH.fullmatch(current_hash) is not None
+        and current_hash != sent_hash
+        and _SCHEMA_MISMATCH in warnings
+    )
+
+
 def _run_sync(factory: Callable[[], Any], *, timeout_seconds: float) -> Any:
     """Run a coroutine factory without nesting an event loop in a sync MCP tool."""
 
@@ -152,6 +179,8 @@ class LoopbackCrmMcpWebResearchTransport:
     ) -> None:
         self._config = config
         self._timeout_seconds = _bounded_timeout(timeout_seconds)
+        self._schemas: dict[str, _CachedSchema] = {}
+        self._schema_lock = threading.Lock()
 
     def __call__(self, capability: str, arguments: dict[str, Any]) -> dict[str, Any]:
         return self.invoke(capability, arguments)
@@ -189,49 +218,75 @@ class LoopbackCrmMcpWebResearchTransport:
             async with streamable_http_client(self._config.url, http_client=http_client) as (read, write, _):
                 async with ClientSession(read, write) as session:
                     await session.initialize()
-                    schema_result = await session.call_tool(
-                        "get_raw_capability_schema",
-                        {"name": capability},
-                        read_timeout_seconds=timedelta(seconds=timeout_seconds),
+                    return await self._invoke_capability(
+                        session, capability, arguments, timedelta(seconds=timeout_seconds)
                     )
-                    schema = _payload_from_tool_result(schema_result)
-                    schema_hash = (
-                        _schema_hash_for_capability(schema, capability)
-                        if not bool(getattr(schema_result, "isError", False)) and isinstance(schema, Mapping)
-                        else None
-                    )
-                    if schema_hash is None:
-                        return _failure("crm_mcp_schema_discovery_failed", retryable=True)
-                    result = await session.call_tool(
-                        "call_raw_capability",
-                        {
-                            "name": capability,
-                            "arguments": arguments,
-                            "schema_hash": schema_hash,
-                            # The producer already bounds and guards public text.
-                            # Generic raw compaction would cut this field at 4000.
-                            "allow_large_output": capability == FETCH_PAGE_EXCERPT_CAPABILITY,
-                        },
-                        read_timeout_seconds=timedelta(seconds=timeout_seconds),
-                    )
-                    payload = _payload_from_tool_result(result)
-                    if bool(getattr(result, "isError", False)) or not isinstance(payload, Mapping):
-                        return _capability_failure(payload)
-                    data = payload.get("data")
-                    if payload.get("ok") is not True or not isinstance(data, Mapping):
-                        return _capability_failure(payload)
-                    raw_data = dict(data)
-                    # Gateway v2 may wrap a raw capability result in its own
-                    # {ok, data} envelope. The adapter expects the capability
-                    # body here, not another gateway envelope.
-                    for _ in range(3):
-                        if raw_data.get("ok") is False:
-                            return _capability_failure(raw_data)
-                        nested = raw_data.get("data")
-                        if raw_data.get("ok") is not True or not isinstance(nested, Mapping):
-                            break
-                        raw_data = dict(nested)
-                    return {"ok": True, "data": raw_data}
+
+    async def _discover_schema(
+        self, session: ClientSession, capability: str, timeout: timedelta, previous: _CachedSchema | None
+    ) -> _CachedSchema | None:
+        result = await session.call_tool(
+            "get_raw_capability_schema", {"name": capability}, read_timeout_seconds=timeout
+        )
+        payload = _payload_from_tool_result(result)
+        if result.isError or payload is None:
+            return None
+        schema_hash = _schema_hash_for_capability(payload, capability)
+        if schema_hash is None:
+            return None
+        schema = _CachedSchema(schema_hash, monotonic() + _SCHEMA_TTL_SECONDS)
+        with self._schema_lock:
+            if self._schemas.get(capability) is previous:
+                self._schemas[capability] = schema
+        return schema
+
+    async def _invoke_capability(
+        self, session: ClientSession, capability: str, arguments: dict[str, Any], timeout: timedelta
+    ) -> dict[str, Any]:
+        for allow_refresh in (True, False):
+            with self._schema_lock:
+                schema = self._schemas.get(capability)
+            if schema is None or monotonic() >= schema.expires_at:
+                schema = await self._discover_schema(session, capability, timeout, schema)
+                if schema is None:
+                    return _failure("crm_mcp_schema_discovery_failed", retryable=True)
+                allow_refresh = False
+
+            result = await session.call_tool(
+                "call_raw_capability",
+                {
+                    "name": capability,
+                    "arguments": arguments,
+                    "schema_hash": schema.schema_hash,
+                    # Generic raw compaction would truncate the bounded excerpt.
+                    "allow_large_output": capability == FETCH_PAGE_EXCERPT_CAPABILITY,
+                },
+                read_timeout_seconds=timeout,
+            )
+            payload = _payload_from_tool_result(result)
+            if not _schema_mismatch(payload, capability, schema.schema_hash):
+                break
+            with self._schema_lock:
+                if self._schemas.get(capability) is schema:
+                    self._schemas[capability] = _CachedSchema(schema.schema_hash, float("-inf"))
+            if not allow_refresh:
+                return _failure(_SCHEMA_MISMATCH, retryable=False)
+
+        if result.isError or payload is None:
+            return _capability_failure(payload)
+        data = payload.get("data")
+        if payload.get("ok") is not True or not isinstance(data, Mapping):
+            return _capability_failure(payload)
+        raw_data = dict(data)
+        # Gateway v2 may wrap the capability result in another gateway envelope.
+        for _ in range(3):
+            if raw_data.get("ok") is False:
+                return _capability_failure(raw_data)
+            nested = raw_data.get("data")
+            if raw_data.get("ok") is not True or not isinstance(nested, Mapping):
+                break
+            raw_data = dict(nested)
+        return {"ok": True, "data": raw_data}
 
 
 def build_crm_mcp_web_research_gateway(
