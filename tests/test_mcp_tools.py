@@ -583,7 +583,7 @@ def test_internal_store_adapter_tools_are_registered_with_stable_schemas(tmp_pat
 
     expected_parameters = {
         "store_runtime_status": ["live", "bootstrap_snapshot"],
-        "store_digest": ["baseline", "since", "cursor", "ack_token", "limit", "stream"],
+        "store_digest": ["baseline", "since", "cursor", "ack_token", "limit", "stream", "summary_mode"],
         "store_search": ["entity", "query", "filters", "cursor", "limit"],
         "store_entity_context": ["entity", "entity_id", "detail"],
         "download_store_quote_vin_photo": ["quote_request_id", "expected_photo_sha256"],
