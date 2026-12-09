@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import sqlite3
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -90,6 +91,59 @@ def test_schema_is_component_versioned_without_hijacking_sqlite_user_version(tmp
     assert version == automation_registry.AUTOMATION_SCHEMA_VERSION
     assert user_version == 2
     assert path.stat().st_mode & 0o777 == 0o600
+
+
+def test_idle_scheduler_uses_work_transactions_without_running_schema_ddl(tmp_path: Path, monkeypatch):
+    store = AutomationStore(tmp_path / "registry.sqlite3")
+    store.seed_defaults()
+    connect = sqlite3.connect
+    statements: list[str] = []
+    connections = 0
+
+    def trace_connect(*args, **kwargs):
+        nonlocal connections
+        connections += 1
+        connection = connect(*args, **kwargs)
+        connection.set_trace_callback(lambda sql: statements.append(sql.strip().upper()))
+        return connection
+
+    monkeypatch.setattr(sqlite3, "connect", trace_connect)
+    store.controller_heartbeat(owner="worker")
+    assert store.reconcile_next_job() is None
+    assert store.claim_outbox(owner="worker") is None
+    assert store.claim_next_run(owner="worker") is None
+
+    assert connections == 4
+    assert statements.count("BEGIN IMMEDIATE") == 3
+    assert not any(sql.startswith(("CREATE ", "ALTER ")) for sql in statements)
+
+
+def test_scheduler_repairs_missing_schema_then_claims_once_across_workers(tmp_path: Path):
+    store = AutomationStore(tmp_path / "registry.sqlite3")
+    assert store.reconcile_next_job() is None
+    service = AutomationControlService(store)
+    job = enable_digest(service, create_digest(service))
+    queued = request(
+        service,
+        "run_now",
+        {"job_id": job["job_id"]},
+        idempotency_key="claim-concurrent-scheduler",
+        expected_revision=job["revision"],
+    )
+    with store.connect() as connection:
+        connection.execute("DROP INDEX idx_manager_automation_runs_queue")
+        connection.execute("ALTER TABLE manager_automation_runs DROP COLUMN claimed_revision")
+
+    def claim(owner):
+        return store.claim_next_run(owner=owner)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        claims = list(pool.map(claim, ("worker-a", "worker-b")))
+
+    (claimed,) = [entry for entry in claims if entry is not None]
+    assert claimed["run_id"] == queued["run_id"]
+    with store.connect() as connection:
+        assert store._schema_is_current(connection)
 
 
 @pytest.mark.parametrize("include_archived", [False, True])
@@ -1011,6 +1065,8 @@ def test_registry_storage_rejects_unsafe_paths_and_newer_schema(tmp_path: Path):
     newer_path.chmod(0o600)
     with pytest.raises(AutomationError, match="automation_schema_newer_than_runtime"):
         AutomationStore(newer_path).initialize()
+    with pytest.raises(AutomationError, match="automation_schema_newer_than_runtime"):
+        AutomationStore(newer_path).claim_outbox(owner="worker")
 
     valid = AutomationStore(tmp_path / "valid.sqlite3")
     assert valid.schema_version() == automation_registry.AUTOMATION_SCHEMA_VERSION

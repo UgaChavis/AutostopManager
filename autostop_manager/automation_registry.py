@@ -577,6 +577,18 @@ class AutomationStore:
                 self.initialize()
         raise AutomationError("automation_schema_incomplete")
 
+    @contextmanager
+    def _scheduler_write_connection(self) -> Iterator[sqlite3.Connection]:
+        for repair in (True, False):
+            with self.connect() as connection:
+                connection.execute("BEGIN IMMEDIATE")
+                if self._schema_is_current(connection):
+                    yield connection
+                    return
+            if repair:
+                self.initialize()
+        raise AutomationError("automation_schema_incomplete")
+
     def initialize(self) -> None:
         now = isoformat(utc_now())
         with self.connect() as connection:
@@ -1200,11 +1212,9 @@ class AutomationStore:
         this bounded reconciliation before it claims work.
         """
 
-        self.initialize()
-        now_dt = utc_now()
-        now = isoformat(now_dt)
-        with self.connect() as connection:
-            connection.execute("BEGIN IMMEDIATE")
+        with self._scheduler_write_connection() as connection:
+            now_dt = utc_now()
+            now = isoformat(now_dt)
             controller = connection.execute(
                 "SELECT hold_enabled FROM manager_automation_controller_runtime WHERE singleton = 1"
             ).fetchone()
@@ -1499,9 +1509,7 @@ class AutomationStore:
         if not 10 <= lease_seconds <= 600:
             raise AutomationError("automation_lease_invalid")
         owner_hash = hashlib.sha256(owner.encode()).hexdigest()
-        self.initialize()
-        with self.connect() as connection:
-            connection.execute("BEGIN IMMEDIATE")
+        with self._scheduler_write_connection() as connection:
             now_dt = utc_now()
             now = isoformat(now_dt)
             lease_until = isoformat(now_dt + timedelta(seconds=lease_seconds))
@@ -2031,9 +2039,7 @@ class AutomationStore:
         if not 10 <= lease_seconds <= 600:
             raise AutomationError("automation_lease_invalid")
         owner_hash = hashlib.sha256(owner.encode()).hexdigest()
-        self.initialize()
-        with self.connect() as connection:
-            connection.execute("BEGIN IMMEDIATE")
+        with self._scheduler_write_connection() as connection:
             now_dt = utc_now()
             now = isoformat(now_dt)
             lease_until = isoformat(now_dt + timedelta(seconds=lease_seconds))
