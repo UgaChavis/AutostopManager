@@ -403,7 +403,8 @@ _COMPACT_OPERATION_FIELDS = frozenset(
         "completed_at",
     }
 )
-_MARKETPLACE_ERRORS_FIELDS = frozenset({"failed_listings", "failed_export_jobs", "latest"})
+_MARKETPLACE_ERRORS_FIELDS = frozenset({"failed_listings", "failed_export_jobs", "latest", "retention"})
+_MARKETPLACE_EXPORT_RETENTION_FIELDS = frozenset({"enabled", "full_history_hours", "counts_scope"})
 _MARKETPLACE_ERROR_ITEM_FIELDS = frozenset(
     {
         "job_id",
@@ -438,7 +439,7 @@ _BOOTSTRAP_MARKETPLACES_FIELDS = frozenset(
 )
 _BOOTSTRAP_LISTING_STATUS_FIELDS = frozenset({"draft", "published", "failed", "archived"})
 _BOOTSTRAP_EXPORT_STATUS_FIELDS = frozenset({"pending", "sent", "failed"})
-_BOOTSTRAP_ERROR_REPORT_FIELDS = frozenset({"counts", "latest"})
+_BOOTSTRAP_ERROR_REPORT_FIELDS = frozenset({"counts", "latest", "retention"})
 _BOOTSTRAP_ERROR_COUNT_FIELDS = frozenset({"last_24_hours", "last_7_days", "all_time"})
 _BOOTSTRAP_ERROR_ITEM_FIELDS = frozenset({"error_at", "error_code", "part_id", "account_id", "attempt_count"})
 _CHANGED_ORDER_FIELDS = frozenset({"entity_id", "order_number", "status", "items"})
@@ -1080,6 +1081,9 @@ class StoreApiClient:
                 "Authorization": f"Bearer {token}",
                 "User-Agent": "AutostopManager/0.1",
             }
+            headers.update(
+                {"X-Store-Export-Retention": "1"} if response_contract in {"digest", "bootstrap_snapshot"} else {}
+            )
             if json_body is not None:
                 data = json.dumps(json_body, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
                 headers["Content-Type"] = "application/json"
@@ -1687,6 +1691,8 @@ def _validate_digest_summary(summary: dict[str, Any]) -> None:
     if "marketplace_errors" in summary:
         errors = summary["marketplace_errors"]
         _require_allowed_keys(errors, _MARKETPLACE_ERRORS_FIELDS, path="summary.marketplace_errors")
+        if "retention" in errors:
+            _validate_export_retention(errors["retention"], path="summary.marketplace_errors.retention")
         if "latest" in errors:
             for index, item in enumerate(
                 _require_object_list(errors["latest"], path="summary.marketplace_errors.latest")
@@ -1696,6 +1702,19 @@ def _validate_digest_summary(summary: dict[str, Any]) -> None:
                     _MARKETPLACE_ERROR_ITEM_FIELDS,
                     path=f"summary.marketplace_errors.latest[{index}]",
                 )
+
+
+def _validate_export_retention(retention: Any, *, path: str) -> None:
+    _require_allowed_keys(retention, _MARKETPLACE_EXPORT_RETENTION_FIELDS, path=path)
+    hours = retention.get("full_history_hours")
+    if (
+        not isinstance(retention.get("enabled"), bool)
+        or not isinstance(hours, int)
+        or isinstance(hours, bool)
+        or hours <= 0
+        or retention.get("counts_scope") != "retained_records"
+    ):
+        raise ValueError(f"invalid Store retention metadata at {path}")
 
 
 def _validate_runtime_summary(summary: dict[str, Any]) -> None:
@@ -1738,6 +1757,8 @@ def _validate_bootstrap_snapshot(summary: dict[str, Any]) -> None:
         if "export_errors" in marketplaces:
             report = marketplaces["export_errors"]
             _require_allowed_keys(report, _BOOTSTRAP_ERROR_REPORT_FIELDS, path="summary.marketplaces.export_errors")
+            if "retention" in report:
+                _validate_export_retention(report["retention"], path="summary.marketplaces.export_errors.retention")
             if "counts" in report:
                 _require_allowed_keys(
                     report["counts"],

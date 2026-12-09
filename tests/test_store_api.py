@@ -300,6 +300,50 @@ def test_bootstrap_snapshot_rejects_raw_marketplace_error_fields(monkeypatch):
     assert "must-not-pass" not in json.dumps(result)
 
 
+@pytest.mark.parametrize("method", ["digest", "bootstrap_snapshot"])
+@pytest.mark.parametrize(
+    "retention",
+    [None, {"enabled": True, "full_history_hours": 24, "counts_scope": "retained_records"}],
+    ids=["old-store", "retention-aware-store"],
+)
+def test_marketplace_error_reports_negotiate_optional_retention_metadata(monkeypatch, method, retention):
+    report = {"latest": []}
+    if retention is not None:
+        report["retention"] = retention
+    summary = {"marketplace_errors": report} if method == "digest" else {"marketplaces": {"export_errors": report}}
+    payload = _envelope(next_cursor=None, summary=summary)
+
+    def fake_urlopen(request, timeout):
+        assert request.get_header("X-store-export-retention") == "1"
+        return _Response(payload)
+
+    monkeypatch.setattr(store_api_module, "urlopen", fake_urlopen)
+    result = getattr(_client(max_read_attempts=1), method)()
+
+    assert result["ok"] is True
+    assert result["summary"] == summary
+
+
+@pytest.mark.parametrize("method", ["digest", "bootstrap_snapshot"])
+@pytest.mark.parametrize(
+    "invalid_fields",
+    [{"error_message": "Synthetic blocked text"}, {"enabled": "true"}, {"full_history_hours": True}],
+)
+def test_marketplace_error_reports_reject_invalid_retention_metadata(monkeypatch, method, invalid_fields):
+    report = {
+        "retention": {"enabled": False, "full_history_hours": 24, "counts_scope": "retained_records", **invalid_fields}
+    }
+    summary = {"marketplace_errors": report} if method == "digest" else {"marketplaces": {"export_errors": report}}
+    payload = _envelope(next_cursor=None, summary=summary)
+    monkeypatch.setattr(store_api_module, "urlopen", lambda *_args, **_kwargs: _Response(payload))
+
+    result = getattr(_client(max_read_attempts=1), method)()
+
+    assert result["ok"] is False
+    assert result["summary"]["error_code"] == "store_response_schema_invalid"
+    assert "Synthetic blocked text" not in json.dumps(result)
+
+
 def test_management_post_has_exact_body_uses_manage_identity_and_is_not_retried(monkeypatch):
     calls = []
 
