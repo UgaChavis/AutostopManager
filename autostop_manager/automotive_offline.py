@@ -433,9 +433,8 @@ def _decode_corgi(
     if batch is None:
         prepared = _prepare_corgi(*_runtime("corgi"))
     else:
-        expires = min(batch.expires, time.monotonic() + timeout_seconds)
         prepared = batch.runtime()
-        timeout_seconds = expires - time.monotonic()
+        timeout_seconds = min(timeout_seconds, batch.expires - time.monotonic())
         if timeout_seconds <= 0:
             return _CorgiUnavailable("deadline_exceeded", warning="batch_deadline_exceeded").response(normalized)
     if isinstance(prepared, _CorgiUnavailable):
@@ -459,10 +458,10 @@ def _decode_corgi(
         rechecked = batch.runtime()
         if isinstance(rechecked, _CorgiUnavailable):
             return rechecked.response(normalized)
+        if time.monotonic() >= batch.expires:
+            return _CorgiUnavailable("deadline_exceeded", warning="batch_deadline_exceeded").response(normalized)
     if error:
         return _decoder_error(tool_id, error, normalized)
-    if batch is not None and time.monotonic() >= batch.expires:
-        return _CorgiUnavailable("deadline_exceeded", warning="batch_deadline_exceeded").response(normalized)
     profile = decoded.get("vehicle_profile", {})
     data = {
         **decoded,

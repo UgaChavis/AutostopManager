@@ -337,30 +337,40 @@ def test_corgi_batch_rejects_file_replaced_during_attestation_before_launch(runt
     worker.assert_not_called()
 
 
-def test_corgi_batch_never_launches_worker_after_attestation_consumes_budget(runtime):
+@pytest.mark.parametrize(("deadline_seconds", "worker_timeout"), [(9, None), (12, 3), (30, 8)])
+def test_corgi_batch_attestation_uses_shared_deadline(runtime, deadline_seconds, worker_timeout):
     now = 1.0
+    clock = SimpleNamespace(monotonic=lambda: now)
     original = offline._sha256
 
     def digest(path):
         nonlocal now
-        now = 4.0
+        now = 10.0
         return original(path)
 
-    batch = offline._CorgiBatchDecoder(expires=3)
     with (
-        patch.object(offline, "time", SimpleNamespace(monotonic=lambda: now)),
+        patch.object(offline, "time", clock),
+        patch("autostop_manager.automotive_identity.time", clock),
         patch.object(offline, "_sha256", side_effect=digest),
-        patch.object(offline, "_worker") as worker,
+        patch.object(offline, "_worker", return_value=({"vehicle_profile": {"make": "Synthetic"}}, None)) as worker,
     ):
-        row = batch(_CORGI_TEST_VIN, timeout_seconds=3)
-    assert row["outcome"] == "deadline_exceeded"
-    worker.assert_not_called()
+        response = decode_vehicle_batch([_CORGI_TEST_VIN] * 2, "corgi_decode", deadline_seconds=deadline_seconds)
+    outcomes = [item["result"]["outcome"] for item in response["data"]["items"]]
+    if worker_timeout is None:
+        assert outcomes == ["deadline_exceeded"] * 2
+        worker.assert_not_called()
+    else:
+        assert outcomes == ["partial"] * 2
+        assert [call.args[2] for call in worker.call_args_list] == [worker_timeout] * 2
 
 
 @pytest.mark.parametrize(
-    ("checked_at", "expected"), [(2.9, "partial"), (3.0, "deadline_exceeded"), (3.2, "deadline_exceeded")]
+    ("worker_error", "before_deadline_outcome"), [(None, "partial"), ("decoder_timeout", "parse_error")]
 )
-def test_corgi_batch_counts_final_file_verification_against_deadline(runtime, checked_at, expected):
+@pytest.mark.parametrize("checked_at", [2.9, 3.0, 3.2])
+def test_corgi_batch_counts_final_file_verification_against_deadline(
+    runtime, checked_at, worker_error, before_deadline_outcome
+):
     now = 1.0
     worker_finished = False
     clock = SimpleNamespace(monotonic=lambda: now)
@@ -376,6 +386,8 @@ def test_corgi_batch_counts_final_file_verification_against_deadline(runtime, ch
     def decode(*_args):
         nonlocal worker_finished
         worker_finished = True
+        if worker_error:
+            return {}, worker_error
         return {"vehicle_profile": {"make": "Synthetic"}}, None
 
     with (
@@ -386,10 +398,13 @@ def test_corgi_batch_counts_final_file_verification_against_deadline(runtime, ch
     ):
         response = decode_vehicle_batch([_CORGI_TEST_VIN], "corgi_decode", deadline_seconds=2)
     (item,) = response["data"]["items"]
+    expected = before_deadline_outcome if checked_at < 3.0 else "deadline_exceeded"
     assert item["result"]["outcome"] == expected
     if expected == "deadline_exceeded":
         assert "batch_deadline_exceeded" in item["result"]["warnings"]
         assert not item["result"]["data"].get("vehicle_profile")
+    elif worker_error:
+        assert item["result"]["warnings"] == [worker_error]
     worker.assert_called_once()
 
 
