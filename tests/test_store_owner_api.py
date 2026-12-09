@@ -13,6 +13,7 @@ import pytest
 
 from autostop_manager import store_owner_api
 from autostop_manager.store_owner_api import OwnerCapability, StoreOwnerApiClient
+from autostop_manager.store_quote_conductor import StoreQuoteOwnerApi
 
 
 def test_owner_preflight_contract_matches_current_store_api() -> None:
@@ -233,6 +234,132 @@ def _preflight_response(
         "contractVersion": store_owner_api.OWNER_PREFLIGHT_CONTRACT_VERSION,
     }
     return _Response(payload, headers={store_owner_api.DRY_RUN_PROOF_HEADER: proof})
+
+
+_ESTIMATE_REOPEN_PATH = "/api/v1/admin/quote-requests/{quote_request_id}/estimate-draft:reopen"
+_ESTIMATE_DRY_RUN_INPUT = {
+    "quote_request_id": "quote-synthetic",
+    "mode": "dry_run",
+    "expected_revision": "f" * 64,
+    "idempotency_key": "owner-estimate-dry-001",
+    "correlation_id": "owner-estimate-flow-001",
+}
+
+
+def _estimate_client(contract_version):
+    operation = {
+        "operationId": "reopen_estimate",
+        "responses": {"200": {"description": "synthetic"}},
+    }
+    if contract_version is not None:
+        operation["x-autostop-dry-run-revision-contract"] = contract_version
+    paths = {_ESTIMATE_REOPEN_PATH: {"post": operation}}
+    paths.update(
+        {
+            f"/api/v1/synthetic-{index}": {
+                "get": {"operationId": f"get_synthetic_{index}", "responses": {"200": {"description": "synthetic"}}}
+            }
+            for index in range(99)
+        }
+    )
+    capabilities = store_owner_api._parse_capabilities({"openapi": "3.1.0", "paths": paths})
+    return _client_with_capability(capabilities["reopen_estimate"])
+
+
+@pytest.mark.parametrize(
+    ("contract_version", "use_quote_facade", "request_methods"),
+    [
+        ("store-owner-preflight-v2", True, ["POST"]),
+        ("store-owner-preflight-v2", False, ["GET", "POST"]),
+        ("unknown-version", True, ["GET", "POST"]),
+        (None, True, ["GET", "POST"]),
+    ],
+)
+def test_only_quote_facade_uses_server_revision_check_with_supported_contract(
+    monkeypatch, contract_version, use_quote_facade, request_methods
+):
+    client = _estimate_client(contract_version)
+    capability = client._capabilities["reopen_estimate"]
+    quote_arguments = dict(_ESTIMATE_DRY_RUN_INPUT)
+    responses = (
+        [
+            _revision_response(
+                capability,
+                concrete_path=_ESTIMATE_REOPEN_PATH.format(quote_request_id=quote_arguments["quote_request_id"]),
+                current_revision=quote_arguments["expected_revision"],
+            )
+        ]
+        if request_methods[0] == "GET"
+        else []
+    )
+    responses.append(_preflight_response(expected_revision=quote_arguments["expected_revision"]))
+    opener = _Opener(responses)
+    monkeypatch.setattr(store_owner_api, "bounded_urlopen", opener.open)
+
+    if use_quote_facade:
+        planned = StoreQuoteOwnerApi(client).reopen_estimate(**quote_arguments)
+    else:
+        quote_request_id = quote_arguments.pop("quote_request_id")
+        planned = client.invoke(
+            operation_id="reopen_estimate",
+            path_parameters={"quote_request_id": quote_request_id},
+            owner_intent="Plan one exact reviewed estimate reopening.",
+            **quote_arguments,
+        )
+
+    assert planned["status"] == "planned"
+    assert planned["summary"]["dry_run_proof"] == "b" * 64
+    assert [request.method for request, _timeout in opener.requests] == request_methods
+    write_headers = dict(opener.requests[-1][0].header_items())
+    assert write_headers["X-autostop-expected-revision"] == quote_arguments["expected_revision"]
+    assert write_headers["X-autostop-action-mode"] == "dry_run"
+    assert "X-autostop-dry-run-proof" not in write_headers
+
+
+@pytest.mark.parametrize(
+    ("http_status", "server_code", "error_code"),
+    [
+        (409, "OWNER_EXPECTED_REVISION_STALE", "store_owner_expected_revision_stale"),
+        (409, "OWNER_IDEMPOTENCY_CONFLICT", "store_owner_http_rejected"),
+        (422, "OWNER_EXPECTED_REVISION_STALE", "store_owner_http_rejected"),
+    ],
+)
+def test_quote_server_revision_conflict_is_exact_and_not_retried(monkeypatch, http_status, server_code, error_code):
+    client = _estimate_client("store-owner-preflight-v2")
+    opener = _Opener([_Response({"error": {"code": server_code}}, status=http_status)])
+    monkeypatch.setattr(store_owner_api, "bounded_urlopen", opener.open)
+
+    result = StoreQuoteOwnerApi(client).reopen_estimate(**_ESTIMATE_DRY_RUN_INPUT)
+
+    assert result["error"]["code"] == error_code
+    assert result["status"] == ("conflict" if http_status == 409 else "blocked")
+    assert result["meta"]["outcome_uncertain"] is False
+    assert [request.method for request, _timeout in opener.requests] == ["POST"]
+
+
+@pytest.mark.parametrize(
+    ("field", "invalid_value"),
+    [
+        ("contractVersion", "unknown-version"),
+        ("currentRevision", "stale-revision"),
+        ("revisionKind", "revision_exempt"),
+        ("expiresAt", "2000-01-01T00:00:00Z"),
+        ("dryRunProof", "c" * 64),
+        ("receiptId", ""),
+    ],
+)
+def test_quote_dry_run_still_requires_a_bound_receipt(monkeypatch, field, invalid_value):
+    client = _estimate_client("store-owner-preflight-v2")
+    preflight = _preflight_response(expected_revision=_ESTIMATE_DRY_RUN_INPUT["expected_revision"])
+    payload = json.loads(preflight.payload)
+    payload[field] = invalid_value
+    opener = _Opener([_Response(payload, headers=preflight.headers)])
+    monkeypatch.setattr(store_owner_api, "bounded_urlopen", opener.open)
+
+    result = StoreQuoteOwnerApi(client).reopen_estimate(**_ESTIMATE_DRY_RUN_INPUT)
+
+    assert result["error"]["code"] == "store_owner_dry_run_response_invalid"
+    assert [request.method for request, _timeout in opener.requests] == ["POST"]
 
 
 def _planned_json_write(

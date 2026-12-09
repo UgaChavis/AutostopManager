@@ -249,6 +249,37 @@ def test_conductor_uses_separate_keys_for_preview_and_apply(tmp_path):
     assert {call["correlation_id"] for call in calls} == {request["correlation_id"]}
 
 
+def test_conductor_stops_before_apply_on_dry_run_revision_conflict(tmp_path, monkeypatch):
+    conductor, gateway, _store = _conductor(tmp_path)
+    drafted = _draft_saved(conductor)
+    calls = []
+
+    def submit_estimate(**kwargs):
+        calls.append(kwargs["mode"])
+        return {
+            "ok": False,
+            "status": "conflict",
+            "error": {"code": "store_owner_expected_revision_stale"},
+        }
+
+    monkeypatch.setattr(gateway, "submit_estimate", submit_estimate)
+    result = conductor.execute(
+        operation="publish",
+        quote_request_id="quote-1",
+        run_id=drafted["run_id"],
+        expected_state_version=drafted["summary"]["state_version"],
+        expected_revision=gateway.revision,
+        idempotency_key="quote-publish-stale-001",
+        correlation_id="quote-correlation-001",
+        customer_response="client-visible response",
+    )
+
+    assert result["status"] == "conflict"
+    assert result["summary"]["error_code"] == "store_owner_expected_revision_stale"
+    assert result["summary"]["phase"] == drafted["summary"]["phase"]
+    assert calls == ["dry_run"]
+
+
 @pytest.mark.parametrize("failure_mode", ["dry_run", "apply"])
 @pytest.mark.parametrize("operation", ["publish", "order"])
 def test_delivery_term_rejection_can_be_recovered_without_compensation(tmp_path, monkeypatch, failure_mode, operation):
@@ -929,6 +960,7 @@ def test_store_quote_owner_api_uses_only_approved_operations_and_a_prepared_plan
     assert client.invoke_calls[0]["mode"] == "read"
     assert client.invoke_calls[3]["owner_intent"] == "store_quote_conductor_reopen_estimate"
     assert all(call["expected_plan_hash"] == "b" * 64 for call in client.invoke_calls)
+    assert [call["_use_server_dry_run_revision"] for call in client.invoke_calls] == [False, True, False, False, False]
 
 
 def test_store_quote_owner_api_reopen_uses_no_request_body():

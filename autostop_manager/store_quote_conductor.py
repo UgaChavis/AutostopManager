@@ -329,6 +329,7 @@ class StoreQuoteOwnerApi:
             expected_revision=expected_revision,
             dry_run_proof=dry_run_proof,
             expected_plan_hash=str(summary.get("plan_hash") or "") or None,
+            _use_server_dry_run_revision=mode == "dry_run",
         )
 
     @staticmethod
@@ -623,7 +624,8 @@ class StoreQuoteConductor:
             code = _result_error_code(dry_result, "store_quote_conductor_dry_run_failed")
             if code in _DELIVERY_TERM_ERRORS:
                 return self._delivery_term_rejection(run, operation=operation, code=code)
-            return _error(code, run=run)
+            stale_revision = code == "store_owner_expected_revision_stale" and dry_result.get("status") == "conflict"
+            return _error(code, run=run, status="conflict" if stale_revision else "blocked")
         if str(mode).strip().casefold() == "dry_run":
             return _envelope(
                 ok=True,

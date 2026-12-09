@@ -53,6 +53,7 @@ ACTION_MODE_HEADER = "X-Autostop-Action-Mode"
 IDEMPOTENCY_HEADER = "Idempotency-Key"
 OWNER_REVISION_PATH = "/internal/owner/v1/write-revision"
 OWNER_PREFLIGHT_CONTRACT_VERSION = "store-owner-preflight-v2"
+_DRY_RUN_REVISION_CONTRACT = "x-autostop-dry-run-revision-contract"
 OWNER_PREFLIGHT_MAX_TTL = timedelta(minutes=5, seconds=30)
 _OPERATION_ID = re.compile(r"^[A-Za-z][A-Za-z0-9_.:-]{0,199}$")
 _IDENTIFIER = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{7,159}$")
@@ -140,6 +141,7 @@ class OwnerCapability:
     path_parameter_schemas: tuple[tuple[str, Any], ...] = field(default=(), repr=False, compare=False)
     query_parameter_schemas: tuple[tuple[str, Any], ...] = field(default=(), repr=False, compare=False)
     schema_components: dict[str, Any] = field(default_factory=dict, repr=False, compare=False)
+    dry_run_checks_revision: bool = False
 
     def compact(self) -> dict[str, Any]:
         return {
@@ -335,6 +337,7 @@ class StoreOwnerApiClient:
         dry_run_proof: str | None = None,
         allow_binary_response: bool = False,
         expected_plan_hash: str | None = None,
+        _use_server_dry_run_revision: bool = False,
     ) -> dict[str, Any]:
         normalized_mode = str(mode or "").strip().casefold()
         prepared = self._prepare_request(
@@ -407,7 +410,16 @@ class StoreOwnerApiClient:
                 "data_included": False,
             }
 
-        if not is_read and normalized_mode == "dry_run" and _expected_revision_required(capability):
+        revision_required_in_dry_run = (
+            not is_read and normalized_mode == "dry_run" and _expected_revision_required(capability)
+        )
+        server_checks_dry_run_revision = (
+            revision_required_in_dry_run
+            and _use_server_dry_run_revision
+            and capability.method == "POST"
+            and capability.dry_run_checks_revision
+        )
+        if revision_required_in_dry_run and not server_checks_dry_run_revision:
             current_revision = self._read_write_revision(
                 capability=capability,
                 concrete_path=prepared.concrete_path,
@@ -442,6 +454,7 @@ class StoreOwnerApiClient:
             planned_summary=prepared.compact(),
             allow_binary_response=allow_binary_response,
             verification_class=prepared.verification_class,
+            server_checks_dry_run_revision=server_checks_dry_run_revision,
         )
 
     def _prepare_request(
@@ -631,6 +644,7 @@ class StoreOwnerApiClient:
         planned_summary: dict[str, Any],
         allow_binary_response: bool,
         verification_class: str,
+        server_checks_dry_run_revision: bool,
     ) -> dict[str, Any]:
         url = f"{self.origin}{concrete_path}"
         if query:
@@ -694,6 +708,7 @@ class StoreOwnerApiClient:
                 status_code,
                 raw,
                 is_write=capability.method != "GET" and action_mode == "apply",
+                server_checks_dry_run_revision=server_checks_dry_run_revision,
             )
         if len(raw) > response_limit:
             return _dispatch_error(
@@ -720,6 +735,7 @@ class StoreOwnerApiClient:
                 planned_summary=planned_summary,
                 request_content_type=payload["content_type"],
                 status_code=status_code,
+                server_checks_dry_run_revision=server_checks_dry_run_revision,
             )
         try:
             _validate_response_contract(
@@ -771,6 +787,7 @@ def _dry_run_result(
     planned_summary: dict[str, Any],
     request_content_type: str | None,
     status_code: int,
+    server_checks_dry_run_revision: bool,
 ) -> dict[str, Any]:
     preflight = decoded.get("data")
     if not isinstance(preflight, dict):
@@ -803,6 +820,7 @@ def _dry_run_result(
         or not expiry_is_valid
         or preflight.get("currentRevision") != expected_revision
         or preflight.get("revisionKind") not in {"entity_updated_at", "revision_exempt", "route_opaque"}
+        or (server_checks_dry_run_revision and preflight.get("revisionKind") == "revision_exempt")
         or preflight.get("contractVersion") != OWNER_PREFLIGHT_CONTRACT_VERSION
     ):
         return _error("store_owner_dry_run_response_invalid", request_dispatched=True)
@@ -1500,6 +1518,7 @@ def _parse_capabilities(openapi: dict[str, Any]) -> dict[str, OwnerCapability]:
                 path_parameter_schemas=path_parameter_schemas,
                 query_parameter_schemas=query_parameter_schemas,
                 schema_components=components,
+                dry_run_checks_revision=operation.get(_DRY_RUN_REVISION_CONTRACT) == OWNER_PREFLIGHT_CONTRACT_VERSION,
             )
     if len(capabilities) < 100 or len(capabilities) > MAX_CAPABILITIES:
         raise ValueError("openapi_employee_capability_count_invalid")
@@ -2177,7 +2196,9 @@ def _uncertain_after_dispatch(code: str, **metadata: Any) -> dict[str, Any]:
     )
 
 
-def _http_error(status_code: int, raw: bytes, *, is_write: bool) -> dict[str, Any]:
+def _http_error(
+    status_code: int, raw: bytes, *, is_write: bool, server_checks_dry_run_revision: bool = False
+) -> dict[str, Any]:
     safe_error_code = _safe_http_error_code(raw)
     metadata = {
         "http_status": int(status_code),
@@ -2192,8 +2213,11 @@ def _http_error(status_code: int, raw: bytes, *, is_write: bool) -> dict[str, An
     # must stay in reconciliation until an exact readback closes the outcome.
     if is_write:
         return _uncertain_after_dispatch("store_owner_outcome_uncertain", **metadata)
+    stale_revision = (
+        server_checks_dry_run_revision and status_code == 409 and safe_error_code == "OWNER_EXPECTED_REVISION_STALE"
+    )
     return _error(
-        "store_owner_http_rejected",
+        "store_owner_expected_revision_stale" if stale_revision else "store_owner_http_rejected",
         status="conflict" if status_code == 409 else "blocked",
         request_dispatched=True,
         outcome_uncertain=False,
