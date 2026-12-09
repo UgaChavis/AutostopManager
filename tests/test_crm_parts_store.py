@@ -2,7 +2,8 @@ from __future__ import annotations
 
 import asyncio
 import json
-from contextlib import asynccontextmanager
+import sqlite3
+from contextlib import asynccontextmanager, closing
 from types import SimpleNamespace
 from typing import Any
 
@@ -48,6 +49,24 @@ class FakeCrmGateway:
             card.update(description=arguments["description"], updated_at="r2")
             return {"ok": True, "data": {"data": {"card": dict(card)}}}
         raise AssertionError(name)
+
+
+def test_parts_store_keeps_explicit_sync_transport_in_the_callers_thread():
+    with closing(sqlite3.connect(":memory:")) as connection:
+
+        class ThreadBoundGateway(FakeCrmGateway):
+            def invoke(self, name, arguments, *, idempotency_key=""):
+                assert connection.execute("SELECT 1").fetchone() == (1,)
+                return super().invoke(name, arguments, idempotency_key=idempotency_key)
+
+        async def create():
+            return parts_store_cards(
+                "create", transport=ThreadBoundGateway(), title="Synthetic", idempotency_key="same-thread"
+            )
+
+        result = asyncio.run(create())
+
+    assert result["status"] == "completed"
 
 
 def test_parts_store_card_create_list_append_and_other_column_is_rejected():

@@ -8,10 +8,10 @@ from __future__ import annotations
 
 import re
 from collections.abc import Awaitable, Callable, Mapping
-from contextlib import AsyncExitStack
+from contextlib import AsyncExitStack, closing
 from datetime import timedelta
 from functools import partial
-from typing import Any, Protocol
+from typing import Any, Protocol, cast
 
 import anyio
 import httpx
@@ -292,7 +292,14 @@ def parts_store_cards(
     async def invoke(name: str, arguments: dict[str, Any], *, idempotency_key: str = "") -> dict[str, Any]:
         return transport.invoke(name, arguments, idempotency_key=idempotency_key)
 
-    return _run_sync(lambda: run(invoke), timeout_seconds=_OPERATION_TIMEOUT_SECONDS)
+    # The injected transport is synchronous and may own resources bound to
+    # the caller's thread. Its adapter completes inline at every await point.
+    try:
+        with closing(run(invoke)) as card_operation:
+            card_operation.send(None)
+    except StopIteration as completed:
+        return cast(dict[str, Any], completed.value)
+    raise RuntimeError("synchronous CRM transport suspended")
 
 
 async def _parts_store_cards(  # noqa: C901 - one bounded CRUD action router
