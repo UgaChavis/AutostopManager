@@ -378,21 +378,17 @@ class AutomationDaemon:
                 try:
                     # Slow synchronous polls can delay the event-loop timer.
                     heartbeat_if_due(controller_state)
-                    reconciled = self.store.reconcile_next_job()
-                    immediate_next_tick = False
-                    if reconciled is not None:
-                        # An active lease can keep a revision pending until a later tick.
-                        immediate_next_tick = bool(reconciled.get("applied"))
-                    elif (
-                        outbox := self.store.claim_outbox(owner=self.owner, lease_seconds=self.lease_seconds)
-                    ) is not None:
-                        await self._execute_outbox(outbox)
-                        immediate_next_tick = True
-                    elif (
-                        claim := self.store.claim_next_run(owner=self.owner, lease_seconds=self.lease_seconds)
-                    ) is not None:
-                        await self._execute_claim(claim)
-                        immediate_next_tick = True
+                    work = self.store.poll_next_work(owner=self.owner, lease_seconds=self.lease_seconds)
+                    immediate_next_tick = work is not None
+                    if work is not None:
+                        kind, item = work
+                        if kind == "reconcile":
+                            # An active lease can keep a revision pending until a later tick.
+                            immediate_next_tick = bool(item.get("applied"))
+                        elif kind == "outbox":
+                            await self._execute_outbox(item)
+                        else:
+                            await self._execute_claim(item)
                     controller_state = "active"
                     if immediate_next_tick:
                         # Completed batches offer control and shutdown a turn.

@@ -36,18 +36,12 @@ def test_completed_work_yields_to_control_before_claiming_another_item(mode, sto
         def controller_heartbeat(self, **_values):
             pass
 
-        def reconcile_next_job(self):
-            if mode != "reconcile":
-                return None
+        def poll_next_work(self, **_values):
             work = claim()
-            finish(work)
-            return {"applied": True}
-
-        def claim_outbox(self, **_values):
-            return claim() if mode == "outbox" else None
-
-        def claim_next_run(self, **_values):
-            return claim() if mode == "run" else None
+            if mode == "reconcile":
+                finish(work)
+                return mode, {"applied": True}
+            return mode, work
 
     daemon = AutomationDaemon(store=Store(), timer_controller=object(), control_server=object())
 
@@ -79,15 +73,9 @@ def test_cancellation_after_one_finished_item_removes_the_heartbeat_task():
         def controller_heartbeat(self, **_values):
             pass
 
-        def reconcile_next_job(self):
-            return None
-
-        def claim_outbox(self, **_values):
-            return None
-
-        def claim_next_run(self, **_values):
+        def poll_next_work(self, **_values):
             claims.append(len(claims) + 1)
-            return {
+            return "run", {
                 "job_id": "synthetic-job",
                 "run_id": f"synthetic-run-{claims[-1]}",
                 "template_id": "synthetic-unconfigured",
