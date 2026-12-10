@@ -4,11 +4,36 @@ import asyncio
 import json
 import threading
 
+import pytest
 from mcp.server.fastmcp import FastMCP
 
 from autostop_manager import mcp_telemetry
 from autostop_manager.listing_executor import BoundedListingExecutor
 from autostop_manager.mcp_store_executor import StoreWorkers
+
+
+@pytest.mark.parametrize(
+    ("warnings", "code"),
+    [
+        (["sourcing_provider_deadline_exceeded"], "sourcing_provider_deadline_exceeded"),
+        (["sourcing_provider_capacity_exhausted"], "sourcing_provider_capacity_exhausted"),
+        (["armtek_stock_quantity_unverified", "private warning", "armtek_rate_limited"], "armtek_rate_limited"),
+    ],
+)
+def test_store_timing_preserves_partial_supplier_reason(monkeypatch, caplog, warnings, code):
+    monkeypatch.setattr(mcp_telemetry.LOGGER, "propagate", True)
+
+    def search(entity: str) -> dict:
+        return {"ok": True, "items": [], "warnings": warnings}
+
+    result = mcp_telemetry.traced_tool(search, "store_search")(entity="store_sourcing_offer")
+    assert result["ok"] is True
+    assert result["warnings"] == warnings
+    logs = [record.message for record in caplog.records if record.name == mcp_telemetry.LOGGER.name]
+    assert logs and all("private" not in row for row in logs)
+    end = json.loads(logs[-1])
+    assert end["operation_kind"] == "supplier_search"
+    assert end["result_code"] == code
 
 
 def test_store_timing_logs_queue_wait_and_attempts_without_call_contents(monkeypatch, caplog):

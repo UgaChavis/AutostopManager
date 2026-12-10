@@ -10,6 +10,7 @@ import time
 from collections.abc import Callable, Mapping
 from datetime import UTC, datetime
 from functools import wraps
+from itertools import chain
 from typing import Any
 from uuid import uuid4
 
@@ -62,6 +63,8 @@ _LOG_RESULT_CODES = frozenset(
         "provider_busy",
         "provider_wait_timeout",
         "schema_hash_mismatch_rediscover_capability",
+        "sourcing_provider_capacity_exhausted",
+        "sourcing_provider_deadline_exceeded",
         "sourcing_provider_unavailable",
         "store_circuit_open",
         "store_executor_busy",
@@ -111,9 +114,8 @@ def _result_code(payload: Mapping[str, Any], meta: Mapping[str, Any], outcome: s
         payload.get("gateway_warning"),
         summary.get("error_code") if isinstance(summary, Mapping) else None,
         error.get("code") if isinstance(error, Mapping) else error,
-        warnings[0] if isinstance(warnings, list) and warnings else None,
     )
-    for candidate in candidates:
+    for candidate in chain(candidates, warnings if isinstance(warnings, list) else ()):
         if isinstance(candidate, str) and candidate in _LOG_RESULT_CODES:
             return candidate
     http_status = meta.get("http_status")
