@@ -7,8 +7,9 @@ from datetime import timedelta
 from types import SimpleNamespace
 
 import pytest
+from mcp.types import CallToolResult, TextContent
 
-from autostop_manager import config, crm_mcp_web_research as crm_transport, mcp_server
+from autostop_manager import config, crm_mcp_web_research as crm_transport, j1_fetch, mcp_server
 
 
 def _connection() -> config.CrmMcpConnectionConfig:
@@ -333,6 +334,131 @@ def test_transport_unwraps_nested_crm_raw_envelope_for_search_and_page(monkeypat
         assert result["excerpt"] == "x" * 8000
         assert result["delivered_chars"] == result["excerpt_limit_chars"] == 8000
     assert result["ok"] is True
+
+
+@pytest.fixture
+def crm_page_failure(monkeypatch):
+    capability = "fetch_page_excerpt"
+    schema_hash = "a" * 16
+    envelope = {
+        "format": "agent_envelope_v2",
+        "ok": False,
+        "status": "failed",
+        "run_id": None,
+        "summary": {"name": capability, "risk": "read", "schema_hash": schema_hash},
+        "data": {
+            "ok": False,
+            "error": {"code": "unsupported_media", "retryable": False},
+            "status_code": 200,
+            "content_type": "application/pdf",
+            "cause_unknown": False,
+            "final_url": "https://cdn.example.com/download.pdf",
+        },
+        "warnings": ["raw_capability_failed"],
+    }
+    calls = []
+
+    async def invoke_session(self, name, arguments, timeout_seconds):
+        async def call_tool(tool_name, request, *, read_timeout_seconds):
+            calls.append(tool_name)
+            if tool_name == "get_raw_capability_schema":
+                return CallToolResult(
+                    content=[],
+                    structuredContent={
+                        "ok": True,
+                        "summary": {"name": capability, "risk": "read", "schema_hash": schema_hash},
+                        "data": {"input_schema": {"type": "object"}},
+                    },
+                )
+            assert tool_name == "call_raw_capability"
+            assert request["name"] == capability
+            assert request["schema_hash"] == schema_hash
+            assert request["allow_large_output"] is True
+            text_summary = {key: value for key, value in envelope.items() if key != "data"}
+            return CallToolResult(
+                isError=True,
+                content=[TextContent(type="text", text=json.dumps(text_summary))],
+                structuredContent=envelope,
+            )
+
+        session = SimpleNamespace(call_tool=call_tool)
+        return await self._invoke_capability(session, name, arguments, timedelta(seconds=timeout_seconds))
+
+    monkeypatch.setattr(crm_transport.LoopbackCrmMcpWebResearchTransport, "_invoke_session", invoke_session)
+    gateway = crm_transport.build_crm_mcp_web_research_gateway(_connection())
+    assert gateway is not None
+    return gateway, envelope, calls
+
+
+@pytest.mark.parametrize(
+    ("code", "status", "mime", "unknown", "use_pdf"),
+    [
+        ("unsupported_media", 200, "application/pdf", False, True),
+        ("unsupported_media", 200, "application/pdf", True, False),
+        ("unsupported_media", 200, "image/png", False, False),
+        ("unsupported_media", 0, "application/pdf", False, False),
+        ("http_not_found", 404, "application/pdf", False, False),
+        ("access_restricted", 403, "application/pdf", False, False),
+        ("rate_limited", 429, "application/pdf", False, False),
+        ("robots_disallowed", 0, "", False, False),
+    ],
+)
+def test_raw_crm_failure_reaches_guarded_pdf_or_preserves_diagnostics(
+    monkeypatch, crm_page_failure, code, status, mime, unknown, use_pdf
+):
+    gateway, envelope, calls = crm_page_failure
+    error = {"code": code, "retryable": status == 429}
+    envelope["data"].update(error=error, status_code=status, content_type=mime, cause_unknown=unknown)
+    url = "https://example.com/catalogue"
+    pdf_calls = []
+
+    def fetch(url, *, allow_browser):
+        pdf_calls.append((url, allow_browser))
+        return {"ok": True, "kind": "pdf", "url": url, "text": "Brake catalogue"}
+
+    monkeypatch.setattr(j1_fetch, "fetch_document", fetch)
+    result = gateway.fetch_page_excerpt(url=url)
+
+    assert calls == ["get_raw_capability_schema", "call_raw_capability"]
+    assert pdf_calls == ([(url, False)] if use_pdf else [])
+    assert result["ok"] is use_pdf
+    if use_pdf:
+        assert result["excerpt"] == "Brake catalogue"
+        assert result["acquisition_method"] == "guarded_static_pdf"
+    else:
+        assert result["error"] == error
+        assert result["status_code"] == status
+        assert result["content_type"] == mime
+        assert result["cause_unknown"] is unknown
+
+
+@pytest.mark.parametrize(
+    ("section", "field", "value"),
+    [
+        (None, "format", "another_format"),
+        (None, "status", "blocked"),
+        (None, "run_id", 42),
+        (None, "run_id", "remove"),
+        ("summary", "name", "search_web_multi"),
+        ("summary", "risk", "write"),
+        ("summary", "schema_hash", "b" * 16),
+        ("data", "ok", True),
+    ],
+)
+def test_unbound_crm_failure_cannot_trigger_pdf(monkeypatch, crm_page_failure, section, field, value):
+    gateway, envelope, calls = crm_page_failure
+    fields = envelope[section] if section else envelope
+    if value == "remove":
+        fields.pop(field)
+    else:
+        fields[field] = value
+    monkeypatch.setattr(j1_fetch, "fetch_document", lambda *_args, **_kwargs: pytest.fail("forbidden fallback"))
+
+    result = gateway.fetch_page_excerpt(url="https://example.com/catalogue")
+
+    assert calls == ["get_raw_capability_schema", "call_raw_capability"]
+    assert result["error"] == {"code": "crm_mcp_capability_failed", "retryable": True}
+    assert result["cause_unknown"] is True
 
 
 def test_configured_transport_error_is_structured_and_never_uses_local_fallback(monkeypatch):

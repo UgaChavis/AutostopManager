@@ -821,6 +821,7 @@ class CapabilityWebResearchGatewayAdapter:
         if (
             capability == FETCH_PAGE_EXCERPT_CAPABILITY
             and result.get("ok") is False
+            and result.get("cause_unknown") is False
             and result["error"]["code"] == "unsupported_media"
             and result.get("status_code") == 200
             and result.get("content_type") == "application/pdf"

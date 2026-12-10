@@ -140,6 +140,33 @@ def _schema_mismatch(payload: dict[str, Any] | None, capability: str, sent_hash:
     )
 
 
+def _bound_raw_read_failure(
+    payload: Mapping[str, Any] | None, capability: str, sent_hash: str
+) -> Mapping[str, Any] | None:
+    """Identify the executor error inside a failed CRM raw read envelope."""
+    if (
+        payload is None
+        or payload.get("format") != "agent_envelope_v2"
+        or payload.get("ok") is not False
+        or payload.get("status") != "failed"
+        or "run_id" not in payload
+        or payload["run_id"] is not None
+    ):
+        return None
+    summary = payload.get("summary")
+    data = payload.get("data")
+    if (
+        isinstance(summary, Mapping)
+        and summary.get("name") == capability
+        and summary.get("risk") == "read"
+        and summary.get("schema_hash") == sent_hash
+        and isinstance(data, Mapping)
+        and data.get("ok") is False
+    ):
+        return data
+    return None
+
+
 def _run_sync(factory: Callable[[], Any], *, timeout_seconds: float) -> Any:
     """Run a coroutine factory without nesting an event loop in a sync MCP tool."""
 
@@ -251,19 +278,20 @@ class LoopbackCrmMcpWebResearchTransport:
                 if schema is None:
                     return _failure("crm_mcp_schema_discovery_failed", retryable=True)
 
+            sent_hash = schema.schema_hash
             result = await session.call_tool(
                 "call_raw_capability",
                 {
                     "name": capability,
                     "arguments": arguments,
-                    "schema_hash": schema.schema_hash,
+                    "schema_hash": sent_hash,
                     # Generic raw compaction would truncate the bounded excerpt.
                     "allow_large_output": capability == FETCH_PAGE_EXCERPT_CAPABILITY,
                 },
                 read_timeout_seconds=timeout,
             )
             payload = _payload_from_tool_result(result)
-            if not _schema_mismatch(payload, capability, schema.schema_hash):
+            if not _schema_mismatch(payload, capability, sent_hash):
                 break
             with self._schema_lock:
                 if self._schemas.get(capability) is schema:
@@ -272,7 +300,8 @@ class LoopbackCrmMcpWebResearchTransport:
                 return _failure(_SCHEMA_MISMATCH, retryable=False)
 
         if result.isError or payload is None:
-            return _capability_failure(payload)
+            raw_failure = _bound_raw_read_failure(payload, capability, sent_hash)
+            return _capability_failure(raw_failure or payload)
         data = payload.get("data")
         if payload.get("ok") is not True or not isinstance(data, Mapping):
             return _capability_failure(payload)
