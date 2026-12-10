@@ -17,6 +17,7 @@ TOTAL_WAIT_SECONDS = 30.0
 # Optional absolute acquisition budget, copied into an admitted MCP worker.
 # A queue wait consumes it; neither the worker nor a nested adapter restarts it.
 read_execution_deadline: ContextVar[float | None] = ContextVar("read_execution_deadline", default=None)
+record_queue_wait: ContextVar[Callable[[float], None] | None] = ContextVar("record_queue_wait", default=None)
 
 
 class ListingExecutionError(RuntimeError):
@@ -81,8 +82,10 @@ class BoundedListingExecutor:
             self._pending -= 1
 
     async def run(self, operation: Callable[[], dict[str, Any]]) -> dict[str, Any]:
-        deadline = time.monotonic() + self._timeout_seconds
+        queued_at = time.monotonic()
+        deadline = queued_at + self._timeout_seconds
         request_deadline = read_execution_deadline.get()
+        record_wait = record_queue_wait.get()
         if request_deadline is not None:
             deadline = min(deadline, request_deadline)
         abandoned = threading.Event()
@@ -99,7 +102,11 @@ class BoundedListingExecutor:
 
         def execute() -> dict[str, Any]:
             with job_lock:
-                if abandoned.is_set() or time.monotonic() >= deadline:
+                started_at = time.monotonic()
+                abandoned_before_start = abandoned.is_set()
+                if not abandoned_before_start and record_wait is not None:
+                    record_wait(started_at - queued_at)
+                if abandoned_before_start or started_at >= deadline:
                     raise ListingExecutionError("provider_wait_timeout", stage="admission")
                 started.set()
             return operation()
@@ -141,6 +148,8 @@ class BoundedListingExecutor:
             with job_lock:
                 abandoned.set()
                 adapter_started = started.is_set()
+            if not adapter_started and record_wait is not None:
+                record_wait(time.monotonic() - queued_at)
             raise ListingExecutionError(
                 "provider_wait_timeout",
                 stage="worker_wait" if adapter_started else "admission",

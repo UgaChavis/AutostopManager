@@ -15,6 +15,7 @@ from uuid import uuid4
 
 from mcp.types import CallToolResult, TextContent
 
+from .listing_executor import record_queue_wait
 from .mcp_drom_executor import DROM_BLOCKING_TOOLS, offload_drom
 from .mcp_read_executor import (
     BLOCKING_CONTROL_TOOLS,
@@ -42,6 +43,35 @@ if not LOGGER.handlers:
 LOGGER.setLevel(logging.INFO)
 LOGGER.propagate = False
 
+# Only fixed protocol codes belong in the log. Some adapters also put free text
+# in error and warning fields.
+_LOG_RESULT_CODES = frozenset(
+    {
+        "AGENT_FEATURE_DISABLED",
+        "QUOTE_ESTIMATE_DELIVERY_EXPIRED",
+        "QUOTE_ESTIMATE_RELATIVE_DELIVERY_DATE",
+        "QUOTE_ESTIMATE_SOURCING_CHANGED",
+        "QUOTE_ESTIMATE_SOURCING_REQUIRED",
+        "agent_gateway_writes_disabled",
+        "armtek_rate_limited",
+        "crm_append_unverified",
+        "crm_create_unverified",
+        "crm_executor_busy",
+        "crm_executor_wait_timeout",
+        "maintenance_mode_raw_write_blocked",
+        "provider_busy",
+        "provider_wait_timeout",
+        "schema_hash_mismatch_rediscover_capability",
+        "sourcing_provider_unavailable",
+        "store_circuit_open",
+        "store_executor_busy",
+        "store_executor_wait_timeout",
+        "store_owner_outcome_uncertain",
+        "store_quote_conductor_readback_mismatch",
+        "store_timeout_or_network_error",
+    }
+)
+
 
 def _utc_now() -> str:
     return datetime.now(UTC).isoformat(timespec="milliseconds").replace("+00:00", "Z")
@@ -57,8 +87,51 @@ def _number(value: Any) -> int | float | None:
     return value
 
 
+def _operation_kind(tool_name: str, args: tuple[Any, ...], kwargs: Mapping[str, Any]) -> str:
+    first = args[0] if args else None
+    if tool_name == "store_search":
+        entity = kwargs.get("entity", first)
+        if isinstance(entity, str) and entity.strip().casefold() == "store_sourcing_offer":
+            return "supplier_search"
+    if tool_name in {"parts_store_cards", "store_quote_conductor"}:
+        operation = kwargs.get("operation", first)
+        if isinstance(operation, str):
+            operation = operation.strip().casefold()
+            if operation in ("list", "get", "create", "append_note", "draft", "publish", "reopen", "order"):
+                return f"{tool_name}.{operation}"
+    return tool_name
+
+
+def _result_code(payload: Mapping[str, Any], meta: Mapping[str, Any], outcome: str) -> str | None:
+    error = payload.get("error")
+    summary = payload.get("summary")
+    warnings = payload.get("warnings")
+    candidates = (
+        meta.get("http_error_code"),
+        payload.get("gateway_warning"),
+        summary.get("error_code") if isinstance(summary, Mapping) else None,
+        error.get("code") if isinstance(error, Mapping) else error,
+        warnings[0] if isinstance(warnings, list) and warnings else None,
+    )
+    for candidate in candidates:
+        if isinstance(candidate, str) and candidate in _LOG_RESULT_CODES:
+            return candidate
+    http_status = meta.get("http_status")
+    if type(http_status) is int and 400 <= http_status <= 599:
+        return f"http_{http_status}"
+    return "other_error" if outcome == "error" else None
+
+
 def _finish(
-    tool_name: str, call_id: str, start: str, tick: float, result: Any, *, failed: bool = False
+    tool_name: str,
+    call_id: str,
+    start: str,
+    tick: float,
+    result: Any,
+    *,
+    operation_kind: str,
+    queue_wait_ms: float | None = None,
+    failed: bool = False,
 ) -> dict[str, Any]:
     failed = failed or (isinstance(result, CallToolResult) and result.isError)
     payload = result.structuredContent if isinstance(result, CallToolResult) else result
@@ -67,7 +140,13 @@ def _finish(
     execution = execution if isinstance(execution, Mapping) else {}
     processing = payload.get("processing")
     processing = processing if isinstance(processing, Mapping) else {}
+    meta = payload.get("meta")
+    meta = meta if isinstance(meta, Mapping) else {}
     attempts = execution.get("attempts", execution.get("attempt_count", payload.get("attempt_count")))
+    attempt_count = len(attempts) if isinstance(attempts, list) else _number(attempts)
+    if attempt_count is None:
+        attempt_count = _number(meta.get("attempt_count"))
+    outcome = "error" if failed or payload.get("ok") is False else "ok" if payload.get("ok") is True else "unknown"
     trace = {
         "tool": tool_name,
         "call_id": call_id,
@@ -78,14 +157,21 @@ def _finish(
         "processing_elapsed_ms": _number(processing.get("elapsed_ms")),
         "network_calls": _number(execution.get("network_calls", execution.get("network_request_count"))),
         "provider_network_attempt_count": _number(execution.get("provider_network_attempt_count")),
-        "attempt_count": len(attempts) if isinstance(attempts, list) else _number(attempts),
-        "outcome": "error"
-        if failed or payload.get("ok") is False
-        else "ok"
-        if payload.get("ok") is True
-        else "unknown",
+        "attempt_count": attempt_count,
+        "outcome": outcome,
     }
-    LOGGER.info(json.dumps({"event": "mcp_tool_end", **trace}, separators=(",", ":")))
+    LOGGER.info(
+        json.dumps(
+            {
+                "event": "mcp_tool_end",
+                **trace,
+                "operation_kind": operation_kind,
+                "queue_wait_ms": queue_wait_ms,
+                "result_code": _result_code(payload, meta, outcome),
+            },
+            separators=(",", ":"),
+        )
+    )
     return trace
 
 
@@ -131,23 +217,55 @@ def traced_tool(function: Callable[..., Any], tool_name: str) -> Callable[..., A
         @wraps(function)
         async def wrapped(*args: Any, **kwargs: Any) -> Any:
             call_id, started_at, tick = start()
+            operation_kind = _operation_kind(tool_name, args, kwargs)
+            queue_wait_ms: float | None = None
+
+            def record_wait(seconds: float) -> None:
+                nonlocal queue_wait_ms
+                if queue_wait_ms is None:
+                    queue_wait_ms = round(max(0.0, seconds) * 1000, 3)
+
+            token = record_queue_wait.set(record_wait)
             try:
                 result = await function(*args, **kwargs)
             except BaseException:
-                _finish(tool_name, call_id, started_at, tick, None, failed=True)
+                _finish(
+                    tool_name,
+                    call_id,
+                    started_at,
+                    tick,
+                    None,
+                    operation_kind=operation_kind,
+                    queue_wait_ms=queue_wait_ms,
+                    failed=True,
+                )
                 raise
-            return _attach(result, _finish(tool_name, call_id, started_at, tick, result))
+            finally:
+                record_queue_wait.reset(token)
+            return _attach(
+                result,
+                _finish(
+                    tool_name,
+                    call_id,
+                    started_at,
+                    tick,
+                    result,
+                    operation_kind=operation_kind,
+                    queue_wait_ms=queue_wait_ms,
+                ),
+            )
     else:
 
         @wraps(function)
         def wrapped(*args: Any, **kwargs: Any) -> Any:
             call_id, started_at, tick = start()
+            operation_kind = _operation_kind(tool_name, args, kwargs)
             try:
                 result = function(*args, **kwargs)
             except BaseException:
-                _finish(tool_name, call_id, started_at, tick, None, failed=True)
+                _finish(tool_name, call_id, started_at, tick, None, operation_kind=operation_kind, failed=True)
                 raise
-            return _attach(result, _finish(tool_name, call_id, started_at, tick, result))
+            return _attach(result, _finish(tool_name, call_id, started_at, tick, result, operation_kind=operation_kind))
 
     wrapped._manager_execution_trace = True  # type: ignore[attr-defined]
     return wrapped

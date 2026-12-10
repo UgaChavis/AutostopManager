@@ -1,0 +1,88 @@
+from __future__ import annotations
+
+import asyncio
+import json
+import threading
+
+from mcp.server.fastmcp import FastMCP
+
+from autostop_manager import mcp_telemetry
+from autostop_manager.listing_executor import BoundedListingExecutor
+from autostop_manager.mcp_store_executor import StoreWorkers
+
+
+def test_store_timing_logs_queue_wait_and_attempts_without_call_contents(monkeypatch, caplog):
+    monkeypatch.setattr(mcp_telemetry.LOGGER, "propagate", True)
+    workers = StoreWorkers(reads=BoundedListingExecutor(max_workers=1, max_waiting_calls=1, timeout_seconds=5))
+    release = threading.Event()
+    entered = threading.Event()
+
+    def search(entity: str, query: str) -> dict:
+        if query == "private-first-article":
+            entered.set()
+            assert release.wait(5)
+            return {"ok": True, "items": []}
+        return {
+            "ok": False,
+            "summary": {"error_code": "AGENT_FEATURE_DISABLED", "message": "private message"},
+            "meta": {"attempt_count": 2, "credential": "private credential"},
+            "warnings": ["private warning"],
+        }
+
+    server = FastMCP("synthetic-store-telemetry")
+    server.store_workers = workers
+    server.tool(name="store_search")(search)
+    mcp_telemetry.instrument_manager_tools(server)
+    tool = server._tool_manager._tools["store_search"]
+
+    async def run():
+        first = asyncio.create_task(tool.run({"entity": "store_sourcing_offer", "query": "private-first-article"}))
+        second = None
+        try:
+            async with asyncio.timeout(2):
+                while not entered.is_set():
+                    await asyncio.sleep(0.001)
+                second = asyncio.create_task(
+                    tool.run({"entity": "store_sourcing_offer", "query": "private-second-article"})
+                )
+                while workers.status()["pending"]["read"] < 2:
+                    await asyncio.sleep(0.001)
+                await asyncio.sleep(0.02)
+                assert not second.done()
+                release.set()
+                return await second
+        finally:
+            release.set()
+            await asyncio.gather(first, *([second] if second is not None else []))
+
+    try:
+        result = asyncio.run(run())
+    finally:
+        workers.close()
+
+    trace = result["tool_execution"]
+    assert trace["attempt_count"] == 2
+    assert "queue_wait_ms" not in trace
+    logs = [record.message for record in caplog.records if record.name == mcp_telemetry.LOGGER.name]
+    assert logs and all("private" not in row for row in logs)
+    end = next(row for row in map(json.loads, logs) if row["event"] == "mcp_tool_end" and row["outcome"] == "error")
+    assert end["operation_kind"] == "supplier_search"
+    assert end["queue_wait_ms"] >= 15
+    assert end["attempt_count"] == 2
+    assert end["result_code"] == "AGENT_FEATURE_DISABLED"
+
+
+def test_operation_and_error_text_cannot_be_injected_into_timing_log(monkeypatch, caplog):
+    monkeypatch.setattr(mcp_telemetry.LOGGER, "propagate", True)
+
+    def cards(operation: str) -> dict:
+        return {"ok": False, "error": "crm_private_free_text", "warnings": ["private warning"]}
+
+    result = mcp_telemetry.traced_tool(cards, "parts_store_cards")(operation="private operation")
+    assert result["error"] == "crm_private_free_text"
+    logs = [record.message for record in caplog.records if record.name == mcp_telemetry.LOGGER.name]
+    assert logs and all("private" not in row for row in logs)
+    end = json.loads(logs[-1])
+    assert end["result_code"] == "other_error"
+    assert end["operation_kind"] == "parts_store_cards"
+    assert end["queue_wait_ms"] is None
