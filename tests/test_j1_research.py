@@ -54,6 +54,58 @@ def test_ordinary_worker_housekeeping_stays_in_disposable_cache(monkeypatch, tmp
     assert j1.research_status(created["job_id"])["status"] == "completed"
 
 
+def test_idle_worker_reads_without_write_transaction_then_claims_new_job(monkeypatch):
+    statements: list[str] = []
+    connect = sqlite3.connect
+
+    def traced_connect(*args, **kwargs):
+        conn = connect(*args, **kwargs)
+        conn.set_trace_callback(statements.append)
+        return conn
+
+    monkeypatch.setattr(sqlite3, "connect", traced_connect)
+    monkeypatch.setattr(j1, "search_public", lambda *_args, **_kwargs: ([], "synthetic"))
+    idle_count = 0
+    job_id = ""
+
+    def next_tick(_delay):
+        nonlocal idle_count, job_id
+        idle_count += 1
+        if idle_count == 1:
+            statements.clear()  # Start measuring after startup and housekeeping.
+        elif idle_count == 2:
+            assert len([s for s in statements if s.lstrip().startswith("SELECT")]) == 1
+            assert all(s.lstrip().startswith(("PRAGMA", "SELECT")) for s in statements)
+            job_id = j1.start_research("Synthetic public topic", ["synthetic public query"])["job_id"]
+        else:
+            j1._on_stop(signal.SIGTERM, None)
+
+    monkeypatch.setattr(j1.time, "sleep", next_tick)
+    j1.run_worker()
+    assert idle_count == 3
+    assert j1.research_status(job_id)["status"] == "completed"
+
+
+def test_idle_worker_recognizes_missing_database_and_pending_url_backfill():
+    assert j1._worker_needs_write()
+    with j1._db() as conn, conn:
+        conn.execute(
+            """INSERT INTO jobs(id,objective,max_pages,status,created_at,updated_at)
+               VALUES ('legacy','legacy',1,'completed','2000','2000')"""
+        )
+        conn.executemany(
+            "INSERT INTO documents(id,job_id,url,created_at) VALUES (?,'legacy',?,'2000')",
+            [("invalid", "invalid"), ("valid", "https://example.org/")],
+        )
+    assert j1._worker_needs_write()
+    with j1._db() as conn:
+        assert dict(conn.execute("SELECT id,canonical_url FROM documents")) == {
+            "invalid": "",
+            "valid": "https://example.org/",
+        }
+    assert not j1._worker_needs_write()
+
+
 @pytest.mark.parametrize("cancel", [False, True])
 def test_search_stop_preserves_discoveries_and_requeues_only_running_jobs(monkeypatch, cancel):
     completed_query = "first public technical query"

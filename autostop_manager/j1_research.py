@@ -380,6 +380,9 @@ def _add_missing_columns(conn: sqlite3.Connection, table: str, required: dict[st
             conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {definition}")
 
 
+_PENDING_CANONICAL_URLS = "SELECT id,url FROM documents WHERE canonical_url='' LIMIT 1000"
+
+
 def _migrate_documents(conn: sqlite3.Connection) -> None:
     required = {
         "canonical_url": "TEXT NOT NULL DEFAULT ''",
@@ -407,9 +410,12 @@ def _migrate_documents(conn: sqlite3.Connection) -> None:
     conn.execute("CREATE INDEX IF NOT EXISTS documents_job_canonical ON documents(job_id, canonical_url)")
     conn.execute("CREATE INDEX IF NOT EXISTS documents_duplicate_of ON documents(duplicate_of)")
     conn.execute("CREATE INDEX IF NOT EXISTS documents_job_search_rank ON documents(job_id, search_rank)")
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS documents_missing_canonical ON documents(canonical_url) WHERE canonical_url=''"
+    )
     # Existing temporary jobs keep their records. Canonical backfill is cheap
     # and does not read the network or alter the original source URL.
-    for row in conn.execute("SELECT id,url FROM documents WHERE canonical_url='' LIMIT 1000"):
+    for row in conn.execute(_PENDING_CANONICAL_URLS):
         canonical = _canonical_url(row["url"])
         if canonical:
             conn.execute("UPDATE documents SET canonical_url=? WHERE id=?", (canonical, row["id"]))
@@ -2361,6 +2367,21 @@ def _prune(conn: sqlite3.Connection) -> None:
             break
 
 
+def _worker_needs_write() -> bool:
+    try:
+        with _db(readonly=True) as conn:
+            # A queued job yields NULL first; otherwise inspect only the next
+            # migration batch. A permanently invalid legacy URL needs no write.
+            rows = conn.execute(
+                f"""SELECT NULL AS url WHERE EXISTS (SELECT 1 FROM jobs WHERE status='queued')
+                    UNION ALL SELECT url FROM ({_PENDING_CANONICAL_URLS})"""
+            )
+            return any(row["url"] is None or _canonical_url(row["url"]) for row in rows)
+    except sqlite3.OperationalError:
+        # A missing or old cache must still go through normal initialization.
+        return True
+
+
 def _claim_job(conn: sqlite3.Connection) -> str | None:
     conn.execute("BEGIN IMMEDIATE")
     row = conn.execute("SELECT id FROM jobs WHERE status='queued' ORDER BY created_at LIMIT 1").fetchone()
@@ -3068,11 +3089,14 @@ def _run_locked_worker(*, once: bool) -> None:
 
             prune_vin()
             last_vin_prune = time.monotonic()
-        with _db() as conn:
-            if time.monotonic() - last_prune > 3600:
-                _prune(conn)
-                last_prune = time.monotonic()
-            job_id = _claim_job(conn)
+        prune_due = time.monotonic() - last_prune > 3600
+        job_id = None
+        if prune_due or _worker_needs_write():
+            with _db() as conn:
+                if prune_due:
+                    _prune(conn)
+                    last_prune = time.monotonic()
+                job_id = _claim_job(conn)
         if job_id:
             try:
                 _work_job(job_id)
