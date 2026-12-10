@@ -23,6 +23,7 @@ MAX_FILE_BYTES = 1024**3
 MAX_TOTAL_BYTES = 4 * 1024**3
 MAX_SEARCH_SECONDS = 20.0
 MAX_EXCERPT_CHARS = 360
+_MAX_DEFERRED_PDF_LINE_CHARS = 4096
 _CATALOG_ID = re.compile(r"[a-z0-9][a-z0-9_-]{0,79}\Z")
 _VIN = re.compile(r"(?<![A-Za-z0-9])[A-HJ-NPR-Za-hj-npr-z0-9]{17}(?![A-Za-z0-9])")
 _PAGE_MARKER = re.compile(r"\A\f\[PAGE[ \t]+(\d+)\][ \t]*\r?\n?\Z")
@@ -241,41 +242,56 @@ def _rg_matches(
     return matches, None
 
 
+def _pdf_previous_context(line: str) -> str:
+    compact = " ".join(line.split())
+    # Select the last 100 characters of the first 360 with both VIN boundaries intact.
+    end = min(len(compact), MAX_EXCERPT_CHARS)
+    return _redact_bounded_context(compact, max(0, end - 100), end, 100, keep_tail=True)
+
+
 def _pdf_locators(path: Path, line_numbers: set[int], deadline: float) -> dict[int, tuple[int, str]]:
     locators: dict[int, tuple[int, str]] = {}
     if not line_numbers:
         return locators
     page = 1
-    previous = ""
+    previous_line = previous_context = ""
     last_line = max(line_numbers)
     with path.open("r", encoding="utf-8-sig", errors="replace") as source:
         for line_number, raw in enumerate(source, 1):
             if line_number % 2048 == 0 and time.monotonic() >= deadline:
                 raise TimeoutError
-            marker = _PAGE_MARKER.search(raw)
             breaks = raw.count("\f")
+            marker = _PAGE_MARKER.search(raw) if breaks else None
             if marker:
                 page = int(marker.group(1))
-                previous = ""
+                previous_line = previous_context = ""
             if line_number in line_numbers:
                 content = raw.strip()
                 # The bounded rg result has a line number, not the original
                 # match offset. Multiple text-bearing pages cannot be bound.
                 if marker or "\f" not in content:
                     leading_breaks = 0 if marker else raw.count("\f", 0, raw.find(content))
-                    locators[line_number] = (page + leading_breaks, "" if leading_breaks else previous)
-            if not marker:
-                page += breaks
-            if breaks:
-                previous = ""
-            compact = " ".join(raw.rsplit("\f", 1)[-1].split())
-            if compact and not marker:
-                # Preserve suffix100-of-prefix360 raw offsets, with both VIN
-                # boundaries still available. Stored same-page context is safe.
-                end = min(len(compact), MAX_EXCERPT_CHARS)
-                previous = _redact_bounded_context(compact, max(0, end - 100), end, 100, keep_tail=True)
+                    if not leading_breaks and previous_line:
+                        previous_context = _pdf_previous_context(previous_line)
+                        previous_line = ""
+                    locators[line_number] = (page + leading_breaks, "" if leading_breaks else previous_context)
             if line_number >= last_line:
                 break
+            if marker:
+                continue
+            if breaks:
+                page += breaks
+                previous_line = previous_context = ""
+                raw = raw.rsplit("\f", 1)[-1]
+            if not raw or raw.isspace():
+                continue
+            # Defer processing ordinary lines unless a hit uses them. Compact
+            # longer lines immediately to bound the context kept across rows.
+            if len(raw) <= _MAX_DEFERRED_PDF_LINE_CHARS:
+                previous_line = raw
+            else:
+                previous_context = _pdf_previous_context(raw)
+                previous_line = ""
     return locators
 
 
