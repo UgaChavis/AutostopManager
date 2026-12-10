@@ -471,6 +471,73 @@ def test_transport_failures_open_circuit_and_prevent_further_calls(monkeypatch, 
     assert calls == 2
 
 
+@pytest.mark.parametrize(
+    ("entity", "http_status", "error_code", "expected"),
+    [
+        ("store_sourcing_offer", 503, "AGENT_FEATURE_DISABLED", "AGENT_FEATURE_DISABLED"),
+        ("store_sourcing_offer", 503, "AGENT_UNAVAILABLE", "store_http_503"),
+        ("store_sourcing_offer", 502, "AGENT_FEATURE_DISABLED", "store_http_502"),
+        ("store_order", 503, "AGENT_FEATURE_DISABLED", "store_http_503"),
+    ],
+)
+def test_disabled_sourcing_is_terminal_only_on_the_exact_route(monkeypatch, entity, http_status, error_code, expected):
+    rejection = _envelope(ok=False, status="blocked", summary={"error_code": error_code}, next_cursor=None)
+
+    def reject(request, timeout):
+        raise HTTPError(
+            request.full_url,
+            http_status,
+            "synthetic rejection",
+            hdrs=None,
+            fp=io.BytesIO(json.dumps(rejection).encode()),
+        )
+
+    opener = Mock(side_effect=reject)
+    monkeypatch.setattr(store_api_module, "urlopen", opener)
+    client = _client(quote_token="quote-secret", failure_threshold=1)
+
+    result = client.search(entity=entity)
+
+    assert result["summary"]["error_code"] == expected
+    assert result["meta"]["http_status"] == http_status
+    assert result["meta"]["request_dispatched"] is True
+    attempts = 1 if expected == "AGENT_FEATURE_DISABLED" else 2
+    assert result["meta"]["attempt_count"] == opener.call_count == attempts
+    assert client.local_status()["circuit_open"] is (entity == "store_order")
+    if expected == "AGENT_FEATURE_DISABLED":
+        assert client.search(entity=entity)["summary"]["error_code"] == expected
+        assert opener.call_count == 2
+
+
+@pytest.mark.parametrize("failed_entity", ["store_sourcing_offer", "store_order"])
+def test_sourcing_and_ordinary_store_reads_have_independent_circuits(monkeypatch, failed_entity):
+    healthy_entity = "store_order" if failed_entity == "store_sourcing_offer" else "store_sourcing_offer"
+    calls = []
+
+    def fake_urlopen(request, timeout):
+        entity = parse_qs(urlparse(request.full_url).query)["entity"][0]
+        calls.append(entity)
+        expected_admission = (
+            store_api_module._STORE_SOURCING_TRANSPORT_ADMISSIONS if entity == "store_sourcing_offer" else None
+        )
+        assert store_api_module.store_transport_admission.get() is expected_admission
+        if entity == failed_entity:
+            raise URLError("synthetic outage")
+        return _Response(_envelope(summary={"entity": entity}, next_cursor=None))
+
+    monkeypatch.setattr(store_api_module, "urlopen", fake_urlopen)
+    client = _client(quote_token="quote-secret", failure_threshold=2, max_read_attempts=1)
+
+    for _ in range(2):
+        assert client.search(entity=failed_entity)["summary"]["error_code"] == "store_timeout_or_network_error"
+        assert client.search(entity=healthy_entity)["ok"] is True
+
+    assert client.search(entity=failed_entity)["summary"]["error_code"] == "store_circuit_open"
+    assert client.search(entity=healthy_entity)["ok"] is True
+    assert calls == [failed_entity, healthy_entity, failed_entity, healthy_entity, healthy_entity]
+    assert client.local_status()["circuit_open"] is (failed_entity == "store_order")
+
+
 @pytest.mark.parametrize("failure", [ConnectionResetError("offline"), IncompleteRead(b"", 1)])
 @pytest.mark.parametrize("during_body", [False, True])
 @pytest.mark.parametrize("surface", ["digest", "photo"])

@@ -29,6 +29,7 @@ from autostop_manager.store_change_feed_contract import (
 
 
 STORE_AGENT_FORMAT = "store_agent_v1"
+STORE_SOURCING_ENTITY = "store_sourcing_offer"
 StoreDigestSummaryMode = Literal["full", "changes_only"]
 _ARMTEK_DELIVERY_DATE_FIELDS = ("estimated_delivery_at", "guaranteed_delivery_at")
 _ARMTEK_TERMS_FIELDS = frozenset((*_ARMTEK_DELIVERY_DATE_FIELDS, "delivery_probability_percent"))
@@ -622,6 +623,7 @@ _IDENTIFIER_REDACT_KEYS = {"license_plate", "vin"}
 
 # Separate from public-provider capacity: two Store readers and one stateful worker.
 _STORE_TRANSPORT_ADMISSIONS = threading.BoundedSemaphore(3)
+_STORE_SOURCING_TRANSPORT_ADMISSIONS = TrackedTransportAdmission(1)
 store_transport_admission: ContextVar[TrackedTransportAdmission | None] = ContextVar(
     "store_transport_admission", default=None
 )
@@ -648,13 +650,22 @@ def urlopen(request: Request, *, timeout: float):
         raise URLError("provider_request_invalid") from exc
 
 
-def _open_response(request: Request, *, timeout: float, deadline: float, maximum: int, error_maximum: int):
+def _open_response(
+    request: Request, *, timeout: float, deadline: float, maximum: int, error_maximum: int, sourcing: bool = False
+):
     budget_token = _RESPONSE_BUDGET.set(maximum)
     error_budget_token = _ERROR_RESPONSE_BUDGET.set(error_maximum)
     deadline_token = _HTTP_DEADLINE.set(deadline)
+    transport_token = (
+        store_transport_admission.set(_STORE_SOURCING_TRANSPORT_ADMISSIONS)
+        if sourcing and store_transport_admission.get() is None
+        else None
+    )
     try:
         return urlopen(request, timeout=timeout)
     finally:
+        if transport_token is not None:
+            store_transport_admission.reset(transport_token)
         _HTTP_DEADLINE.reset(deadline_token)
         _ERROR_RESPONSE_BUDGET.reset(error_budget_token)
         _RESPONSE_BUDGET.reset(budget_token)
@@ -674,6 +685,34 @@ def clamp_store_limit(limit: int, *, default: int = DEFAULT_STORE_LIMIT) -> int:
     except (TypeError, ValueError):
         return default
     return max(1, min(value, MAX_STORE_LIMIT))
+
+
+class _StoreCircuit:
+    def __init__(self) -> None:
+        self._failure_count = 0
+        self._opened_at: float | None = None
+        self._lock = threading.Lock()
+
+    def status(self, cooldown_seconds: float) -> tuple[bool, int]:
+        with self._lock:
+            if self._opened_at is None:
+                return False, self._failure_count
+            if time.monotonic() - self._opened_at < cooldown_seconds:
+                return True, self._failure_count
+            self._opened_at = None
+            self._failure_count = 0
+            return False, 0
+
+    def record_success(self) -> None:
+        with self._lock:
+            self._failure_count = 0
+            self._opened_at = None
+
+    def record_failure(self, threshold: int) -> None:
+        with self._lock:
+            self._failure_count += 1
+            if self._failure_count >= threshold:
+                self._opened_at = time.monotonic()
 
 
 class StoreApiClient:
@@ -708,9 +747,8 @@ class StoreApiClient:
         self.max_response_bytes = max(1024, int(max_response_bytes))
         self.failure_threshold = max(1, int(failure_threshold))
         self.circuit_cooldown_seconds = max(0.0, float(circuit_cooldown_seconds))
-        self._failure_count = 0
-        self._circuit_opened_at: float | None = None
-        self._lock = threading.Lock()
+        self._circuit = _StoreCircuit()
+        self._sourcing_circuit = _StoreCircuit()
 
     def __repr__(self) -> str:
         return (
@@ -759,9 +797,7 @@ class StoreApiClient:
         )
 
     def local_status(self) -> dict[str, Any]:
-        circuit_open = self._circuit_is_open()
-        with self._lock:
-            failure_count = self._failure_count
+        circuit_open, failure_count = self._circuit.status(self.circuit_cooldown_seconds)
         return {
             "read_configured": bool(self.api_url and self._read_token),
             "manage_configured": bool(self.api_url and self._manage_token),
@@ -835,7 +871,7 @@ class StoreApiClient:
             expected_change_limit=0,
             response_contract="search",
             expected_entity=normalized_entity,
-            quote_access=normalized_entity == "store_sourcing_offer",
+            quote_access=normalized_entity == STORE_SOURCING_ENTITY,
         )
 
     def entity_context(
@@ -846,7 +882,7 @@ class StoreApiClient:
         detail: str = "summary",
     ) -> dict[str, Any]:
         normalized_entity = self._validate_entity(entity)
-        if normalized_entity == "store_sourcing_offer":
+        if normalized_entity == STORE_SOURCING_ENTITY:
             raise ValueError("store_sourcing_offer is lookup-only")
         normalized_id = str(entity_id or "").strip()
         if not normalized_id:
@@ -893,7 +929,7 @@ class StoreApiClient:
             return self._error("store_api_url_missing", attempt_count=0)
         if not self._quote_token:
             return self._error("store_quote_token_missing", attempt_count=0)
-        if self._circuit_is_open():
+        if self._circuit.status(self.circuit_cooldown_seconds)[0]:
             return self._error("store_circuit_open", attempt_count=0)
 
         deadline = time.monotonic() + self.timeout
@@ -936,7 +972,7 @@ class StoreApiClient:
                 if not content or len(content) > MAX_QUOTE_VIN_PHOTO_PREVIEW_BYTES:
                     raise ValueError("store_attachment_response_too_large")
                 actual_sha256 = hashlib.sha256(content).hexdigest()
-                self._record_success()
+                self._circuit.record_success()
                 return {
                     "ok": True,
                     "format": STORE_AGENT_FORMAT,
@@ -972,7 +1008,7 @@ class StoreApiClient:
                 code = "store_attachment_not_found" if http_status == 404 else "store_attachment_request_rejected"
                 if http_status == 409:
                     code = "store_attachment_stale"
-                self._record_success()
+                self._circuit.record_success()
                 return self._error(
                     code,
                     attempt_count=attempt,
@@ -994,14 +1030,14 @@ class StoreApiClient:
             except (OSError, HTTPException):
                 last_error = "store_attachment_timeout_or_network_error"
             except (TypeError, ValueError):
-                self._record_failure()
+                self._circuit.record_failure(self.failure_threshold)
                 return self._error(
                     "store_attachment_response_invalid",
                     attempt_count=attempt,
                     request_dispatched=True,
                     outcome_uncertain=False,
                 )
-        self._record_failure()
+        self._circuit.record_failure(self.failure_threshold)
         return self._error(
             last_error,
             attempt_count=attempt_count,
@@ -1077,7 +1113,9 @@ class StoreApiClient:
                 else ("store_quote_token_missing" if quote_access else "store_read_token_missing")
             )
             return self._error(error_code, attempt_count=0)
-        if self._circuit_is_open():
+        sourcing = method == "GET" and path == "/search" and expected_entity == STORE_SOURCING_ENTITY
+        circuit = self._sourcing_circuit if sourcing else self._circuit
+        if circuit.status(self.circuit_cooldown_seconds)[0]:
             return self._error("store_circuit_open", attempt_count=0)
 
         deadline = time.monotonic() + self.timeout
@@ -1119,6 +1157,7 @@ class StoreApiClient:
                     deadline=deadline,
                     maximum=self.max_response_bytes,
                     error_maximum=self.max_response_bytes,
+                    sourcing=sourcing,
                 ) as response:
                     raw = response.read(self.max_response_bytes + 1)
                 if len(raw) > self.max_response_bytes:
@@ -1135,7 +1174,7 @@ class StoreApiClient:
                     expected_operation=expected_operation,
                 )
                 _validate_action_binding(payload, response_contract=response_contract, request_body=json_body)
-                self._record_success()
+                circuit.record_success()
                 redacted = _redact_payload(payload, allow_quote_pii=quote_access)
                 meta = redacted.setdefault("meta", {})
                 if isinstance(meta, dict):
@@ -1156,27 +1195,20 @@ class StoreApiClient:
                     exc.close()
                     last_error = "store_redirect_rejected"
                     break
-                if 400 <= status_code < 500:
-                    self._record_success()
-                    parsed = self._decode_http_error(
-                        exc,
-                        expected_item_limit=expected_item_limit,
-                        expected_change_limit=expected_change_limit,
-                        attempt_count=attempt,
-                        response_contract=response_contract,
-                        expected_entity=expected_entity,
-                        expected_detail=expected_detail,
-                        expected_operation=expected_operation,
-                    )
-                    return parsed or self._error(
-                        last_error,
-                        attempt_count=attempt,
-                        status="conflict" if status_code == 409 else "blocked",
-                        request_dispatched=True,
-                        outcome_uncertain=False,
-                        http_status=status_code,
-                    )
-                exc.close()
+                rejection = self._terminal_http_rejection(
+                    exc,
+                    expected_item_limit=expected_item_limit,
+                    expected_change_limit=expected_change_limit,
+                    attempt_count=attempt,
+                    response_contract=response_contract,
+                    expected_entity=expected_entity,
+                    expected_detail=expected_detail,
+                    expected_operation=expected_operation,
+                    sourcing=sourcing,
+                )
+                if rejection is not None:
+                    circuit.record_success()
+                    return rejection
             except URLError as exc:
                 dispatch_error = _pre_dispatch_error(exc)
                 if dispatch_error:
@@ -1199,7 +1231,7 @@ class StoreApiClient:
                 last_error = "store_response_schema_invalid"
                 break
 
-        self._record_failure()
+        circuit.record_failure(self.failure_threshold)
         return self._error(
             last_error,
             attempt_count=attempt_count,
@@ -1208,7 +1240,7 @@ class StoreApiClient:
             http_status=http_status,
         )
 
-    def _decode_http_error(
+    def _terminal_http_rejection(
         self,
         error: HTTPError,
         *,
@@ -1219,12 +1251,29 @@ class StoreApiClient:
         expected_entity: str | None,
         expected_detail: str | None,
         expected_operation: str | None,
+        sourcing: bool,
     ) -> dict[str, Any] | None:
+        status_code = int(error.code)
+        client_rejection = 400 <= status_code < 500
+        if not client_rejection and not (sourcing and status_code == 503):
+            error.close()
+            return None
+        fallback = (
+            self._error(
+                f"store_http_{status_code}",
+                attempt_count=attempt_count,
+                status="conflict" if status_code == 409 else "blocked",
+                request_dispatched=True,
+                http_status=status_code,
+            )
+            if client_rejection
+            else None
+        )
         try:
             with error:
                 raw = error.read(self.max_response_bytes + 1)
             if len(raw) > self.max_response_bytes:
-                return None
+                return fallback
             payload = json.loads(raw.decode("utf-8"))
             self._validate_envelope(
                 payload,
@@ -1236,6 +1285,14 @@ class StoreApiClient:
                 expected_operation=expected_operation,
             )
         except (OSError, HTTPException, RecursionError, TypeError, ValueError):
+            return fallback
+        # Store uses 503 for a disabled suppliers feature as well as genuine
+        # outages. Only the typed rejection of this lookup is terminal.
+        if not client_rejection and (
+            payload["ok"]
+            or payload["status"] != "blocked"
+            or payload["summary"].get("error_code") != "AGENT_FEATURE_DISABLED"
+        ):
             return None
         if payload["ok"]:
             return self._error(
@@ -1243,7 +1300,7 @@ class StoreApiClient:
                 attempt_count=attempt_count,
                 request_dispatched=True,
                 outcome_uncertain=response_contract == "action",
-                http_status=int(error.code),
+                http_status=status_code,
             )
         redacted = _redact_payload(payload)
         meta = redacted.setdefault("meta", {})
@@ -1252,7 +1309,7 @@ class StoreApiClient:
                 {
                     "source": "autostop_store_api",
                     "attempt_count": attempt_count,
-                    "http_status": int(error.code),
+                    "http_status": status_code,
                     "request_dispatched": True,
                     "outcome_uncertain": False,
                 }
@@ -1336,27 +1393,6 @@ class StoreApiClient:
         if len(normalized) > MAX_CURSOR_CHARS:
             raise ValueError("cursor is too large")
         return normalized
-
-    def _circuit_is_open(self) -> bool:
-        with self._lock:
-            if self._circuit_opened_at is None:
-                return False
-            if time.monotonic() - self._circuit_opened_at < self.circuit_cooldown_seconds:
-                return True
-            self._circuit_opened_at = None
-            self._failure_count = 0
-            return False
-
-    def _record_success(self) -> None:
-        with self._lock:
-            self._failure_count = 0
-            self._circuit_opened_at = None
-
-    def _record_failure(self) -> None:
-        with self._lock:
-            self._failure_count += 1
-            if self._failure_count >= self.failure_threshold:
-                self._circuit_opened_at = time.monotonic()
 
     def _error(
         self,

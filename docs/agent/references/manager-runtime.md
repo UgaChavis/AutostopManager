@@ -85,8 +85,10 @@ Busy/timeout возвращают безопасные `error`, `stage`, `adapte
 
 Все десять Store entrypoints выполняются вне MCP event loop через
 [Store executor](../../../autostop_manager/mcp_store_executor.py).
-Runtime/search/entity/photo, analytics и owner capabilities используют отдельные
-два workers, два ожидающих вызова и 60 секунд ожидания. Digest, management action,
+Runtime, обычный search, entity, photo, analytics и owner capabilities используют
+два workers, два ожидающих вызова и 60 секунд ожидания.
+`store_search(entity="store_sourcing_offer")` использует собственный пул с одним
+worker, одним ожидающим вызовом и 60 секундами ожидания. Digest, management action,
 owner API и quote conductor могут менять Store или Manager state; их отдельный
 пул имеет один worker, два ожидающих вызова и 90 секунд ожидания. Это сохраняет
 последовательность операций с состоянием и оставляет чтения для проверки результата.
@@ -167,14 +169,15 @@ cleanup удерживает слот после timeout; `provider_transport_bu
 ### Завершение Store перед остановкой Manager
 
 Native HTTP-приложение имеет собственные Store pools, также обслуживающие
-CRM callback `parts_store_cards`, и три отслеживаемых HTTP
-слота. Управление не добавляет MCP tools и не меняет manifest:
+CRM callback `parts_store_cards`. Для основных операций есть три отслеживаемых
+HTTP-слота, для поиска поставщиков — ещё один.
 
 - `GET /internal/store-workers` возвращает `store_worker_lifecycle_v1`,
   `instance_id`, `pid`, `accepting`, `status`, `drained` и `pending` отдельно для
-  `read`, `stateful`, `transport`. Ответ не содержит аргументов и бизнес-данных.
+  `read`, `stateful`, `transport`. Счётчики `read` и `transport` включают поиск
+  поставщиков. Ответ содержит только техническое состояние.
 - `POST /internal/store-workers/drain` с пустым телом и заголовком
-  `X-Autostop-Store-Instance: <instance_id>` необратимо закрывает admission обоих
+  `X-Autostop-Store-Instance: <instance_id>` необратимо закрывает admission всех
   Store pools. Ответ `202` означает продолжающийся drain, `200` — завершение.
   Повтор для того же instance идемпотентен; отсутствующий/чужой instance даёт `409`.
 - Новые Store calls получают `store_executor_draining` до запуска adapter:
@@ -190,8 +193,9 @@ native MCP, а не отдельная аутентификация root.
 Контроллер до SIGTERM закрывает внешние источники работы, получает instance и
 начинает drain, затем в ограниченный срок опрашивает GET того же instance.
 `accepting=false` и `drained=true` требуют нуля реальных adapter jobs и HTTP workers,
-включая очистку/DNS после timeout caller. HTTP admission закрывается только после
-завершения всех принятых workflows, чтобы сохранить их readback. При превышении
+включая очистку/DNS после timeout caller. Каждый HTTP admission закрывается
+после завершения всех принятых вызовов соответствующих пулов, чтобы сохранить их
+readback. При превышении
 срока admission остаётся закрытым; остановка/переключение релиза не разрешается.
 Перед сигналом отдельно проверяются MainPID/start identity и installed snapshot.
 Новый процесс получает новый instance. Resume и force-stop здесь отсутствуют.

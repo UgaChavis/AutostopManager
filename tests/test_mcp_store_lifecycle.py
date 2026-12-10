@@ -37,6 +37,7 @@ def workers(*, timeout=3, waiting=2):
 
 def close(owner):
     owner.reads.close()
+    owner.sourcing.close()
     owner.stateful.close()
 
 
@@ -270,8 +271,12 @@ def test_drain_counts_reserved_work_before_thread_pool_submit_finishes(monkeypat
     assert not thread.is_alive()
 
 
-def test_real_http_worker_cleanup_remains_pending_after_adapter_returns(monkeypatch):
+@pytest.mark.parametrize("entity", ["store_part", "store_sourcing_offer"])
+def test_real_http_worker_cleanup_remains_pending_after_adapter_returns(monkeypatch, entity):
     owner = workers()
+    supplier = entity == "store_sourcing_offer"
+    transport = owner.sourcing_transport if supplier else owner.transport
+    pool = owner.sourcing if supplier else owner.reads
     cleanup_entered, release_cleanup = threading.Event(), threading.Event()
 
     def blocked_cleanup():
@@ -284,8 +289,8 @@ def test_real_http_worker_cleanup_remains_pending_after_adapter_returns(monkeypa
 
     monkeypatch.setattr(bounded_http_read, "_fetch", fake_fetch)
 
-    def backend():
-        assert store_api.store_transport_admission.get() is owner.transport
+    def backend(entity):
+        assert store_api.store_transport_admission.get() is transport
         with pytest.raises(TimeoutError):
             store_api.urlopen(Request("http://127.0.0.1/inert-cleanup"), timeout=0.1)
         return {"ok": False, "synthetic": "caller-deadline-expired"}
@@ -294,10 +299,10 @@ def test_real_http_worker_cleanup_remains_pending_after_adapter_returns(monkeypa
 
     async def scenario():
         try:
-            result = await operation()
+            result = await operation(entity=entity)
             assert result["synthetic"] == "caller-deadline-expired" and cleanup_entered.is_set()
-            await until(lambda: owner.reads.pending_count == 0)
-            assert owner.transport.pending_count == 1
+            await until(lambda: pool.pending_count == 0)
+            assert transport.pending_count == 1
             assert_snapshot(
                 owner.begin_drain(), owner, status="draining", pending={"read": 0, "stateful": 0, "transport": 1}
             )
@@ -307,7 +312,8 @@ def test_real_http_worker_cleanup_remains_pending_after_adapter_returns(monkeypa
             assert result["ok"] is False and result["pending"]["transport"] == 1
             release_cleanup.set()
             assert (await owner.drain(2))["ok"] is True
-            assert owner.transport.pending_count == 0
+            assert transport.pending_count == 0
+            assert not transport.acquire(blocking=False)
         finally:
             release_cleanup.set()
 
