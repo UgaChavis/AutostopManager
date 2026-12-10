@@ -12,6 +12,7 @@ import signal
 import socket
 from collections.abc import Awaitable, Callable, Mapping
 from contextlib import suppress
+from time import monotonic
 from typing import Any, cast
 from uuid import uuid4
 
@@ -350,9 +351,15 @@ class AutomationDaemon:
     async def scheduler_loop(self) -> None:
         controller_state = "active"
         published_state: str | None = None
+        next_heartbeat_at = 0.0
 
-        def heartbeat(state: str) -> None:
-            nonlocal published_state
+        def heartbeat_if_due(state: str) -> None:
+            nonlocal published_state, next_heartbeat_at
+            started = monotonic()
+            if published_state == state and started < next_heartbeat_at:
+                return
+            # The store timestamps the heartbeat before waiting for SQLite.
+            next_heartbeat_at = started + CONTROLLER_HEARTBEAT_SECONDS
             # A failed periodic write should be retried on the next poll.
             published_state = None
             self.store.controller_heartbeat(owner=self.owner, state=state)
@@ -360,18 +367,17 @@ class AutomationDaemon:
 
         async def heartbeat_loop() -> None:
             while True:
-                await asyncio.sleep(CONTROLLER_HEARTBEAT_SECONDS)
+                await asyncio.sleep(max(0.0, next_heartbeat_at - monotonic()))
                 # A transient status write must not abort an in-flight claim.
                 with suppress(Exception):
-                    heartbeat("stopping" if self.stopping.is_set() else controller_state)
+                    heartbeat_if_due("stopping" if self.stopping.is_set() else controller_state)
 
         heartbeat_task = asyncio.create_task(heartbeat_loop())
         try:
             while not self.stopping.is_set():
                 try:
-                    # The timer refreshes an unchanged state, even during a long claim.
-                    if published_state != controller_state:
-                        heartbeat(controller_state)
+                    # Slow synchronous polls can delay the event-loop timer.
+                    heartbeat_if_due(controller_state)
                     reconciled = self.store.reconcile_next_job()
                     immediate_next_tick = False
                     if reconciled is not None:
@@ -394,9 +400,8 @@ class AutomationDaemon:
                         continue
                 except Exception:  # noqa: BLE001 - retry without logging private state.
                     controller_state = "error"
-                    if published_state != controller_state:
-                        with suppress(Exception):
-                            heartbeat(controller_state)
+                    with suppress(Exception):
+                        heartbeat_if_due(controller_state)
                 with suppress(TimeoutError):
                     await asyncio.wait_for(self.stopping.wait(), timeout=self.tick_seconds)
         finally:

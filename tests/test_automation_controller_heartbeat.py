@@ -29,6 +29,9 @@ class Clock:
     def advance(self, seconds):
         self.value += timedelta(seconds=seconds)
 
+    def monotonic(self):
+        return (self.value - START).total_seconds()
+
 
 class NoTimers:
     def adopt_all_current(self):
@@ -329,12 +332,15 @@ def test_idle_polls_only_rewrite_heartbeat_after_a_failed_pulse(monkeypatch, tmp
     async def scenario():
         polls = []
         attempts = []
+        clock = Clock()
 
-        async def wait_for_period(_seconds):
+        async def wait_for_period(seconds):
             if fail_periodic_write and len(attempts) == 1:
+                clock.advance(seconds)
                 return
             await asyncio.Event().wait()
 
+        monkeypatch.setattr(automation_daemon, "monotonic", clock.monotonic)
         monkeypatch.setattr(asyncio, "sleep", wait_for_period)
 
         class IdleRegistry(AutomationStore):
@@ -361,6 +367,47 @@ def test_idle_polls_only_rewrite_heartbeat_after_a_failed_pulse(monkeypatch, tmp
         if fail_periodic_write:
             expected.extend([("active", 1), ("active", 1)])
         assert attempts == expected
+
+    asyncio.run(scenario())
+
+
+def test_busy_polls_keep_a_fresh_heartbeat_while_the_timer_is_delayed(monkeypatch, tmp_path):
+    async def scenario():
+        clock = Clock()
+        writes = []
+        states = []
+        sleep = asyncio.sleep
+
+        async def delay_timer(seconds):
+            if seconds == 0:
+                await sleep(0)  # Queued work still yields between successful polls.
+            else:
+                await asyncio.Event().wait()
+
+        monkeypatch.setattr(asyncio, "sleep", delay_timer)
+        monkeypatch.setattr(automation_registry, "utc_now", lambda: clock.value)
+        monkeypatch.setattr(automation_daemon, "monotonic", clock.monotonic)
+
+        class BusyRegistry(AutomationStore):
+            def controller_heartbeat(self, **kwargs):
+                writes.append(clock.monotonic())
+                super().controller_heartbeat(**kwargs)
+                clock.advance(4)  # The saved heartbeat predates the wait for SQLite.
+
+            def reconcile_next_job(self):
+                states.append(self.status()["controller"]["state"])
+                clock.advance(3)
+                if len(states) == 12:
+                    daemon.stopping.set()
+                return {"applied": True}
+
+        store = BusyRegistry(tmp_path / "registry.sqlite3")
+        store.initialize()
+        daemon = AutomationDaemon(store=store, control_server=NoServer(), timer_controller=NoTimers())
+        await asyncio.wait_for(daemon.scheduler_loop(), WATCHDOG)
+
+        assert states == ["active"] * 12
+        assert writes == [0, 10, 20, 30, 40, 50]
 
     asyncio.run(scenario())
 
