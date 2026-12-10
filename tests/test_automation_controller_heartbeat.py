@@ -324,6 +324,47 @@ def test_scheduler_keeps_error_during_retries_and_restores_ready_after_success(t
     asyncio.run(scenario())
 
 
+@pytest.mark.parametrize("fail_periodic_write", [False, True])
+def test_idle_polls_only_rewrite_heartbeat_after_a_failed_pulse(monkeypatch, tmp_path, fail_periodic_write):
+    async def scenario():
+        polls = []
+        attempts = []
+
+        async def wait_for_period(_seconds):
+            if fail_periodic_write and len(attempts) == 1:
+                return
+            await asyncio.Event().wait()
+
+        monkeypatch.setattr(asyncio, "sleep", wait_for_period)
+
+        class IdleRegistry(AutomationStore):
+            def controller_heartbeat(self, **kwargs):
+                attempts.append((kwargs["state"], len(polls)))
+                if fail_periodic_write and len(attempts) == 2:
+                    raise OSError("synthetic transient write failure")
+                return super().controller_heartbeat(**kwargs)
+
+            def claim_next_run(self, **kwargs):
+                claim = super().claim_next_run(**kwargs)
+                polls.append(claim)
+                if len(polls) == 5:
+                    daemon.stopping.set()
+                return claim
+
+        store = IdleRegistry(tmp_path / "registry.sqlite3")
+        store.initialize()
+        daemon = AutomationDaemon(store=store, control_server=NoServer(), timer_controller=NoTimers(), tick_seconds=0)
+        await asyncio.wait_for(daemon.scheduler_loop(), WATCHDOG)
+
+        assert polls == [None] * 5
+        expected = [("active", 0)]
+        if fail_periodic_write:
+            expected.extend([("active", 1), ("active", 1)])
+        assert attempts == expected
+
+    asyncio.run(scenario())
+
+
 @pytest.mark.parametrize(
     "elapsed,expected_state", [(-600, "stale"), (-1, "stale"), (0, "active"), (30, "active"), (31, "stale")]
 )

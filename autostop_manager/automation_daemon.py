@@ -349,23 +349,29 @@ class AutomationDaemon:
 
     async def scheduler_loop(self) -> None:
         controller_state = "active"
+        published_state: str | None = None
+
+        def heartbeat(state: str) -> None:
+            nonlocal published_state
+            # A failed periodic write should be retried on the next poll.
+            published_state = None
+            self.store.controller_heartbeat(owner=self.owner, state=state)
+            published_state = state
 
         async def heartbeat_loop() -> None:
             while True:
                 await asyncio.sleep(CONTROLLER_HEARTBEAT_SECONDS)
                 # A transient status write must not abort an in-flight claim.
                 with suppress(Exception):
-                    self.store.controller_heartbeat(
-                        owner=self.owner,
-                        state="stopping" if self.stopping.is_set() else controller_state,
-                    )
+                    heartbeat("stopping" if self.stopping.is_set() else controller_state)
 
         heartbeat_task = asyncio.create_task(heartbeat_loop())
         try:
             while not self.stopping.is_set():
                 try:
-                    # Keep a reported failure visible until work succeeds again.
-                    self.store.controller_heartbeat(owner=self.owner, state=controller_state)
+                    # The timer refreshes an unchanged state, even during a long claim.
+                    if published_state != controller_state:
+                        heartbeat(controller_state)
                     reconciled = self.store.reconcile_next_job()
                     immediate_next_tick = False
                     if reconciled is not None:
@@ -388,8 +394,9 @@ class AutomationDaemon:
                         continue
                 except Exception:  # noqa: BLE001 - retry without logging private state.
                     controller_state = "error"
-                    with suppress(Exception):
-                        self.store.controller_heartbeat(owner=self.owner, state="error")
+                    if published_state != controller_state:
+                        with suppress(Exception):
+                            heartbeat(controller_state)
                 with suppress(TimeoutError):
                     await asyncio.wait_for(self.stopping.wait(), timeout=self.tick_seconds)
         finally:
