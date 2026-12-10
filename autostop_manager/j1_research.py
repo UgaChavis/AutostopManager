@@ -2367,9 +2367,11 @@ def _prune(conn: sqlite3.Connection) -> None:
             break
 
 
-def _worker_needs_write() -> bool:
+def _worker_needs_write(*, check_legacy_urls: bool) -> bool:
     try:
         with _db(readonly=True) as conn:
+            if not check_legacy_urls:
+                return conn.execute("SELECT 1 FROM jobs WHERE status='queued' LIMIT 1").fetchone() is not None
             # A queued job yields NULL first; otherwise inspect only the next
             # migration batch. A permanently invalid legacy URL needs no write.
             rows = conn.execute(
@@ -3082,16 +3084,18 @@ def _run_locked_worker(*, once: bool) -> None:
         conn.execute("UPDATE documents SET status='pending' WHERE status='running'")
         conn.commit()
     last_prune = 0.0
-    last_vin_prune = -60.0
+    last_maintenance = -60.0
     while not _STOP:
-        if time.monotonic() - last_vin_prune >= 60:
+        maintenance_due = time.monotonic() - last_maintenance >= 60
+        if maintenance_due:
             from .j1_vin_store import prune as prune_vin
 
             prune_vin()
-            last_vin_prune = time.monotonic()
+            last_maintenance = time.monotonic()
         prune_due = time.monotonic() - last_prune > 3600
         job_id = None
-        if prune_due or _worker_needs_write():
+        # Legacy backfill can share the maintenance cadence. Poll new jobs every tick.
+        if prune_due or _worker_needs_write(check_legacy_urls=maintenance_due):
             with _db() as conn:
                 if prune_due:
                     _prune(conn)
