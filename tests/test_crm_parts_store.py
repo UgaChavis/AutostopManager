@@ -3,10 +3,11 @@ from __future__ import annotations
 import asyncio
 import json
 import sqlite3
-from contextlib import asynccontextmanager, closing
+from contextlib import asynccontextmanager, closing, contextmanager
 from types import SimpleNamespace
 from typing import Any
 
+import anyio
 import httpx
 import pytest
 from mcp.types import LATEST_PROTOCOL_VERSION, CallToolResult
@@ -337,27 +338,41 @@ def test_crm_deadline_also_bounds_streamable_http_session_cleanup(monkeypatch):
 @pytest.mark.parametrize("stalled_capability", ["get_card", "update_card"])
 def test_crm_operation_deadline_preserves_write_dispatch_state(monkeypatch, loopback_gateway, stalled_capability):
     transport, calls, raw_replies, _ = loopback_gateway
-    monkeypatch.setattr(crm_parts_store, "_OPERATION_TIMEOUT_SECONDS", 0.05)
     monkeypatch.setattr(crm_parts_store, "LoopbackCrmPartsStoreTransport", lambda _config: transport)
+    original_fail_after = anyio.fail_after
     original_call_tool = crm_parts_store.ClientSession.call_tool
+    operation_scope: anyio.CancelScope | None = None
     original = {"id": "store-1", "column": PARTS_STORE_COLUMN, "description": "Original", "updated_at": "r1"}
     raw_replies.append(
         SimpleNamespace(isError=False, structuredContent={"ok": True, "data": {"data": {"card": original}}})
     )
 
+    @contextmanager
+    def capture_operation_scope(delay, *, shield=False):
+        nonlocal operation_scope
+        with original_fail_after(delay, shield=shield) as scope:
+            if delay == crm_parts_store._OPERATION_TIMEOUT_SECONDS:
+                operation_scope = scope
+            yield scope
+
     async def call_tool(session, name, arguments, **kwargs):
         if name == "call_raw_capability" and arguments["name"] == stalled_capability:
             calls.append((name, arguments))
-            await asyncio.sleep(0.5)
-            raise OSError("Synthetic late transport failure")
+            # Expire the real deadline at dispatch regardless of setup time.
+            assert operation_scope is not None
+            operation_scope.deadline = anyio.current_time() - 1
+            await anyio.lowlevel.checkpoint()
+            pytest.fail("CRM operation did not time out")
         return await original_call_tool(session, name, arguments, **kwargs)
 
+    monkeypatch.setattr(anyio, "fail_after", capture_operation_scope)
     monkeypatch.setattr(crm_parts_store.ClientSession, "call_tool", call_tool)
 
     result = parts_store_cards("append_note", card_id="store-1", note="New note", idempotency_key="append-synthetic")
 
     write_attempted = stalled_capability == "update_card"
     expected_calls = ["get_card", "update_card"] if write_attempted else ["get_card"]
+    assert operation_scope is not None and operation_scope.cancelled_caught
     assert result["error"] == "crm_mcp_transport_failed"
     assert result["outcome_uncertain"] is write_attempted
     assert [args["name"] for tool, args in calls if tool == "call_raw_capability"] == expected_calls
