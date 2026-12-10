@@ -527,14 +527,15 @@ class AutomationStore:
         return {str(row["name"]) for row in connection.execute(f"PRAGMA table_info({table})")}
 
     @staticmethod
-    def _schema_is_current(connection: sqlite3.Connection) -> bool:
+    def _read_hold_if_schema_current(connection: sqlite3.Connection) -> bool | None:
+        """Return the hold flag, or None when the registry needs schema repair."""
         from .role_coordination import SCHEMA_VERSION as ROLE_SCHEMA_VERSION
 
         objects = {
             row["name"] for row in connection.execute("SELECT name FROM sqlite_schema WHERE type IN ('table', 'index')")
         }
         if "manager_automation_schema" not in objects:
-            return False
+            return None
         version = connection.execute(
             "SELECT version FROM manager_automation_schema WHERE component = 'automation_center'"
         ).fetchone()
@@ -544,7 +545,7 @@ class AutomationStore:
             if version[0] > AUTOMATION_SCHEMA_VERSION:
                 raise AutomationError("automation_schema_newer_than_runtime")
         if "role_registry_schema" not in objects:
-            return False
+            return None
         role_version = connection.execute("SELECT version FROM role_registry_schema WHERE singleton=1").fetchone()
         if role_version is not None and (type(role_version[0]) is not int or role_version[0] > ROLE_SCHEMA_VERSION):
             raise AutomationError("role_schema_unsupported")
@@ -553,24 +554,24 @@ class AutomationStore:
             or version[0] != AUTOMATION_SCHEMA_VERSION
             or role_version is None
             or role_version[0] != ROLE_SCHEMA_VERSION
-        ):
-            return False
-        return (
-            _SCHEMA_OBJECTS <= objects
-            and all(
+            or not _SCHEMA_OBJECTS <= objects
+            or not all(
                 columns.keys() <= AutomationStore._column_names(connection, table)
                 for table, columns in _SCHEMA_UPGRADE_COLUMNS.items()
             )
-            and connection.execute("SELECT 1 FROM manager_automation_controller_runtime WHERE singleton=1").fetchone()
-            is not None
-        )
+        ):
+            return None
+        controller = connection.execute(
+            "SELECT hold_enabled FROM manager_automation_controller_runtime WHERE singleton = 1"
+        ).fetchone()
+        return bool(controller["hold_enabled"]) if controller is not None else None
 
     @contextmanager
     def _status_connection(self) -> Iterator[sqlite3.Connection]:
         # Keep repair outside the read transaction and retry with a fresh snapshot.
         for repair in (True, False):
             with self._connect_readonly() as connection:
-                if connection is not None and self._schema_is_current(connection):
+                if connection is not None and self._read_hold_if_schema_current(connection) is not None:
                     yield connection
                     return
             if repair:
@@ -578,12 +579,13 @@ class AutomationStore:
         raise AutomationError("automation_schema_incomplete")
 
     @contextmanager
-    def _scheduler_write_connection(self) -> Iterator[sqlite3.Connection]:
+    def _scheduler_write_connection(self) -> Iterator[tuple[sqlite3.Connection, bool]]:
         for repair in (True, False):
             with self.connect() as connection:
                 connection.execute("BEGIN IMMEDIATE")
-                if self._schema_is_current(connection):
-                    yield connection
+                held = self._read_hold_if_schema_current(connection)
+                if held is not None:
+                    yield connection, held
                     return
             if repair:
                 self.initialize()
@@ -1205,13 +1207,6 @@ class AutomationStore:
         }
 
     @staticmethod
-    def _scheduler_held(connection: sqlite3.Connection) -> bool:
-        row = connection.execute(
-            "SELECT hold_enabled FROM manager_automation_controller_runtime WHERE singleton = 1"
-        ).fetchone()
-        return row is not None and bool(row["hold_enabled"])
-
-    @staticmethod
     def _lease_owner_hash(owner: str, lease_seconds: int) -> str:
         if not 10 <= lease_seconds <= 600:
             raise AutomationError("automation_lease_invalid")
@@ -1222,8 +1217,8 @@ class AutomationStore:
     ) -> tuple[Literal["reconcile", "outbox", "run"], dict[str, Any]] | None:
         """Select at most one item in priority order and commit before dispatch."""
         owner_hash = self._lease_owner_hash(owner, lease_seconds)
-        with self._scheduler_write_connection() as connection:
-            if self._scheduler_held(connection):
+        with self._scheduler_write_connection() as (connection, held):
+            if held:
                 return None
             revision = self._reconcile_next_job(connection)
             if revision is not None:
@@ -1244,8 +1239,8 @@ class AutomationStore:
         this bounded reconciliation before it claims work.
         """
 
-        with self._scheduler_write_connection() as connection:
-            if self._scheduler_held(connection):
+        with self._scheduler_write_connection() as (connection, held):
+            if held:
                 return None
             return self._reconcile_next_job(connection)
 
@@ -1539,8 +1534,8 @@ class AutomationStore:
 
     def claim_next_run(self, *, owner: str, lease_seconds: int = 60) -> dict[str, Any] | None:
         owner_hash = self._lease_owner_hash(owner, lease_seconds)
-        with self._scheduler_write_connection() as connection:
-            if self._scheduler_held(connection):
+        with self._scheduler_write_connection() as (connection, held):
+            if held:
                 return None
             return self._claim_next_run(connection, owner_hash=owner_hash, lease_seconds=lease_seconds)
 
@@ -2069,8 +2064,8 @@ class AutomationStore:
         """Claim one due delivery intent with a monotonically increasing fence."""
 
         owner_hash = self._lease_owner_hash(owner, lease_seconds)
-        with self._scheduler_write_connection() as connection:
-            if self._scheduler_held(connection):
+        with self._scheduler_write_connection() as (connection, held):
+            if held:
                 return None
             return self._claim_outbox(connection, owner_hash=owner_hash, lease_seconds=lease_seconds)
 

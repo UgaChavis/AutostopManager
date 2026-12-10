@@ -119,6 +119,10 @@ def test_idle_scheduler_uses_work_transactions_without_running_schema_ddl(tmp_pa
     expected = 1 if combined else 3
     assert connections == statements.count("BEGIN IMMEDIATE") == statements.count("COMMIT") == expected
     assert sum("SELECT NAME FROM SQLITE_SCHEMA" in sql for sql in statements) == expected
+    assert (
+        sum(sql.startswith("SELECT ") and "FROM MANAGER_AUTOMATION_CONTROLLER_RUNTIME" in sql for sql in statements)
+        == expected
+    )
     store.controller_heartbeat(owner="worker")
     assert connections == expected + 1
     assert not any(sql.startswith(("CREATE ", "ALTER ")) for sql in statements)
@@ -218,7 +222,19 @@ def test_scheduler_repairs_missing_schema_then_claims_once_across_workers(tmp_pa
     (claimed,) = [entry for entry in claims if entry is not None]
     assert claimed["run_id"] == queued["run_id"]
     with store.connect() as connection:
-        assert store._schema_is_current(connection)
+        assert store._read_hold_if_schema_current(connection) is False
+
+
+def test_scheduler_repairs_missing_controller_state_before_polling(tmp_path: Path):
+    store = AutomationStore(tmp_path / "registry.sqlite3")
+    store.seed_defaults()
+    with store.connect() as connection:
+        connection.execute("DELETE FROM manager_automation_controller_runtime")
+
+    assert store.poll_next_work(owner="worker") is None
+
+    with store.connect() as connection:
+        assert store._read_hold_if_schema_current(connection) is False
 
 
 @pytest.mark.parametrize("include_archived", [False, True])
