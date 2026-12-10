@@ -13,6 +13,47 @@ from autostop_manager.mcp_store_executor import StoreWorkers
 
 
 @pytest.mark.parametrize(
+    ("tool_name", "operation", "operation_kind"),
+    [
+        ("store_quote_conductor", " Status ", "store_quote_conductor.status"),
+        ("store_quote_conductor", "evidence", "store_quote_conductor.evidence"),
+        ("store_quote_conductor", "handoff", "store_quote_conductor.handoff"),
+        ("store_quote_conductor", "list", "store_quote_conductor"),
+        ("parts_store_cards", "list", "parts_store_cards.list"),
+        ("parts_store_cards", "publish", "parts_store_cards"),
+    ],
+)
+def test_timing_labels_only_supported_tool_operations(monkeypatch, caplog, tool_name, operation, operation_kind):
+    monkeypatch.setattr(mcp_telemetry.LOGGER, "propagate", True)
+    tool = mcp_telemetry.traced_tool(lambda operation: {"ok": True}, tool_name)
+    tool(operation=operation)
+    end = json.loads(caplog.records[-1].message)
+    assert end["operation_kind"] == operation_kind
+
+
+def test_timing_preserves_store_drain_rejection(monkeypatch, caplog):
+    monkeypatch.setattr(mcp_telemetry.LOGGER, "propagate", True)
+    workers = StoreWorkers()
+    server = FastMCP("synthetic-store-drain-telemetry")
+    server.store_workers = workers
+
+    def search(entity: str) -> dict:
+        pytest.fail("The worker must decline the read before calling Store")
+
+    server.tool(name="store_search")(search)
+    mcp_telemetry.instrument_manager_tools(server)
+    workers.begin_drain()
+    try:
+        result = asyncio.run(server._tool_manager._tools["store_search"].run({"entity": "store_sourcing_offer"}))
+    finally:
+        workers.close()
+
+    assert result["summary"]["error_code"] == "store_executor_draining"
+    end = json.loads(caplog.records[-1].message)
+    assert end["result_code"] == "store_executor_draining"
+
+
+@pytest.mark.parametrize(
     ("warnings", "code"),
     [
         (["sourcing_provider_deadline_exceeded"], "sourcing_provider_deadline_exceeded"),

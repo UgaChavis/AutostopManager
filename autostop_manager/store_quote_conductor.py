@@ -23,7 +23,7 @@ STORE_QUOTE_CONDUCTOR_FORMAT = "store_quote_conductor_v1"
 _HASH = re.compile(r"^[0-9a-f]{64}$")
 _IDENTIFIER = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{7,159}$")
 _WRITE_OPERATIONS = frozenset({"draft", "publish", "reopen", "order"})
-_OPERATIONS = frozenset(
+STORE_QUOTE_CONDUCTOR_OPERATIONS = frozenset(
     {
         "start",
         "status",
@@ -377,7 +377,7 @@ class StoreQuoteConductor:
         mode: str = "apply",
     ) -> dict[str, Any]:
         normalized = str(operation or "").strip().casefold().replace("-", "_")
-        if normalized not in _OPERATIONS:
+        if normalized not in STORE_QUOTE_CONDUCTOR_OPERATIONS:
             return _error("store_quote_conductor_operation_invalid")
         if normalized == "start":
             return self._start(

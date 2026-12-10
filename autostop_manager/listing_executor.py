@@ -135,6 +135,14 @@ class BoundedListingExecutor:
             if not future.cancelled():
                 future.exception()
 
+        def abandon_job() -> bool:
+            with job_lock:
+                abandoned.set()
+                adapter_started = started.is_set()
+            if not adapter_started and record_wait is not None:
+                record_wait(time.monotonic() - queued_at)
+            return adapter_started
+
         wrapped.add_done_callback(consume_result)
         timeout = asyncio.timeout(max(0.0, deadline - time.monotonic()))
         try:
@@ -145,11 +153,7 @@ class BoundedListingExecutor:
                 raise ListingExecutionError(
                     "provider_execution_failed", stage="worker_wait", adapter_started=True
                 ) from None
-            with job_lock:
-                abandoned.set()
-                adapter_started = started.is_set()
-            if not adapter_started and record_wait is not None:
-                record_wait(time.monotonic() - queued_at)
+            adapter_started = abandon_job()
             raise ListingExecutionError(
                 "provider_wait_timeout",
                 stage="worker_wait" if adapter_started else "admission",
@@ -157,8 +161,7 @@ class BoundedListingExecutor:
                 adapter_may_continue=adapter_started and not concurrent.done(),
             ) from None
         except asyncio.CancelledError:
-            with job_lock:
-                abandoned.set()
+            abandon_job()
             raise
         except ListingExecutionError:
             raise

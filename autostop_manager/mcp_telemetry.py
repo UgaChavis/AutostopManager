@@ -36,6 +36,7 @@ from .mcp_read_executor import (
     offload_read,
 )
 from .mcp_store_executor import STORE_BLOCKING_TOOLS, offload_store
+from .store_quote_conductor import STORE_QUOTE_CONDUCTOR_OPERATIONS
 
 
 LOGGER = logging.getLogger(__name__)
@@ -58,9 +59,15 @@ _LOG_RESULT_CODES = frozenset(
         "crm_append_unverified",
         "crm_create_unverified",
         "crm_executor_busy",
+        "crm_executor_draining",
+        "crm_executor_failed",
+        "crm_executor_unavailable",
         "crm_executor_wait_timeout",
         "maintenance_mode_raw_write_blocked",
         "provider_busy",
+        "provider_execution_failed",
+        "provider_executor_draining",
+        "provider_executor_unavailable",
         "provider_wait_timeout",
         "schema_hash_mismatch_rediscover_capability",
         "sourcing_provider_capacity_exhausted",
@@ -68,10 +75,14 @@ _LOG_RESULT_CODES = frozenset(
         "sourcing_provider_unavailable",
         "store_circuit_open",
         "store_executor_busy",
+        "store_executor_draining",
+        "store_executor_failed",
+        "store_executor_unavailable",
         "store_executor_wait_timeout",
         "store_owner_outcome_uncertain",
         "store_quote_conductor_readback_mismatch",
         "store_timeout_or_network_error",
+        "store_transport_busy",
     }
 )
 
@@ -99,9 +110,14 @@ def _operation_kind(tool_name: str, args: tuple[Any, ...], kwargs: Mapping[str, 
     if tool_name in {"parts_store_cards", "store_quote_conductor"}:
         operation = kwargs.get("operation", first)
         if isinstance(operation, str):
-            operation = operation.strip().casefold()
-            if operation in ("list", "get", "create", "append_note", "draft", "publish", "reopen", "order"):
-                return f"{tool_name}.{operation}"
+            if tool_name == "parts_store_cards":
+                operation = operation.strip().lower()
+                if operation in ("list", "get", "create", "append_note"):
+                    return f"{tool_name}.{operation}"
+            else:
+                operation = operation.strip().casefold().replace("-", "_")
+                if operation in STORE_QUOTE_CONDUCTOR_OPERATIONS:
+                    return f"{tool_name}.{operation}"
     return tool_name
 
 
