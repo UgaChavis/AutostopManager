@@ -621,7 +621,9 @@ class StoreQuoteConductor:
         )
         proof = _dry_run_proof(dry_result)
         if proof is None:
-            code = _result_error_code(dry_result, "store_quote_conductor_dry_run_failed")
+            code = _http_delivery_term_rejection(dry_result) or _result_error_code(
+                dry_result, "store_quote_conductor_dry_run_failed"
+            )
             if code in _DELIVERY_TERM_ERRORS:
                 return self._delivery_term_rejection(run, operation=operation, code=code)
             stale_revision = code == "store_owner_expected_revision_stale" and dry_result.get("status") == "conflict"
@@ -695,10 +697,12 @@ class StoreQuoteConductor:
         after: QuoteEstimateSnapshot,
     ) -> dict[str, Any] | None:
         apply_error = None
-        if not applied.get("ok") and not _apply_outcome_uncertain(applied):
-            apply_error = _result_error_code(applied, "store_quote_conductor_apply_failed")
-            if apply_error in _DELIVERY_TERM_ERRORS and after == before:
-                return self._delivery_term_rejection(run, operation=operation, code=apply_error)
+        if not applied.get("ok"):
+            if not _apply_outcome_uncertain(applied):
+                apply_error = _result_error_code(applied, "store_quote_conductor_apply_failed")
+            rejection = _http_delivery_term_rejection(applied) or apply_error
+            if rejection is not None and rejection in _DELIVERY_TERM_ERRORS and after == before:
+                return self._delivery_term_rejection(run, operation=operation, code=rejection)
         if not _write_readback_matches(operation, before, after, request):
             return self._compensating(run, operation=operation, error_code="store_quote_conductor_readback_mismatch")
         return _error(apply_error, run=run) if apply_error else None
@@ -1266,7 +1270,8 @@ def _write_readback_matches(
         )
     if operation == "publish":
         changes = _mapping(request.get("contract_changes"))
-        expected_response_hash = str(changes.get("customer_response_sha256") or "")
+        # Store trims the published text. The request and its contract hash retain the original.
+        expected_response_hash = _sha256(request["customer_response"].strip())
         return (
             snapshot.provenance == "AUTOSTOP_MANAGER"
             and snapshot.entries_hash == changes.get("entries_sha256")
@@ -1356,8 +1361,7 @@ def _valid_estimate_rows(value: Any) -> bool:
 
 
 def _valid_customer_response(value: str) -> bool:
-    normalized = str(value or "").strip()
-    return 1 <= len(normalized) <= 2_000
+    return isinstance(value, str) and len(value) <= 500 and bool(value.strip())
 
 
 def _phase(run: dict[str, Any]) -> str:
@@ -1386,6 +1390,15 @@ def _dry_run_proof(result: dict[str, Any]) -> str | None:
 
 def _apply_outcome_uncertain(result: dict[str, Any]) -> bool:
     return _mapping(result.get("meta")).get("outcome_uncertain") is True
+
+
+def _http_delivery_term_rejection(result: dict[str, Any]) -> str | None:
+    error_code = _mapping(result.get("error")).get("code")
+    if error_code in ("store_owner_outcome_uncertain", "store_owner_http_rejected"):
+        code = _mapping(result.get("meta")).get("http_error_code")
+        if isinstance(code, str) and code in _DELIVERY_TERM_ERRORS:
+            return code
+    return None
 
 
 def _result_error_code(result: dict[str, Any], fallback: str) -> str:

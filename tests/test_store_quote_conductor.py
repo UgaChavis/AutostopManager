@@ -7,6 +7,7 @@ import json
 import pytest
 
 from autostop_manager.storage import StoreState
+from autostop_manager.store_owner_api import OwnerCapability, _http_error
 from autostop_manager.store_quote_conductor import (
     StoreQuoteConductor,
     StoreQuoteOwnerApi,
@@ -42,6 +43,21 @@ _EVIDENCE = {
     "offer_count": 2,
     "handoff_reasons": [],
 }
+
+
+def _quote_http_rejection(*, operation_id, route_suffix, status, code, mode):
+    capability = OwnerCapability(
+        operation_id=operation_id,
+        method="POST",
+        path_template=f"/api/v1/admin/quote-requests/{{quote_request_id}}/estimate-draft:{route_suffix}",
+        risk="write",
+        request_content_types=("application/json",),
+        request_required=True,
+        path_parameters=("quote_request_id",),
+    )
+    detail = {"code": code, "message": "Synthetic private Store message"}
+    raw = json.dumps({"error": detail, "detail": detail}).encode()
+    return _http_error(status, raw, is_write=mode == "apply", capability=capability)
 
 
 class _QuoteGateway:
@@ -120,7 +136,7 @@ class _QuoteGateway:
                 if entry.get("type") == "position":
                     entry["warranty"] = "Configured Store warranty"
             self.estimate["publishedSnapshotHash"] = _SNAPSHOT_HASH
-            self.estimate["publishedResponseHash"] = sha256(kwargs["customer_response"].encode()).hexdigest()
+            self.estimate["publishedResponseHash"] = sha256(kwargs["customer_response"].strip().encode()).hexdigest()
         return {"ok": True, "summary": {"dry_run_proof": "d" * 64}}
 
     def reopen_estimate(self, **kwargs) -> dict:
@@ -225,6 +241,8 @@ def _published(conductor: StoreQuoteConductor) -> dict:
 def test_conductor_uses_separate_keys_for_preview_and_apply(tmp_path):
     conductor, gateway, _store = _conductor(tmp_path)
     drafted = _draft_saved(conductor)
+    customer_response = " \t" + ("Я" * 247) + "\n" + ("Ю" * 248) + "\r\n"
+    assert len(customer_response) == 500
     request = {
         "operation": "publish",
         "quote_request_id": "quote-1",
@@ -232,7 +250,7 @@ def test_conductor_uses_separate_keys_for_preview_and_apply(tmp_path):
         "expected_state_version": drafted["summary"]["state_version"],
         "expected_revision": "revision-2",
         "correlation_id": "quote-correlation-001",
-        "customer_response": "client-visible response",
+        "customer_response": customer_response,
     }
 
     preview = conductor.execute(**request, mode="dry_run", idempotency_key="quote-preview-001")
@@ -247,6 +265,26 @@ def test_conductor_uses_separate_keys_for_preview_and_apply(tmp_path):
         ("apply", "quote-publish-001"),
     ]
     assert {call["correlation_id"] for call in calls} == {request["correlation_id"]}
+    assert {call["customer_response"] for call in calls} == {customer_response}
+
+
+@pytest.mark.parametrize("customer_response", [" \t\n", ("Я" * 500) + "\n"])
+def test_conductor_rejects_invalid_response_before_store_request(tmp_path, customer_response):
+    conductor, gateway, _store = _conductor(tmp_path)
+    drafted = _draft_saved(conductor)
+    gateway.calls.clear()
+    result = conductor.execute(
+        operation="publish",
+        quote_request_id="quote-1",
+        run_id=drafted["run_id"],
+        expected_state_version=drafted["summary"]["state_version"],
+        expected_revision="revision-2",
+        idempotency_key="quote-publish-001",
+        correlation_id="quote-correlation-001",
+        customer_response=customer_response,
+    )
+    assert result["summary"]["error_code"] == "store_quote_conductor_publish_input_invalid"
+    assert gateway.calls == []
 
 
 def test_conductor_stops_before_apply_on_dry_run_revision_conflict(tmp_path, monkeypatch):
@@ -280,9 +318,11 @@ def test_conductor_stops_before_apply_on_dry_run_revision_conflict(tmp_path, mon
     assert calls == ["dry_run"]
 
 
-@pytest.mark.parametrize("failure_mode", ["dry_run", "apply"])
 @pytest.mark.parametrize("operation", ["publish", "order"])
-def test_delivery_term_rejection_can_be_recovered_without_compensation(tmp_path, monkeypatch, failure_mode, operation):
+@pytest.mark.parametrize(("failure_mode", "revision_changed"), [("dry_run", False), ("apply", False), ("apply", True)])
+def test_delivery_term_http_rejection_requires_unchanged_readback(
+    tmp_path, monkeypatch, failure_mode, revision_changed, operation
+):
     conductor, gateway, _store = _conductor(tmp_path)
     published = operation == "order"
     ready = _published(conductor) if published else _draft_saved(conductor)
@@ -290,7 +330,15 @@ def test_delivery_term_rejection_can_be_recovered_without_compensation(tmp_path,
 
     def expired(**kwargs):
         if kwargs["mode"] == failure_mode:
-            return {"ok": False, "error": {"code": "QUOTE_ESTIMATE_DELIVERY_EXPIRED"}}
+            if revision_changed:
+                gateway.revision = "concurrent-revision"
+            return _quote_http_rejection(
+                operation_id=method,
+                route_suffix="confirm-telegram" if published else "submit",
+                status=409,
+                code="QUOTE_ESTIMATE_DELIVERY_EXPIRED",
+                mode=kwargs["mode"],
+            )
         assert kwargs["mode"] == "dry_run"
         return {"ok": True, "summary": {"dry_run_proof": "d" * 64}}
 
@@ -307,10 +355,15 @@ def test_delivery_term_rejection_can_be_recovered_without_compensation(tmp_path,
         published_snapshot_hash=_SNAPSHOT_HASH,
         consent_context_hash="e" * 64,
     )
-    assert response["status"] == "conflict"
-    assert response["summary"]["error_code"] == "QUOTE_ESTIMATE_DELIVERY_EXPIRED"
-    assert response["summary"]["phase"] == ready["summary"]["phase"]
-    assert response["next_actions"] == ["reopen_estimate" if published else "refresh_evidence_and_replace_estimate"]
+    if revision_changed:
+        assert response["status"] == "compensating"
+        assert response["summary"]["error_code"] == "store_quote_conductor_readback_mismatch"
+    else:
+        assert response["status"] == "conflict"
+        assert response["summary"]["error_code"] == "QUOTE_ESTIMATE_DELIVERY_EXPIRED"
+        assert response["summary"]["phase"] == ready["summary"]["phase"]
+        assert response["next_actions"] == ["reopen_estimate" if published else "refresh_evidence_and_replace_estimate"]
+    assert "Synthetic private" not in json.dumps(response)
     assert gateway.converted_order_id is None
 
 
@@ -428,7 +481,13 @@ def test_rejected_draft_can_only_retry_after_updating_evidence(tmp_path, monkeyp
 
     def guarded_replace(**kwargs):
         if stale and kwargs["mode"] == failure_mode:
-            return {"ok": False, "error": {"code": "QUOTE_ESTIMATE_SOURCING_CHANGED"}}
+            return _quote_http_rejection(
+                operation_id="replace_estimate_draft",
+                route_suffix="replace",
+                status=409,
+                code="QUOTE_ESTIMATE_SOURCING_CHANGED",
+                mode=kwargs["mode"],
+            )
         return replace(**kwargs)
 
     monkeypatch.setattr(gateway, "replace_estimate_draft", guarded_replace)

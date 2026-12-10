@@ -61,6 +61,17 @@ _OPAQUE_RECEIPT = re.compile(r"^[0-9a-f]{64}$")
 _MEDIA_TYPE = re.compile(r"^[a-z0-9][a-z0-9!#$&^_.+-]{0,63}/[a-z0-9][a-z0-9!#$&^_.+-]{0,127}$")
 _PATH_PARAMETER = re.compile(r"\{([^{}]+)\}")
 _HTTP_METHODS = frozenset({"get", "post", "put", "patch", "delete"})
+_QUOTE_SOURCING_REJECTIONS = frozenset({"QUOTE_ESTIMATE_SOURCING_REQUIRED", "QUOTE_ESTIMATE_SOURCING_CHANGED"})
+_QUOTE_EXPIRED_REJECTION = frozenset({"QUOTE_ESTIMATE_DELIVERY_EXPIRED"})
+_QUOTE_RELATIVE_DATE_REJECTION = frozenset({"QUOTE_ESTIMATE_RELATIVE_DELIVERY_DATE"})
+_QUOTE_REJECTION_CONTRACTS = {
+    "replace_estimate_draft": ("replace", {409: _QUOTE_SOURCING_REJECTIONS, 422: _QUOTE_RELATIVE_DATE_REJECTION}),
+    "submit_estimate": (
+        "submit",
+        {409: _QUOTE_SOURCING_REJECTIONS | _QUOTE_EXPIRED_REJECTION, 422: _QUOTE_RELATIVE_DATE_REJECTION},
+    ),
+    "confirm_estimate_order_from_telegram": ("confirm-telegram", {409: _QUOTE_EXPIRED_REJECTION}),
+}
 _JSON_SCHEMA_DIALECT = "https://json-schema.org/draft/2020-12/schema"
 _SESSION_BOUNDARIES = frozenset(
     {
@@ -709,6 +720,7 @@ class StoreOwnerApiClient:
                 raw,
                 is_write=capability.method != "GET" and action_mode == "apply",
                 server_checks_dry_run_revision=server_checks_dry_run_revision,
+                capability=capability,
             )
         if len(raw) > response_limit:
             return _dispatch_error(
@@ -2197,9 +2209,21 @@ def _uncertain_after_dispatch(code: str, **metadata: Any) -> dict[str, Any]:
 
 
 def _http_error(
-    status_code: int, raw: bytes, *, is_write: bool, server_checks_dry_run_revision: bool = False
+    status_code: int,
+    raw: bytes,
+    *,
+    is_write: bool,
+    server_checks_dry_run_revision: bool = False,
+    capability: OwnerCapability | None = None,
 ) -> dict[str, Any]:
-    safe_error_code = _safe_http_error_code(raw)
+    quote_codes: frozenset[str] = frozenset()
+    if capability is not None and capability.method == "POST":
+        contract = _QUOTE_REJECTION_CONTRACTS.get(capability.operation_id)
+        if contract is not None:
+            suffix, codes_by_status = contract
+            if capability.path_template == f"/api/v1/admin/quote-requests/{{quote_request_id}}/estimate-draft:{suffix}":
+                quote_codes = codes_by_status.get(status_code, frozenset())
+    safe_error_code = _safe_http_error_code(raw, quote_codes=quote_codes)
     metadata = {
         "http_status": int(status_code),
         "http_error_code": safe_error_code or None,
@@ -2225,7 +2249,7 @@ def _http_error(
     )
 
 
-def _safe_http_error_code(raw: bytes) -> str:
+def _safe_http_error_code(raw: bytes, *, quote_codes: frozenset[str] = frozenset()) -> str:
     if len(raw) > MAX_RESPONSE_BYTES:
         return ""
     try:
@@ -2236,9 +2260,18 @@ def _safe_http_error_code(raw: bytes) -> str:
     if isinstance(payload, dict):
         candidates.extend([payload.get("code"), payload.get("error_code")])
         error = payload.get("error")
+        detail = payload.get("detail")
         if isinstance(error, dict):
             candidates.extend([error.get("code"), error.get("error_code")])
-        detail = payload.get("detail")
+            # The owner estimate routes return the same typed error in both fields.
+            code = error.get("code")
+            if (
+                isinstance(code, str)
+                and code in quote_codes
+                and isinstance(detail, dict)
+                and detail.get("code") == code
+            ):
+                return code
         if isinstance(detail, str):
             candidates.append(detail)
         elif isinstance(detail, dict):

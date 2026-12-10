@@ -1496,6 +1496,62 @@ def test_http_validation_error_after_apply_is_uncertain_and_error_body_is_never_
 
 
 @pytest.mark.parametrize(
+    ("suffix", "status", "detail_code", "expected_code"),
+    [
+        ("submit", 409, "QUOTE_ESTIMATE_DELIVERY_EXPIRED", "QUOTE_ESTIMATE_DELIVERY_EXPIRED"),
+        ("submit", 500, "QUOTE_ESTIMATE_DELIVERY_EXPIRED", None),
+        ("replace", 409, "QUOTE_ESTIMATE_DELIVERY_EXPIRED", None),
+        ("submit", 409, "QUOTE_ESTIMATE_OTHER", None),
+    ],
+)
+def test_estimate_http_rejection_code_requires_exact_route_status_and_error(
+    monkeypatch, suffix, status, detail_code, expected_code
+):
+    path = f"/api/v1/admin/quote-requests/{{quote_request_id}}/estimate-draft:{suffix}"
+    capability = OwnerCapability(
+        operation_id="submit_estimate",
+        method="POST",
+        path_template=path,
+        risk="write",
+        request_content_types=("application/json",),
+        request_required=True,
+        path_parameters=("quote_request_id",),
+        schema_hash="a" * 64,
+        request_schemas=(("application/json", {"type": "object"}),),
+    )
+    client = _client_with_capability(capability)
+    message = "Synthetic private Store message"
+    response = _Response(
+        {
+            "error": {"code": "QUOTE_ESTIMATE_DELIVERY_EXPIRED", "message": message},
+            "detail": {"code": detail_code, "message": message},
+        },
+        status=status,
+    )
+    opener = _Opener([response])
+    monkeypatch.setattr(store_owner_api, "bounded_urlopen", opener.open)
+
+    result = client.invoke(
+        operation_id=capability.operation_id,
+        mode="apply",
+        path_parameters={"quote_request_id": "quote-1"},
+        body={"customerResponse": "Synthetic reply"},
+        owner_intent="Publish exact estimate",
+        idempotency_key="owner-estimate-publish-001",
+        correlation_id="owner-estimate-flow-001",
+        expected_revision="f" * 64,
+        dry_run_proof="b" * 64,
+    )
+
+    assert len(opener.requests) == 1
+    assert result["status"] == "compensating"
+    assert result["meta"]["outcome_uncertain"] is True
+    assert result["meta"]["readback_required"] is True
+    assert result["meta"].get("http_error_code") == expected_code
+    assert message not in json.dumps(result)
+
+
+@pytest.mark.parametrize(
     "detail",
     ["owner_idempotency_uncertain", "expected_revision_conflict"],
 )
