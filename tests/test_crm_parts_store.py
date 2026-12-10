@@ -9,7 +9,7 @@ from typing import Any
 
 import httpx
 import pytest
-from mcp.types import LATEST_PROTOCOL_VERSION
+from mcp.types import LATEST_PROTOCOL_VERSION, CallToolResult
 
 from autostop_manager import crm_parts_store
 from autostop_manager.config import CrmMcpConnectionConfig
@@ -138,7 +138,7 @@ def test_parts_store_card_create_list_append_and_other_column_is_rejected():
 @pytest.fixture
 def loopback_gateway(monkeypatch):
     calls: list[tuple[str, dict[str, Any]]] = []
-    raw_replies: list[SimpleNamespace | Exception] = []
+    raw_replies: list[SimpleNamespace | CallToolResult | Exception] = []
     sessions: list[object] = []
 
     class FakeHttpClient:
@@ -436,6 +436,94 @@ def test_parts_store_create_exposes_only_safe_gateway_failure_code():
     assert result["ok"] is False
     assert result["gateway_warning"] == "agent_gateway_writes_disabled"
     assert result["outcome_uncertain"] is False
+
+
+@pytest.mark.parametrize(("operation", "capability"), [("create", "create_card"), ("append_note", "update_card")])
+@pytest.mark.parametrize(
+    ("warning", "status", "binding", "uncertain"),
+    [
+        ("agent_gateway_writes_disabled", "blocked", "none", False),
+        ("maintenance_mode_raw_write_blocked", "blocked", "none", False),
+        ("schema_hash_mismatch_rediscover_capability", "blocked", "exact", False),
+        ("schema_hash_mismatch_rediscover_capability", "blocked", "wrong", True),
+        ("verification_failed_compensation_required", "compensating", "exact", True),
+        ("agent_gateway_writes_disabled", "blocked", "dispatched", True),
+        ("unknown_failure", "blocked", "none", True),
+    ],
+)
+def test_parts_store_wire_write_refusal_is_known_only_before_dispatch(
+    monkeypatch, loopback_gateway, operation, capability, warning, status, binding, uncertain
+):
+    transport, calls, raw_replies, _ = loopback_gateway
+    monkeypatch.setattr(crm_parts_store, "LoopbackCrmPartsStoreTransport", lambda _config: transport)
+    if operation == "append_note":
+        card = {"id": "store-1", "column": PARTS_STORE_COLUMN, "description": "Original", "updated_at": "r1"}
+        raw_replies.append(CallToolResult(content=[], structuredContent={"ok": True, "data": {"data": {"card": card}}}))
+    summary = {} if binding == "none" else {"name": capability, "current_schema_hash": "b" * 16}
+    if binding == "wrong":
+        summary["name"] = "get_card"
+    raw_replies.append(
+        CallToolResult(
+            isError=True,
+            content=[],
+            structuredContent={
+                "ok": False,
+                "format": "agent_envelope_v2",
+                "status": status,
+                "run_id": 1 if binding == "dispatched" or status == "compensating" else None,
+                "summary": summary,
+                "data": None,
+                "verification": {},
+                "warnings": [warning],
+            },
+        )
+    )
+
+    result = parts_store_cards(
+        operation, title="Synthetic", card_id="store-1", note="New note", idempotency_key="write-synthetic"
+    )
+
+    assert result["ok"] is False
+    assert result["status"] == ("uncertain" if uncertain else "blocked")
+    assert result["outcome_uncertain"] is uncertain
+    assert result.get("gateway_warning") == (None if uncertain else warning)
+    writes = [args for tool, args in calls if tool == "call_raw_capability" and args.get("idempotency_key")]
+    assert [(write["name"], write["idempotency_key"]) for write in writes] == [(capability, "write-synthetic")]
+
+
+@pytest.mark.parametrize("newline", ["\r\n", "\r"])
+def test_parts_store_verifies_crm_line_endings_and_deduplicates_without_changing_write_body(newline):
+    class NormalizingCrmGateway(FakeCrmGateway):
+        def invoke(self, name, arguments, *, idempotency_key=""):
+            result = super().invoke(name, arguments, idempotency_key=idempotency_key)
+            if name in {"create_card", "update_card"}:
+                description = arguments["description"].replace("\r\n", "\n").replace("\r", "\n")
+                self.cards["store-1"]["description"] = description
+                result["data"]["data"]["card"]["description"] = description
+            return result
+
+    gateway = NormalizingCrmGateway()
+    description = f"Original{newline}two lines"
+    note = f"New note{newline}two lines"
+    created = parts_store_cards(
+        "create", transport=gateway, title="Synthetic", description=description, idempotency_key="create-synthetic"
+    )
+    appended = parts_store_cards(
+        "append_note", transport=gateway, card_id="store-1", note=note, idempotency_key="append-synthetic"
+    )
+    repeated = parts_store_cards(
+        "append_note", transport=gateway, card_id="store-1", note=note, idempotency_key="new-append-synthetic"
+    )
+
+    assert created["status"] == appended["status"] == "completed"
+    assert repeated["status"] == "already_present"
+    assert repeated["card"]["description"] == "Original\ntwo lines\n\nNew note\ntwo lines"
+    assert [
+        (args["description"], key) for name, args, key in gateway.calls if name in {"create_card", "update_card"}
+    ] == [
+        (description, "create-synthetic"),
+        (f"Original\ntwo lines\n\n{note}", "append-synthetic"),
+    ]
 
 
 def test_parts_store_note_suffix_is_not_a_complete_history_block():

@@ -26,16 +26,21 @@ _RISKS = {"search_cards": "read", "get_card": "read", "create_card": "write", "u
 _SCHEMA_HASH = re.compile(r"[0-9a-f]{16}")
 _TIMEOUT_SECONDS = 12.0
 _OPERATION_TIMEOUT_SECONDS = 6 * _TIMEOUT_SECONDS
-_GATEWAY_WARNINGS = frozenset(
+_SCHEMA_MISMATCH = "schema_hash_mismatch_rediscover_capability"
+_PRE_DISPATCH_WRITE_WARNINGS = frozenset(
     {
         "agent_gateway_disabled",
         "agent_gateway_raw_disabled",
         "agent_gateway_writes_disabled",
         "maintenance_mode_raw_write_blocked",
-        "capability_not_found",
-        "schema_hash_mismatch_rediscover_capability",
+        _SCHEMA_MISMATCH,
         "idempotency_key_required_for_raw_write",
         "expected_updated_at_required_reread_exact_card_first",
+    }
+)
+_GATEWAY_WARNINGS = _PRE_DISPATCH_WRITE_WARNINGS | frozenset(
+    {
+        "capability_not_found",
         "raw_capability_failed",
         "verification_failed_compensation_required",
         "workflow_ledger_close_failed",
@@ -84,6 +89,38 @@ def _is_missing_card_response(payload: Mapping[str, Any], card_id: object) -> bo
     error = source.get("error")
     details = error.get("details") if isinstance(error, Mapping) and error.get("code") == "not_found" else None
     return isinstance(details, Mapping) and details.get("card_id") == card_id
+
+
+def _pre_dispatch_write_warning(payload: Mapping[str, Any], name: str, sent_schema_hash: str) -> str | None:
+    # These exact CRM Gateway envelopes precede creation of a raw workflow.
+    # A generic blocked status can also be returned for an ambiguous action.
+    if (
+        payload.get("format") != "agent_envelope_v2"
+        or payload.get("ok") is not False
+        or payload.get("status") != "blocked"
+        or payload.get("run_id", False) is not None
+        or payload.get("data", False) is not None
+        or payload.get("verification") != {}
+        or payload.get("outcome_uncertain") is True
+    ):
+        return None
+    warnings = payload.get("warnings")
+    if not isinstance(warnings, list) or len(warnings) != 1:
+        return None
+    warning = warnings[0]
+    if not isinstance(warning, str) or warning not in _PRE_DISPATCH_WRITE_WARNINGS:
+        return None
+    summary = payload.get("summary")
+    if warning != _SCHEMA_MISMATCH:
+        return warning if summary == {} else None
+    if not isinstance(summary, Mapping) or summary.get("name") != name:
+        return None
+    current_hash = summary.get("current_schema_hash")
+    return (
+        warning
+        if isinstance(current_hash, str) and _SCHEMA_HASH.fullmatch(current_hash) and current_hash != sent_schema_hash
+        else None
+    )
 
 
 class CrmPartsStoreTransport(Protocol):
@@ -213,7 +250,8 @@ async def _call_capability(
         # Full description is required to append without truncating history.
         "allow_large_output": True,
     }
-    if _RISKS[name] == "write":
+    is_write = _RISKS[name] == "write"
+    if is_write:
         call_args["idempotency_key"] = idempotency_key
     result = await session.call_tool(
         "call_raw_capability",
@@ -221,7 +259,11 @@ async def _call_capability(
         read_timeout_seconds=timedelta(seconds=_TIMEOUT_SECONDS),
     )
     payload = _payload_from_tool_result(result)
-    if getattr(result, "isError", False) or not isinstance(payload, dict):
+    if (
+        getattr(result, "isError", False)
+        or not isinstance(payload, dict)
+        or (is_write and payload.get("ok") is not True)
+    ):
         # Gateway marks a completed lookup with a missing card as an MCP error.
         structured = getattr(result, "structuredContent", None)
         if (
@@ -230,7 +272,11 @@ async def _call_capability(
             and _is_missing_card_response(structured, arguments.get("card_id"))
         ):
             return _failure("card_not_found")
-        return _failure("crm_capability_failed", uncertain=_RISKS[name] == "write")
+        if is_write and isinstance(structured, Mapping):
+            warning = _pre_dispatch_write_warning(structured, name, schema_hash)
+            if warning is not None:
+                return _failure(warning)
+        return _failure("crm_capability_failed", uncertain=is_write)
     return payload
 
 
@@ -243,6 +289,10 @@ def _source_data(response: Mapping[str, Any]) -> dict[str, Any]:
 def _card(response: Mapping[str, Any]) -> dict[str, Any] | None:
     card = _source_data(response).get("card")
     return dict(card) if isinstance(card, Mapping) else None
+
+
+def _crm_description(text: str) -> str:
+    return text.replace("\r\n", "\n").replace("\r", "\n")
 
 
 def _card_view(card: Mapping[str, Any], *, full: bool) -> dict[str, Any]:
@@ -367,8 +417,7 @@ async def _parts_store_cards(  # noqa: C901 - one bounded CRUD action router
             return _failure("crm_create_unverified", uncertain=True)
         readback = await invoke("get_card", {"card_id": created_id})
         actual = _card(readback) if readback.get("ok") is True else None
-        # CRM canonicalizes this display field; keep the original write body
-        # unchanged so its idempotency binding remains stable.
+        # Compare CRM's stored form while preserving the write body and its binding.
         expected_vehicle = " ".join(arguments["vehicle"].split())
         if (
             actual is None
@@ -376,7 +425,7 @@ async def _parts_store_cards(  # noqa: C901 - one bounded CRUD action router
             or actual.get("column") != PARTS_STORE_COLUMN
             or actual.get("title") != arguments["title"]
             or actual.get("vehicle") != expected_vehicle
-            or actual.get("description") != arguments["description"]
+            or actual.get("description") != _crm_description(arguments["description"])
         ):
             return _failure("crm_create_unverified", uncertain=True)
         return {"ok": True, "status": "completed", "column": PARTS_STORE_COLUMN, "card": _card_view(actual, full=True)}
@@ -406,8 +455,9 @@ async def _parts_store_cards(  # noqa: C901 - one bounded CRUD action router
         return _failure("card_revision_changed")
     if not str(idempotency_key or "").strip():
         return _failure("idempotency_key_required")
-    latest_history = history.rstrip()
-    if latest_history == clean_note or latest_history.endswith(f"\n\n{clean_note}"):
+    latest_history = _crm_description(history.rstrip())
+    canonical_note = _crm_description(clean_note)
+    if latest_history == canonical_note or latest_history.endswith(f"\n\n{canonical_note}"):
         return {
             "ok": True,
             "status": "already_present",
@@ -428,7 +478,7 @@ async def _parts_store_cards(  # noqa: C901 - one bounded CRUD action router
         actual is None
         or actual.get("id") != exact_id
         or actual.get("column") != PARTS_STORE_COLUMN
-        or actual.get("description") != appended
+        or actual.get("description") != _crm_description(appended)
     ):
         return _failure("crm_append_unverified", uncertain=True)
     return {"ok": True, "status": "completed", "column": PARTS_STORE_COLUMN, "card": _card_view(actual, full=True)}
