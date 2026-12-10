@@ -32,6 +32,7 @@ BLOCKING_READ_TOOLS = frozenset(
     }
 )
 _EXECUTOR = BoundedListingExecutor(max_workers=2, max_waiting_calls=2, timeout_seconds=60)
+_OFFLINE_CATALOG_EXECUTOR = BoundedListingExecutor(max_workers=1, max_waiting_calls=1, timeout_seconds=60)
 BLOCKING_WEB_TOOLS = frozenset(
     {
         "search_web_multi",
@@ -286,6 +287,8 @@ def offload_read(function: Callable[..., Any], tool_name: str = "") -> Callable[
             if tool_name in BLOCKING_CONTROL_TOOLS
             else _WEB_EXECUTOR
             if tool_name in BLOCKING_WEB_TOOLS
+            else _OFFLINE_CATALOG_EXECUTOR
+            if tool_name == "search_offline_parts_catalogs"
             else _EXECUTOR
         )
         try:

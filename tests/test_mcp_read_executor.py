@@ -17,6 +17,48 @@ def _error_code(result):
     return error["code"] if isinstance(error, dict) else error
 
 
+def test_native_offline_catalog_remains_available_with_saturated_provider_pool(monkeypatch):
+    provider_pool = BoundedListingExecutor(max_workers=2, max_waiting_calls=2, timeout_seconds=5)
+    offline_pool = BoundedListingExecutor(max_workers=1, max_waiting_calls=1, timeout_seconds=5)
+    monkeypatch.setattr(executor_module, "_EXECUTOR", provider_pool)
+    monkeypatch.setattr(executor_module, "_OFFLINE_CATALOG_EXECUTOR", offline_pool)
+    release = threading.Event()
+    server = FastMCP("synthetic-offline-catalog")
+
+    def online() -> dict:
+        assert release.wait(5)
+        return {"ok": True}
+
+    def offline() -> dict:
+        return {"ok": True, "items": ["local-match"]}
+
+    server.tool(name="partsapi_catalog_lookup")(online)
+    server.tool(name="search_offline_parts_catalogs")(offline)
+    instrument_manager_tools(server)
+    online_tool = server._tool_manager._tools["partsapi_catalog_lookup"]
+    offline_tool = server._tool_manager._tools["search_offline_parts_catalogs"]
+
+    async def run():
+        pending = [asyncio.create_task(online_tool.run({})) for _ in range(4)]
+        try:
+            async with asyncio.timeout(2):
+                while provider_pool.pending_count < len(pending):
+                    await asyncio.sleep(0.001)
+                result = await offline_tool.run({})
+            assert result["ok"] is True
+            assert result["items"] == ["local-match"]
+            assert provider_pool.pending_count == len(pending)
+        finally:
+            release.set()
+            await asyncio.gather(*pending)
+
+    try:
+        asyncio.run(run())
+    finally:
+        offline_pool.close()
+        provider_pool.close()
+
+
 @pytest.mark.parametrize("tool_name", ["search_web_multi", "fetch_page_excerpt", "fetch_page_browser"])
 @pytest.mark.parametrize("stage", ["admission", "worker_wait"])
 def test_native_web_execution_failure_keeps_documented_gateway_envelope(monkeypatch, tool_name, stage):
