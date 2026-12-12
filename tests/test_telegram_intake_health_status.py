@@ -421,3 +421,38 @@ def test_reconnect_mid_peer_iterator_preserves_checkpoint_and_gap(tmp_path, monk
         asyncio.run(scenario())
     finally:
         monitor.inbox.close()
+
+
+def test_installed_telethon_reconnect_invalidates_and_reschedules_real_sender(tmp_path):
+    """Real sender lifecycle with in-memory I/O; no account, credentials or connection."""
+    import logging
+    from collections import defaultdict
+    from unittest.mock import AsyncMock
+
+    from telethon.network.mtprotosender import MTProtoSender
+
+    async def scenario():
+        _, monitor = _runtime(tmp_path)
+        try:
+            callback = AsyncMock()
+            sender = MTProtoSender(None, loggers=defaultdict(logging.getLogger), auto_reconnect_callback=callback)
+            sender._connection = SimpleNamespace(disconnect=AsyncMock())
+            sender._connect = AsyncMock()
+            sender._user_connected = True
+            monitor.reconciliation_completed_revision = 1
+            initial = monitor.reconciliation_signal_revision
+            bridge._install_reconnect_signal(SimpleNamespace(_sender=sender), monitor)
+            assert monitor.reconciliation_transport_hook_current()
+            sender._start_reconnect(ConnectionError("offline"))
+            assert monitor.reconciliation_completed_revision is None
+            async with asyncio.timeout(2):
+                while monitor.reconciliation_signal_revision == initial:
+                    await asyncio.sleep(0)
+            sender._connection.disconnect.assert_awaited_once()
+            sender._connect.assert_awaited_once()
+            callback.assert_awaited_once()
+            assert monitor.reconciliation_signal_revision == initial + 1
+        finally:
+            monitor.inbox.close()
+
+    asyncio.run(scenario())

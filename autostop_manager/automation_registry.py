@@ -1212,6 +1212,27 @@ class AutomationStore:
             raise AutomationError("automation_lease_invalid")
         return hashlib.sha256(owner.encode()).hexdigest()
 
+    def scheduler_idle(self) -> bool:
+        """Only extend waits if there are no deadlines, leases or enabled jobs."""
+        with self._connect_readonly() as connection:
+            if connection is None:
+                return False
+            busy = connection.execute(
+                """
+                SELECT EXISTS(
+                    SELECT 1 FROM manager_automations a
+                    LEFT JOIN manager_automation_runtime r ON r.job_id=a.job_id
+                    WHERE (a.archived_at IS NULL AND (a.desired_state='on' OR a.revision IS NOT r.applied_revision))
+                       OR r.lease_until IS NOT NULL OR r.next_run_at IS NOT NULL
+                ) OR EXISTS(
+                    SELECT 1 FROM manager_automation_runs WHERE status IN ('queued','running')
+                ) OR EXISTS(
+                    SELECT 1 FROM manager_automation_outbox WHERE status IN ('queued','sending','failed')
+                )
+                """
+            ).fetchone()
+            return not bool(busy[0])
+
     def poll_next_work(
         self, *, owner: str, lease_seconds: int = 60
     ) -> tuple[Literal["reconcile", "outbox", "run"], dict[str, Any]] | None:

@@ -379,3 +379,41 @@ def test_explicit_downgrade_is_rejected_before_current_service_stops(tmp_path):
     )
     assert result.returncode == 1 and "durable_inbox_candidate_incompatible=true" in result.stderr
     assert "unexpected_service_mutation" not in result.stdout
+
+
+@pytest.mark.parametrize("mismatch", ["none", "missing", "other", "outside", "symlink"])
+def test_reuse_runtime_checks_both_effective_paths_before_stop(tmp_path, mismatch):
+    source = (ROOT / "scripts/deploy_telegram_bridge.sh").read_text()
+    assert source.index("! check_shared_work_runtime") < source.index('if ! systemctl stop "${service_unit}"')
+    shared = re.search(r"(?ms)^shared_work_python\(\) \{\n.*?^\}", source).group()
+    shared = shared.replace("/opt/autostop-manager-cold-releases", str(tmp_path / "cold"))
+    python = tmp_path / "cold" / ("a" * 40) / "venv/bin/python"
+    python.parent.mkdir(parents=True)
+    python.write_text("#!/bin/sh\nexit 0\n")
+    python.chmod(0o755)
+    wake = python
+    if mismatch == "missing":
+        python.unlink()
+    elif mismatch == "other":
+        wake = tmp_path / "alternate"
+    elif mismatch == "outside":
+        python = wake = Path(sys.executable)
+    elif mismatch == "symlink":
+        actual = tmp_path / "target"
+        python.parents[1].rename(actual)
+        python.parents[1].symlink_to(actual)
+    scripts = tmp_path / "scripts"
+    scripts.mkdir()
+    (scripts / "work-telegram-python.sh").write_text(
+        'if [[ "$1" = "wake" ]]; then echo "$WAKE"; else echo "$BRIDGE"; fi\n'
+    )
+    result = subprocess.run(
+        ["bash", "-c", shared + "\nshared_work_python"],
+        env={"SOURCE_DIR": str(tmp_path), "BRIDGE": str(python), "WAKE": str(wake), "PATH": "/usr/bin:/bin"},
+        capture_output=True,
+        text=True,
+        timeout=5,
+    )
+    assert (result.returncode == 0) == (mismatch == "none")
+    if mismatch == "none":
+        assert result.stdout.strip() == str(python)

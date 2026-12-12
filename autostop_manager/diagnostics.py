@@ -6,6 +6,9 @@ import asyncio
 from collections.abc import Iterable
 import hashlib
 import re
+import sqlite3
+from contextlib import closing
+from datetime import UTC, datetime
 import subprocess
 from pathlib import Path
 from typing import Any
@@ -582,13 +585,74 @@ def audit_instruction_sources() -> dict[str, Any]:
     return asyncio.run(_audit_instruction_sources())
 
 
+def workflow_summary_counts(path: Path, *, now: datetime | None = None) -> dict[str, Any]:
+    """One local read snapshot. Age is informational, never a retry decision."""
+    from .storage import (
+        ACTIVE_WORKFLOW_STATES,
+        STORE_OWNER_LEDGER_WORKFLOW_ID,
+        STORE_QUOTE_CONDUCTOR_LEDGER_WORKFLOW_ID,
+        STORE_RELEASE_SMOKE_LEDGER_WORKFLOW_IDS,
+    )
+
+    active = sorted(ACTIVE_WORKFLOW_STATES)
+    smoke = sorted(STORE_RELEASE_SMOKE_LEDGER_WORKFLOW_IDS)
+    sql = f"""
+        WITH items AS (
+            SELECT status, updated_at,
+                   CASE
+                       WHEN dry_run = 1 THEN 'dry_run'
+                       WHEN workflow_id IN ({",".join("?" for _ in smoke)}) THEN 'release_smoke'
+                       WHEN workflow_id = ? THEN 'owner'
+                       WHEN workflow_id = ? THEN 'quote'
+                       ELSE 'other'
+                   END AS kind,
+                   EXISTS(SELECT 1 FROM manager_run_external_steps AS step
+                          WHERE step.run_id = run.id AND step.status = 'pending') AS pending_step
+            FROM manager_runs AS run WHERE status IN ({",".join("?" for _ in active)})
+            UNION ALL
+            SELECT last_attempt_status, updated_at, 'store_checkpoint', 0
+            FROM store_checkpoints WHERE last_attempt_status IN ('pending', 'degraded')
+        ), ages AS (
+            SELECT *, julianday(?) - julianday(updated_at) AS days FROM items
+        )
+        SELECT status, kind, pending_step,
+               CASE WHEN days IS NULL OR days < 0 THEN 'unknown'
+                    WHEN days < 1 THEN 'under_day'
+                    WHEN days < 7 THEN 'day_to_week'
+                    WHEN days < 30 THEN 'week_to_month'
+                    ELSE 'at_least_30_days' END AS age_bucket,
+               count(*) AS total
+        FROM ages GROUP BY status, kind, pending_step, age_bucket ORDER BY status, kind, pending_step, age_bucket
+    """
+    try:
+        with closing(sqlite3.connect(path.absolute().as_uri() + "?mode=ro", uri=True, timeout=1)) as db:
+            db.row_factory = sqlite3.Row
+            db.execute("PRAGMA query_only=ON")
+            rows = db.execute(
+                sql,
+                (
+                    *smoke,
+                    STORE_OWNER_LEDGER_WORKFLOW_ID,
+                    STORE_QUOTE_CONDUCTOR_LEDGER_WORKFLOW_ID,
+                    *active,
+                    (now or datetime.now(UTC)).isoformat(),
+                ),
+            )
+            return {"ok": True, "groups": [dict(row) for row in rows]}
+    except (OSError, sqlite3.Error):
+        return {"ok": False, "warnings": ["workflow_summary_unavailable"]}
+
+
 def diagnose(
     *,
     integrations: bool = False,
     full: bool = False,
     check_external_links: bool = True,
     instruction_sources: bool = False,
+    workflow_summary: bool = False,
 ) -> dict[str, Any]:
+    if workflow_summary and not check_external_links:
+        return {"ok": False, "checks": {}, "warnings": ["workflow_summary_requires_host_scope"]}
     if instruction_sources and not check_external_links:
         return {
             "ok": False,
@@ -608,6 +672,10 @@ def diagnose(
     checks = {"documentation": documentation, "mcp": validate_manager_mcp_surface(schemas)}
     if instruction_sources:
         checks["instruction_sources"] = audit_instruction_sources()
+    if workflow_summary:
+        from .config import get_db_path
+
+        checks["workflows"] = workflow_summary_counts(get_db_path())
     if integrations:
         from .integration_audit import build_integration_audit
 

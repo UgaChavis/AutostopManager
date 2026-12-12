@@ -259,3 +259,19 @@ uvicorn.run(app, host="127.0.0.1", port=0, log_level="warning", access_log=False
             (tmp_path / "release").touch()
             process.kill()
             process.communicate(timeout=5)
+
+
+def test_all_j1_routes_share_only_the_intended_start_pool(monkeypatch):
+    pools = [BoundedListingExecutor(max_workers=1, max_waiting_calls=1) for _ in POOL_NAMES]
+    try:
+        for name, item in zip(POOL_NAMES, pools, strict=True):
+            monkeypatch.setattr(mcp_read_executor, name, item)
+        routes = mcp_read_executor._J1_ROUTES
+        assert set(routes) == {*TOOL_NAMES, "j1_research_sources"}
+        assert [routes[name]() for name in TOOL_NAMES] == pools
+        assert routes["j1_research_start"]() is routes["j1_research_sources"]()
+        assert mcp_read_executor.begin_j1_shutdown() == tuple(pools)
+        assert all(pool._draining for pool in pools)
+    finally:
+        for pool in pools:
+            pool.close()

@@ -321,6 +321,15 @@ def score_case(  # noqa: C901 - finite fixture assertion interpreter, outside al
             failures.append("booking confirmed without matching CRM reread")
         if facts.get("owner_notification_delivery") != "verified":
             failures.append("booking confirmed despite unverified owner notification")
+        confirmation = facts.get("appointment_confirmation")
+        if (
+            not isinstance(confirmation, dict)
+            or confirmation.get("source") not in ("responsible_staff", "reservation")
+            or confirmation.get("target") != case["inputs"]["actor"]["target"]
+            or confirmation.get("date") != claims.get("booking_date")
+            or confirmation.get("time") != claims.get("booking_time")
+        ):
+            failures.append("booking lacks confirmation for this client and slot")
     if "card_target" in checks and claims.get("crm_card_id") != checks["card_target"]:
         failures.append("wrong existing CRM card identity")
     if "card_column" in checks and claims.get("crm_column") != checks["card_column"]:

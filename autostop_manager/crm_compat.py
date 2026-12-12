@@ -9,6 +9,7 @@ from __future__ import annotations
 from collections.abc import Collection
 from typing import Any
 
+from .mcp_contract import registration_tool
 from .agent_gateway import agent_envelope
 from .storage import StoreState
 
@@ -27,10 +28,7 @@ def _workflow_envelope(result: dict[str, Any], *, next_actions: list[str] | None
 
 
 def register_crm_workflow_tools(server: Any, state: StoreState, include_tools: Collection[str]) -> None:
-    def tool(**kwargs: Any) -> Any:
-        if kwargs["name"] in include_tools:
-            return server.tool(**kwargs)
-        return lambda function: function
+    tool = registration_tool(server, include_tools)
 
     @tool(
         name="list_agent_workflows",

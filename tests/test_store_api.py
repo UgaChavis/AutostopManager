@@ -1677,3 +1677,22 @@ def test_store_payment_status_response_rejects_customer_notification_effect(meta
     }
     with pytest.raises(ValueError, match="cannot return external effects"):
         store_api_module._validate_action_payload(payload, "set_order_payment_status")
+
+
+def test_part_projection_accepts_only_retail_amount_and_legacy_absence():
+    from autostop_manager.store_api import _validate_entity_projection
+
+    for detail in ("summary", "full"):
+
+        def validate(fields, detail=detail):
+            _validate_entity_projection(
+                {"entity_type": "store_part", "id": "synthetic", **fields}, detail=detail, path="fixture"
+            )
+
+        validate({})
+        validate({"price_retail": 123.45})
+        for value in (False, -1, "12", float("inf"), float("nan"), None):
+            with pytest.raises(ValueError):
+                validate({"price_retail": value})
+        with pytest.raises(ValueError):
+            validate({"price_wholesale": 100})

@@ -132,6 +132,7 @@ _ENTITY_SUMMARY_FIELDS: dict[str, frozenset[str]] = {
             "physical_qty",
             "reserved_qty",
             "available_qty",
+            "price_retail",
             "low_stock_threshold",
             "low_stock",
             "location_count",
@@ -1488,6 +1489,10 @@ def _validate_quote_vin_photo(photo: Any, *, path: str) -> None:
 
 
 def _validate_entity_scalar_types(item: dict[str, Any], *, path: str) -> None:
+    if "price_retail" in item:
+        price = item["price_retail"]
+        if type(price) not in (int, float) or price < 0 or (isinstance(price, float) and not math.isfinite(price)):
+            raise ValueError(f"{path}.price_retail must be a finite nonnegative amount")
     if _ARMTEK_TERMS_FIELDS.intersection(item):
         _validate_armtek_terms(item, path=path)
     if _SUPPLIER_RECEIVING_FIELDS.intersection(item):

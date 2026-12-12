@@ -2038,3 +2038,29 @@ def test_owner_intent_unicode_is_ascii_safe_and_not_echoed(monkeypatch):
     assert header.startswith("utf8-b64:")
     assert header.isascii()
     assert "Обновить" not in json.dumps(result, ensure_ascii=False)
+
+
+def test_refresh_always_contacts_store_and_accepts_only_bound_not_modified(monkeypatch):
+    import hashlib
+
+    common = {f"/api/v1/items/{i}": {"get": {"operationId": f"item_{i}"}} for i in range(99)}
+    schema = {"paths": {**common, "/api/v1/parts": {"get": {"operationId": "get_parts"}}}}
+    raw = json.dumps(schema).encode()
+    tag = f'"{hashlib.sha256(raw).hexdigest()}"'
+    responses = [
+        _Response(raw, headers={"ETag": tag}),
+        _Response(b"", status=304, headers={"ETag": tag}),
+        _Response(b"", status=304, headers={"ETag": '"other"'}),
+        _Response({"paths": {**common, "/api/v1/parts": {"get": {"operationId": "changed"}}}}),
+        _Response(b"", status=304, headers={"ETag": tag}),
+    ]
+    opener = _Opener(responses)
+    monkeypatch.setattr(store_owner_api, "_open_response", opener.open)
+    client = StoreOwnerApiClient(agent_api_url="http://127.0.0.1:8010/internal/agent/v1", owner_token="synthetic")
+    expected = {f"item_{i}" for i in range(99)}
+    assert set(client._load_capabilities()) == expected | {"get_parts"}
+    assert set(client._load_capabilities(force=True)) == expected | {"get_parts"}
+    assert client._load_capabilities(force=True)["ok"] is False
+    assert set(client._load_capabilities(force=True)) == expected | {"changed"}
+    assert client._load_capabilities(force=True)["ok"] is False
+    assert [request.get_header("If-none-match") for request, _ in opener.requests] == [None, tag, tag, tag, None]

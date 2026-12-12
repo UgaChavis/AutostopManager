@@ -138,6 +138,7 @@ def test_parts_store_card_create_list_append_and_other_column_is_rejected():
 
 @pytest.fixture
 def loopback_gateway(monkeypatch):
+    crm_parts_store._read_schemas.cache_clear()
     calls: list[tuple[str, dict[str, Any]]] = []
     raw_replies: list[SimpleNamespace | CallToolResult | Exception] = []
     sessions: list[object] = []
@@ -765,3 +766,52 @@ def test_parts_store_append_requires_readback_of_the_requested_id():
     assert result["ok"] is False
     assert result["error"] == "crm_append_unverified"
     assert result["outcome_uncertain"] is True
+
+
+def test_loopback_caches_only_read_schema_and_rediscover_on_bound_mismatch(loopback_gateway, monkeypatch):
+    transport, calls, replies, _ = loopback_gateway
+    ok = SimpleNamespace(isError=False, structuredContent={"ok": True, "data": {}})
+    replies.extend([ok, ok])
+    for i in (1, 2):
+        assert transport.invoke("get_card", {"card_id": str(i)})["ok"]
+    assert [name for name, _ in calls] == ["get_raw_capability_schema", "call_raw_capability", "call_raw_capability"]
+    replies.extend(
+        [
+            SimpleNamespace(
+                isError=True,
+                structuredContent={
+                    "ok": False,
+                    "status": "blocked",
+                    "summary": {"name": "get_card", "current_schema_hash": "b" * 16},
+                    "warnings": ["schema_hash_mismatch_rediscover_capability"],
+                },
+            ),
+            ok,
+        ]
+    )
+
+    async def new_schema(session, name):
+        assert name == "get_card"
+        return "b" * 16
+
+    monkeypatch.setattr(crm_parts_store, "_capability_schema_hash", new_schema)
+    assert transport.invoke("get_card", {"card_id": "3"})["ok"]
+    assert [args["schema_hash"] for name, args in calls[-2:]] == ["a" * 16, "b" * 16]
+    assert "card_id" not in repr(transport._schemas)
+    other = crm_parts_store.LoopbackCrmPartsStoreTransport(
+        CrmMcpConnectionConfig(configured=True, url="http://127.0.0.1:8001/mcp", bearer_token="another")
+    )
+    assert not other._schemas
+
+
+def test_loopback_refreshes_expired_reads_and_never_caches_writes(loopback_gateway, monkeypatch):
+    transport, calls, replies, _ = loopback_gateway
+    replies.extend([SimpleNamespace(isError=False, structuredContent={"ok": True, "data": {}})] * 4)
+    for now in [0, 61]:
+        monkeypatch.setattr(crm_parts_store, "monotonic", lambda now=now: now)
+        assert transport.invoke("get_card", {"card_id": "1"})["ok"]
+        assert transport.invoke("update_card", {"card_id": "1"}, idempotency_key=str(now))["ok"]
+    assert [args["name"] for name, args in calls if name == "get_raw_capability_schema"] == [
+        "get_card",
+        "update_card",
+    ] * 2

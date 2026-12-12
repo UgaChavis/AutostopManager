@@ -25,7 +25,7 @@ from .automotive_contracts import (
 from .parts_intent import (
     _ITEM_QUANTITY,
     _QUANTITY_LABEL,
-    _position_context_issues,
+    _ITEM_SEPARATOR,
     _split_part_conjunctions,
     normalize_part_intent,
 )
@@ -91,6 +91,9 @@ def _quantity_only_clause(raw: str) -> bool:
 def _split_request(text: str) -> list[str]:
     rows = []
     for hard_section in re.split(r"[;\n]+", text):
+        if not _ITEM_SEPARATOR.search(hard_section):
+            rows.append(hard_section)
+            continue
         profile = normalize_part_intent(hard_section)
         sections = (
             _split_part_conjunctions(hard_section) if profile.get("intent_id") == "multiple_parts" else [hard_section]
@@ -147,7 +150,7 @@ def _request_item(row: str | dict[str, Any], index: int) -> dict[str, Any]:
     intent = normalize_part_intent(
         raw, axle=supplied.get("axle"), side=supplied.get("side"), position=supplied.get("position")
     )
-    inferred_quantity, inferred_unit = _quantity(raw)
+    inferred_quantity, inferred_unit = (None, None) if "quantity" in supplied and "unit" in supplied else _quantity(raw)
     quantity = finite_number(supplied["quantity"]) if "quantity" in supplied else inferred_quantity
     unit = supplied.get("unit", inferred_unit)
     number = supplied.get("part_number")
@@ -155,11 +158,7 @@ def _request_item(row: str | dict[str, Any], index: int) -> dict[str, Any]:
     if intent.get("intent_id") in {"unknown", "multiple_parts"}:
         missing.append("part_intent")
     else:
-        missing.extend(
-            _position_context_issues(
-                raw, supplied.get("axle"), supplied.get("side"), supplied.get("position"), intent.get("positions", ())
-            )
-        )
+        missing.extend(intent.get("position_conflicts", ()))
     return {
         "item_id": str(supplied.get("item_id") or "part-" + content_digest({"index": index, "raw": raw})[:16]),
         "raw": raw,

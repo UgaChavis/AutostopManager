@@ -225,6 +225,7 @@ class StoreOwnerApiClient:
         self._cached_at = 0.0
         self._capabilities: dict[str, OwnerCapability] = {}
         self._loaded_from_openapi = False
+        self._openapi_etag = ""
 
     def list_capabilities(
         self,
@@ -539,20 +540,26 @@ class StoreOwnerApiClient:
         with self._cache_lock:
             if not force and self._capabilities and now - self._cached_at < self.openapi_cache_seconds:
                 return dict(self._capabilities)
+            cached = self._capabilities
+            validator = self._openapi_etag if cached else ""
         try:
-            payload = self._read_openapi()
-            capabilities = _parse_capabilities(payload)
+            payload, etag = self._read_openapi(validator)
+            capabilities = cached if payload is None else _parse_capabilities(payload)
         except _OwnerPreDispatchError as exc:
             return _error(exc.code, request_dispatched=False, outcome_uncertain=False)
         except (OSError, HTTPException, TypeError, UnicodeError, ValueError):
             return _error("store_owner_openapi_unavailable")
         with self._cache_lock:
-            self._capabilities = capabilities
-            self._cached_at = now
-            self._loaded_from_openapi = True
+            # Bind each response to its original snapshot. A slow refresh must
+            # never overwrite a newer response from a concurrent request.
+            if self._cached_at <= now:
+                self._capabilities = capabilities
+                self._openapi_etag = etag
+                self._cached_at = now
+                self._loaded_from_openapi = True
         return dict(capabilities)
 
-    def _read_openapi(self) -> dict[str, Any]:
+    def _read_openapi(self, validator: str = "") -> tuple[dict[str, Any] | None, str]:
         request = Request(
             f"{self.origin}/openapi.json",
             headers={
@@ -562,8 +569,14 @@ class StoreOwnerApiClient:
             },
             method="GET",
         )
+        if validator:
+            request.add_header("If-None-Match", validator)
         with _open_response(request, timeout=self.timeout, maximum=MAX_OPENAPI_BYTES) as response:
-            if not 200 <= int(getattr(response, "status", 200)) < 300:
+            status = int(getattr(response, "status", 200))
+            etag = str(response.headers.get("ETag") or "")
+            if status == 304 and validator and etag == validator:
+                return None, validator
+            if status != 200:
                 raise ValueError("openapi_http_rejected")
             raw = response.read(MAX_OPENAPI_BYTES + 1)
         if len(raw) > MAX_OPENAPI_BYTES:
@@ -571,7 +584,8 @@ class StoreOwnerApiClient:
         payload = json.loads(raw.decode("utf-8"))
         if not isinstance(payload, dict):
             raise ValueError("openapi_response_invalid")
-        return payload
+        expected = f'"{hashlib.sha256(raw).hexdigest()}"'
+        return payload, expected if etag == expected else ""
 
     def _read_write_revision(
         self,

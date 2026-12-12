@@ -198,3 +198,31 @@ def test_search_keeps_measured_counts_without_copying_unknown_execution_fields()
     assert result["execution"]["provider_network_attempt_count"] == 1
     assert result["providers"][0]["network_request_count"] == 0
     assert "private_error" not in result["execution"]
+
+
+@pytest.mark.parametrize(
+    ("excerpt", "human"),
+    [("Brake disc, 280 mm.", False), ("Please verify you are human. " * 2, True)],
+)
+def test_short_and_restricted_html_keep_their_origin_and_access_flags(monkeypatch, excerpt, human):
+    url = "https://example.org/synthetic"
+    calls = []
+
+    def invoke(capability, arguments):
+        calls.append((capability, arguments))
+        return {
+            "ok": True,
+            "excerpt": excerpt,
+            "content_type": "text/html",
+            "status_code": 200,
+            "acquisition_method": "live_http",
+            "extraction_method": "html_text",
+            "requires_human": human,
+        }
+
+    monkeypatch.setattr(j1_fetch, "fetch_document", lambda *_args, **_kwargs: pytest.fail("unexpected second request"))
+    page = CapabilityWebResearchGatewayAdapter(invoke).fetch_page_excerpt(url=url, max_chars=80)
+    assert calls == [("fetch_page_excerpt", {"url": url, "max_chars": 80})]
+    assert page["ok"] and page["excerpt"] == excerpt.strip()
+    assert page["status_code"] == 200 and page["acquisition_method"] == "live_http"
+    assert page["requires_human"] is human

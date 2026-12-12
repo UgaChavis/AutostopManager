@@ -7,7 +7,7 @@ import json
 import logging
 import math
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Collection, Mapping
 from datetime import UTC, datetime
 from functools import wraps
 from itertools import chain
@@ -21,15 +21,7 @@ from .mcp_drom_executor import DROM_BLOCKING_TOOLS, offload_drom
 from .mcp_read_executor import (
     BLOCKING_CONTROL_TOOLS,
     BLOCKING_CRM_CARD_TOOLS,
-    BLOCKING_J1_ADD_QUERIES_TOOLS,
-    BLOCKING_J1_CANCEL_TOOLS,
-    BLOCKING_J1_DOCUMENT_TOOLS,
-    BLOCKING_J1_RECORD_FACTS_TOOLS,
-    BLOCKING_J1_REPORT_TOOLS,
-    BLOCKING_J1_RESULTS_TOOLS,
-    BLOCKING_J1_START_TOOLS,
-    BLOCKING_J1_STATUS_TOOLS,
-    BLOCKING_J1_VIN_START_TOOLS,
+    BLOCKING_J1_TOOLS,
     BLOCKING_READ_TOOLS,
     BLOCKING_WEB_TOOLS,
     offload_crm_cards,
@@ -121,8 +113,51 @@ def _operation_kind(tool_name: str, args: tuple[Any, ...], kwargs: Mapping[str, 
     return tool_name
 
 
-def _result_code(payload: Mapping[str, Any], meta: Mapping[str, Any], outcome: str) -> str | None:
+# J1 can return sensitive validation details. Record only a class, and only
+# for an exact protocol code from the error object of a known J1 operation.
+_J1_ERROR_CLASSES = {
+    "j1_validation": frozenset(
+        {
+            "automotive_context_invalid",
+            "automotive_context_invalid_or_sensitive",
+            "automotive_context_incomplete",
+            "identifier_invalid",
+            "idempotency_key_invalid",
+            "job_id_invalid",
+            "max_pages_invalid",
+            "objective_invalid_or_sensitive",
+            "pagination_invalid",
+            "queries_invalid_or_sensitive",
+            "queries_or_automotive_context_invalid",
+            "queries_or_objective_invalid",
+            "query_invalid_or_sensitive",
+            "query_mode_invalid",
+            "source_target_invalid",
+            "source_urls_invalid_or_sensitive",
+        }
+    ),
+    "j1_limit": frozenset({"j1_busy", "query_limit_reached", "source_limit_reached"}),
+    "j1_no_data": frozenset({"document_not_found", "job_expired", "job_not_found"}),
+    "j1_conflict": frozenset({"idempotency_conflict", "job_not_extendable", "job_not_sources_only"}),
+    "j1_unavailable": frozenset({"j1_store_unavailable", "document_page_unavailable"}),
+}
+
+
+def _j1_error_class(tool_name: str, error: Mapping[str, Any]) -> str:
+    code = error.get("code")
+    if type(code) is str:
+        if code == f"{tool_name.replace('j1_research_', 'j1_')}_executor_unavailable":
+            return "j1_limit" if error.get("reason") == "busy" else "j1_unavailable"
+        for category, codes in _J1_ERROR_CLASSES.items():
+            if code in codes:
+                return category
+    return "other_error"
+
+
+def _result_code(tool_name: str, payload: Mapping[str, Any], meta: Mapping[str, Any], outcome: str) -> str | None:
     error = payload.get("error")
+    if tool_name in BLOCKING_J1_TOOLS and outcome == "error":
+        return _j1_error_class(tool_name, error) if isinstance(error, Mapping) else "other_error"
     summary = payload.get("summary")
     warnings = payload.get("warnings")
     candidates = (
@@ -185,7 +220,7 @@ def _finish(
                 **trace,
                 "operation_kind": operation_kind,
                 "queue_wait_ms": queue_wait_ms,
-                "result_code": _result_code(payload, meta, outcome),
+                "result_code": _result_code(tool_name, payload, meta, outcome),
             },
             separators=(",", ":"),
         )
@@ -289,11 +324,13 @@ def traced_tool(function: Callable[..., Any], tool_name: str) -> Callable[..., A
     return wrapped
 
 
-def instrument_manager_tools(server: Any) -> None:
+def instrument_manager_tools(server: Any, include_tools: Collection[str] | None = None) -> None:
     manager = getattr(server, "_tool_manager", None)
     registry = getattr(manager, "_tools", None)
     if isinstance(registry, Mapping):
         for name, tool in registry.items():
+            if include_tools is not None and name not in include_tools:
+                continue
             function = tool.fn
             if name in STORE_BLOCKING_TOOLS and not tool.is_async:
                 function = offload_store(function, str(name), workers=getattr(server, "store_workers", None))
@@ -305,22 +342,9 @@ def instrument_manager_tools(server: Any) -> None:
                 function = offload_drom(function, str(name))
                 tool.is_async = True
             elif (
-                name
-                in BLOCKING_J1_VIN_START_TOOLS
-                | BLOCKING_J1_START_TOOLS
-                | BLOCKING_J1_RECORD_FACTS_TOOLS
-                | BLOCKING_J1_ADD_QUERIES_TOOLS
-                | BLOCKING_J1_CANCEL_TOOLS
-                | BLOCKING_J1_STATUS_TOOLS
-                | BLOCKING_J1_REPORT_TOOLS
-                | BLOCKING_J1_RESULTS_TOOLS
-                | BLOCKING_J1_DOCUMENT_TOOLS
+                name in BLOCKING_READ_TOOLS | BLOCKING_WEB_TOOLS | BLOCKING_CONTROL_TOOLS | BLOCKING_J1_TOOLS
                 and not tool.is_async
             ):
-                # Stateful J1 callbacks keep effectful hints and independent pools.
-                function = offload_read(function, str(name))
-                tool.is_async = True
-            elif name in BLOCKING_READ_TOOLS | BLOCKING_WEB_TOOLS | BLOCKING_CONTROL_TOOLS and not tool.is_async:
                 function = offload_read(function, str(name))
                 # FastMCP chooses await vs direct invocation using this stored flag.
                 # Keep its validated argument model, parameters and context metadata.
@@ -328,4 +352,6 @@ def instrument_manager_tools(server: Any) -> None:
             tool.fn = traced_tool(function, str(name))
     elif isinstance(getattr(server, "tools", None), dict):
         for name, function in server.tools.items():
+            if include_tools is not None and name not in include_tools:
+                continue
             server.tools[name] = traced_tool(function, str(name))

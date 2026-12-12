@@ -23,6 +23,8 @@ def server_budget(request: dict[str, Any]) -> float:
     if operation == "release_activate":
         return 6.0
     pages = request.get("history_pages", 1)
+    if operation == "read" and request.get("job_id") and request.get("history_receipt") and type(pages) is int:
+        return 20.0 * max(1, min(pages, 60))
     if request.get("job_id") and operation in {"send", "send_photo", "send_document", "job_handoff"}:
         if type(pages) is not int or pages < 1:
             pages = 1

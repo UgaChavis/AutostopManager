@@ -179,6 +179,15 @@ class AutomationControlService:
                     "name": live["name"],
                     "control_mode": live["control_mode"],
                     "locked": live["locked"],
+                    "supported": True,
+                    "installed": (
+                        state.get("load_state") != "not-found"
+                        if state.get("load_state") in {"loaded", "masked", "not-found"}
+                        else None
+                    ),
+                    "desired_state_source": (
+                        "control" if saved.get("revision", 0) > 1 else "adopted" if saved else "systemd"
+                    ),
                     "desired_state": desired_state,
                     "actual_state": actual_state,
                     **({"sub_state": sub_state} if sub_state else {}),
@@ -617,6 +626,7 @@ class AutomationControlServer:
         self.allowed_uids = frozenset(self.peer_roles) or get_automation_control_allowed_uids()
         self.socket_gid = get_automation_control_gid() if socket_gid is None else socket_gid
         self.server: asyncio.AbstractServer | None = None
+        self.scheduler_changed = asyncio.Event()
 
     async def serve_connection(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         try:
@@ -659,6 +669,8 @@ class AutomationControlServer:
             if actor_kind not in self.peer_roles.get(uid, frozenset()):
                 raise AutomationError("automation_peer_role_not_allowed")
             data = await asyncio.to_thread(self.service.handle, request)
+            if request.get("operation") in WRITE_OPERATIONS:
+                self.scheduler_changed.set()
             response = _response(request_id, data=data)
         except (AutomationError, TimeoutError, ValueError, OSError) as exc:
             error = exc if isinstance(exc, AutomationError) else AutomationError("automation_request_failed")

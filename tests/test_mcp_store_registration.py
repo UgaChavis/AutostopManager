@@ -160,10 +160,10 @@ def test_original_store_registrations_become_async_without_changing_sdk_contract
     instrument = mcp_tools.instrument_manager_tools
     captured = {}
 
-    def observe(server):
+    def observe(server, include_tools=None):
         for name, tool in server._tool_manager._tools.items():
             captured[name] = (tool.parameters, deepcopy(tool.parameters), tool.fn_metadata, tool.annotations)
-        instrument(server)
+        instrument(server, include_tools)
 
     monkeypatch.setattr(mcp_tools, "instrument_manager_tools", observe)
     names = mcp_store_executor.STORE_BLOCKING_TOOLS

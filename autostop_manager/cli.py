@@ -50,6 +50,7 @@ def build_parser() -> argparse.ArgumentParser:
     doctor = sub.add_parser("doctor", help="Local checks; live integrations require an explicit flag")
     doctor.add_argument("--integrations", action="store_true")
     doctor.add_argument("--full", action="store_true")
+    doctor.add_argument("--workflow-summary", action="store_true", help="Read local workflow counts without changes")
     doctor_scope = doctor.add_mutually_exclusive_group()
     doctor_scope.add_argument(
         "--project-only", action="store_true", help="Validate project links; skip host Codex file availability"
@@ -109,6 +110,8 @@ def main(argv: list[str] | None = None) -> int:
         options = {"check_external_links": False} if args.project_only else {}
         if args.instruction_sources:
             options["instruction_sources"] = True
+        if args.workflow_summary:
+            options["workflow_summary"] = True
         result = diagnose(integrations=args.integrations, full=args.full, **options)
     elif args.command == "mcp-probe":
         result = probe_manager_mcp(

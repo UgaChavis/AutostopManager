@@ -183,13 +183,16 @@ _STORE_QUOTE_CONDUCTOR_HASH_KEYS = frozenset(
     }
 )
 _STORE_QUOTE_CONDUCTOR_COUNT_KEYS = frozenset({"offers", "entries", "coverage"})
-_STORE_QUOTE_CONDUCTOR_PHASES = frozenset(
+STORE_QUOTE_CONDUCTOR_PHASES = frozenset(
     {
         "new",
         "evidence_ready",
         "draft_saved",
         "published",
-        "waiting_payment",
+        "waiting_payment",  # Legacy checkpoints only.
+        "order_created",
+        "order_under_review",
+        "decline_published",
         "revision_needed",
         "handoff",
         "declined",
@@ -809,7 +812,7 @@ def _store_quote_conductor_checkpoint_forbidden(  # noqa: C901
     if checkpoint.get("operation") != STORE_QUOTE_CONDUCTOR_LEDGER_OPERATION:
         forbidden.append("operation")
     phase = str(checkpoint.get("phase") or "").strip()
-    if phase not in _STORE_QUOTE_CONDUCTOR_PHASES:
+    if phase not in STORE_QUOTE_CONDUCTOR_PHASES:
         forbidden.append("phase")
     if not _store_quote_conductor_hash(checkpoint.get("expected_revision_sha256")):
         forbidden.append("expected_revision_sha256")
@@ -841,7 +844,7 @@ def _store_quote_conductor_checkpoint_forbidden(  # noqa: C901
         else:
             if verification.get("route_version") != "store_quote_conductor_v1":
                 forbidden.append("verification.route_version")
-            if str(verification.get("outcome") or "") not in _STORE_QUOTE_CONDUCTOR_PHASES:
+            if str(verification.get("outcome") or "") not in STORE_QUOTE_CONDUCTOR_PHASES:
                 forbidden.append("verification.outcome")
             if not _store_quote_conductor_code(verification.get("failure_class")):
                 forbidden.append("verification.failure_class")
@@ -2370,7 +2373,7 @@ class StoreState:
             )
             legacy = (
                 normalized_status == "external_wait"
-                or phase not in _STORE_QUOTE_CONDUCTOR_PHASES
+                or phase not in STORE_QUOTE_CONDUCTOR_PHASES
                 or legacy_checkpoint
                 or external_steps > 0
             )

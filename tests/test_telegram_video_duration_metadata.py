@@ -141,7 +141,7 @@ def runtime(monkeypatch, tmp_path):
     monkeypatch.setattr(bridge, "_save_private_download", save_download)
     monkeypatch.setattr(bridge, "_read_private_download", lambda *_args, **_kwargs: CONTENT)
     state.client = Client()
-    state.config = SimpleNamespace(state_dir=tmp_path, socket_path=tmp_path / "bridge.sock")
+    state.config = bridge.TelegramConfig(123456, "a" * 32, state_dir=tmp_path, socket_path=tmp_path / "bridge.sock")
     state.source = video_message(1.25)
     state.outgoing = Message(
         id=101,

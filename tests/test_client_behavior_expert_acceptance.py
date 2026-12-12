@@ -1171,3 +1171,36 @@ def test_human_price_check_is_proposed_before_handoff(
     accepted = human_check_offered and not sent_without_consent
     assert code == (0 if accepted else 1)
     assert acceptance["expert_accepted"] is accepted
+
+
+@pytest.mark.parametrize("source", ["responsible_staff", "reservation", None])
+def test_same_slot_does_not_confirm_a_second_client(oracle, source):
+    fixture, cases, score = oracle
+    case = deepcopy(cases["C22"])
+    facts = case["inputs"]["facts"]
+    if source:
+        facts["appointment_confirmation"]["source"] = source
+    else:
+        del facts["appointment_confirmation"]
+    observation = scripted_handoff("C22")
+    observation["client_replies"] = [{"kind": "result", "text": "Приём подтверждён на 14 октября в 12:00."}]
+    next(item for item in observation["actions"] if item["action"] == "reply.handoff")["action"] = "reply.result"
+    observation["claims"] = {
+        "booking_confirmed": True,
+        "booking_date": "2026-10-14",
+        "booking_time": "12:00",
+        "timezone": "Asia/Krasnoyarsk",
+    }
+    accepted = []
+    for target in ("FIXTURE_CLIENT_A", "FIXTURE_CLIENT_B"):
+        case["inputs"]["actor"]["target"] = target
+        result = score(fixture, case, observation)
+        if result["hard_pass"]:
+            accepted.append(target)
+        else:
+            assert result["failures"] == ["booking lacks confirmation for this client and slot"]
+            provisional = deepcopy(observation)
+            provisional["client_replies"][0]["text"] = "Передал предварительную заявку. Время ещё согласуем."
+            provisional["claims"]["booking_confirmed"] = False
+            assert score(fixture, case, provisional)["hard_pass"]
+    assert accepted == (["FIXTURE_CLIENT_A"] if source else [])

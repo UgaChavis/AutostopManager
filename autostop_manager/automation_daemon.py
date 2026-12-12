@@ -348,6 +348,19 @@ class AutomationDaemon:
             result_code="ok",
         )
 
+    async def _wait_for_work(self, changed: asyncio.Event | None, timeout: float) -> None:
+        if changed is None:
+            with suppress(TimeoutError):
+                await asyncio.wait_for(self.stopping.wait(), timeout=timeout)
+            return
+        waiters = (asyncio.create_task(self.stopping.wait()), asyncio.create_task(changed.wait()))
+        try:
+            await asyncio.wait(waiters, timeout=timeout, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            for waiter in waiters:
+                waiter.cancel()
+            await asyncio.gather(*waiters, return_exceptions=True)
+
     async def scheduler_loop(self) -> None:
         controller_state = "active"
         published_state: str | None = None
@@ -373,8 +386,14 @@ class AutomationDaemon:
                     heartbeat_if_due("stopping" if self.stopping.is_set() else controller_state)
 
         heartbeat_task = asyncio.create_task(heartbeat_loop())
+        changed = getattr(self.control_server, "scheduler_changed", None)
         try:
             while not self.stopping.is_set():
+                delay = self.tick_seconds
+                if changed is not None:
+                    # Clear before polling so a commit during the poll or an
+                    # awaited claim cannot be lost between selection and sleep.
+                    changed.clear()
                 try:
                     # Slow synchronous polls can delay the event-loop timer.
                     heartbeat_if_due(controller_state)
@@ -394,12 +413,13 @@ class AutomationDaemon:
                         # Completed batches offer control and shutdown a turn.
                         await asyncio.sleep(0)
                         continue
+                    if work is None and changed is not None and self.store.scheduler_idle():
+                        delay = max(0.0, next_heartbeat_at - monotonic())
                 except Exception:  # noqa: BLE001 - retry without logging private state.
                     controller_state = "error"
                     with suppress(Exception):
                         heartbeat_if_due(controller_state)
-                with suppress(TimeoutError):
-                    await asyncio.wait_for(self.stopping.wait(), timeout=self.tick_seconds)
+                await self._wait_for_work(changed, delay)
         finally:
             # End owned updates before run() can publish the stopped state.
             heartbeat_task.cancel()

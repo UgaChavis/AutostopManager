@@ -7,6 +7,7 @@ import hmac
 import json
 import os
 import sqlite3
+from pathlib import Path
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
@@ -852,8 +853,16 @@ def test_raw_markdown_text_keeps_verified_job_receipt(tmp_path):
 
 
 @pytest.mark.parametrize("operation", ["send_photo", "send_document"])
-def test_raw_markdown_caption_keeps_verified_job_media_receipt(tmp_path, monkeypatch, operation):
+@pytest.mark.parametrize("isolated", [True, False])
+def test_raw_markdown_caption_keeps_verified_job_media_receipt(tmp_path, monkeypatch, operation, isolated):
+    from dataclasses import replace
+
     config, monitor = _runtime(tmp_path)
+    if isolated:
+        config = replace(config, client_uid=10001)
+        store_id = monitor.inbox.import_transport_receipts({})
+        bridge._save_idempotency(config.state_dir / "idempotency.json", ["transport_receipts_v1", store_id])
+        config = bridge._select_receipts(config, monitor.inbox)
     source = _message(100)
     monitor.record(source)
     job = _job(monitor)
@@ -873,6 +882,15 @@ def test_raw_markdown_caption_keeps_verified_job_media_receipt(tmp_path, monkeyp
         "kind": "result",
         "reply_to_message_id": 100,
     }
+    if isolated:
+        bridge._authorize_client_request(request, monitor)
+        with pytest.raises(bridge.BridgeError, match="path_invalid"):
+            asyncio.run(bridge._handle_operation(client, config, request, inbound_monitor=monitor))
+        field = operation.removeprefix("send_")
+        shared = Path(request[field])
+        scoped = shared.parent / job["job_id"]
+        scoped.mkdir(mode=0o700)
+        request[field] = str(shared.rename(scoped / shared.name))
     dry = asyncio.run(bridge._handle_operation(client, config, request, inbound_monitor=monitor))
     sent = asyncio.run(
         bridge._handle_operation(
@@ -3214,3 +3232,133 @@ def test_unexpected_capture_failure_with_broken_locator_is_still_visible(tmp_pat
     assert monitor.inbox.health()["intake"]["error_code"] == "inbound_capture_failed"
     assert "provider attribute" not in capsys.readouterr().err
     monitor.inbox.close()
+
+
+def test_separate_client_uid_can_only_use_its_live_job(tmp_path, monkeypatch):
+    from dataclasses import replace
+
+    config, monitor = _runtime(tmp_path)
+    config = replace(config, account="work", client_uid=10001)
+    monitor.record(_message(100))
+    job = _job(monitor)
+    binding = {"job_id": job["job_id"], "lease": job["lease"]}
+    request = {"operation": "job_read", **binding}
+
+    async def call(payload, *, uid=10001):
+        monkeypatch.setattr(bridge, "_caller_uid", lambda _writer: uid)
+        reader, writer = await asyncio.open_unix_connection(str(config.socket_path))
+        writer.write(json.dumps(payload).encode() + b"\n")
+        await writer.drain()
+        response = json.loads(await reader.readline())
+        writer.close()
+        await writer.wait_closed()
+        return response
+
+    async def scenario():
+        server = await asyncio.start_unix_server(
+            lambda reader, writer: bridge._serve_client(object(), config, reader, writer, inbound_monitor=monitor),
+            path=str(config.socket_path),
+        )
+        async with server:
+            assert (await call(request))["job"]["job_id"] == job["job_id"]
+            denied = {"ok": False, "error": "job_control_permission_denied"}
+            assert await call(request, uid=10002) == denied
+            assert await call(request | {"lease": ""}) == denied
+            assert await call(request | {"job_id": "foreign"}) == denied
+            assert await call(request | {"operation": "send", "peer": "43"}) == denied
+            assert await call(request | {"operation": "send", "peer": "42", "work_direct": True}) == denied
+            assert await call(request | {"operation": "monitor_read", "event_id": "foreign"}) == denied
+            for name in (
+                "job_claim",
+                "job_active",
+                "job_client_control",
+                "job_resolve",
+                "job_status",
+                "release_activate",
+                "duty_set",
+                "search",
+                "notify_owner",
+                "dialogs",
+                "send_readback",
+            ):
+                assert await call(request | {"operation": name}) == denied
+            assert (await call({"operation": "job_read", "job_id": job["job_id"]}, uid=0))["ok"]
+            for name in ("read", "send", "send_document", "send_photo", "job_handoff", "job_result"):
+                bridge._authorize_client_request(request | {"operation": name, "peer": "42"}, monitor)
+
+    try:
+        asyncio.run(scenario())
+    finally:
+        monitor.inbox.close()
+
+
+@pytest.mark.parametrize("name", ["status", "monitor_status", "job_status", "duty_set", "release_activate"])
+def test_separate_profile_service_uid_only_reads_readiness(tmp_path, monkeypatch, name):
+    from dataclasses import replace
+
+    config, monitor = _runtime(tmp_path)
+    config = replace(config, account="work", client_uid=10001)
+    try:
+        monkeypatch.setattr(bridge.os, "geteuid", lambda: 10000)
+        for caller in (10000, 10001, 10002):
+            monkeypatch.setattr(bridge, "_caller_uid", lambda _writer, caller=caller: caller)
+            if name in {"status", "monitor_status"} and caller == 10000:
+                assert bridge._authorize_rpc(None, config, {"operation": name}, monitor) is None
+            else:
+                with pytest.raises(bridge.BridgeError, match="permission_denied"):
+                    bridge._authorize_rpc(None, config, {"operation": name}, monitor)
+    finally:
+        monitor.inbox.close()
+
+
+@pytest.mark.parametrize("operation", ["monitor_read", "monitor_context", "monitor_target"])
+@pytest.mark.parametrize("pause", ["before", "during"])
+def test_separate_profile_rechecks_monitor_lease_after_transport(tmp_path, monkeypatch, operation, pause):
+    from dataclasses import replace
+
+    config, monitor = _runtime(tmp_path)
+    config = replace(config, account="work", client_uid=10001)
+    message = _message(100)
+    monitor.record(message)
+    job = _job(monitor)
+    request = {"operation": operation, "job_id": job["job_id"], "lease": job["lease"], "event_id": job["event_ids"][0]}
+
+    class PausingClient(Client):
+        reads = 0
+
+        async def get_messages(self, *args, **kwargs):
+            self.reads += 1
+            if self.reads == 1 and pause == "during":
+                await asyncio.sleep(0)
+                monitor.inbox.set_execution_paused(paused=True, expected_revision=1)
+            return await super().get_messages(*args, **kwargs)
+
+    client = PausingClient([message])
+
+    async def call(uid):
+        monkeypatch.setattr(bridge, "_caller_uid", lambda _writer: uid)
+        reader, writer = await asyncio.open_unix_connection(str(config.socket_path))
+        writer.write(json.dumps(request).encode() + b"\n")
+        await writer.drain()
+        response = json.loads(await reader.readline())
+        writer.close()
+        await writer.wait_closed()
+        return response
+
+    async def scenario():
+        if pause == "before":
+            monitor.inbox.set_execution_paused(paused=True, expected_revision=1)
+        server = await asyncio.start_unix_server(
+            lambda reader, writer: bridge._serve_client(client, config, reader, writer, inbound_monitor=monitor),
+            path=str(config.socket_path),
+        )
+        async with server:
+            denied = await call(10001)
+            assert denied == {"ok": False, "error": "inbox_execution_paused"}
+            assert client.reads == int(pause == "during")
+            assert (await call(0))["ok"]
+
+    try:
+        asyncio.run(scenario())
+    finally:
+        monitor.inbox.close()

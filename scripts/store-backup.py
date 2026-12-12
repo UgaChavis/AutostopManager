@@ -209,6 +209,7 @@ def create_backup(root, lock_path):
     stage = None
     try:
         fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        helper_sha256 = digest(Path(__file__))
         identity = container_identity()
         records, paths = inventory(SOURCES)
         required = sum(x.get("bytes", 0) for x in records.values()) + 2 * 1024**3
@@ -249,8 +250,11 @@ def create_backup(root, lock_path):
             quiet_run(["docker", "exec", "-i", "autostop-db", "pg_restore", *flags], input_file=dump)
         if inventory(SOURCES)[0] != records or container_identity() != identity:
             raise RuntimeError("source_changed_during_backup")
+        if digest(Path(__file__)) != helper_sha256:
+            raise RuntimeError("helper_changed_during_backup")
         manifest = {
             "schema": SCHEMA,
+            "helper_sha256": helper_sha256,
             "complete": True,
             "created_at": datetime.now(UTC).isoformat(),
             "container_identity": identity,

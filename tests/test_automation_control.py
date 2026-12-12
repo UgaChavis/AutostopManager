@@ -1010,3 +1010,78 @@ def test_control_cli_returns_success_or_safe_failure(monkeypatch, capsys):
 
     assert automation_control.main(["status", "--payload", "[]"]) == 1
     assert json.loads(capsys.readouterr().out)["error"]["code"] == "automation_control_failed"
+
+
+def test_scheduler_idle_until_control_command_or_shutdown(tmp_path):
+    from autostop_manager.automation_daemon import AutomationDaemon
+
+    async def scenario():
+        socket_path = tmp_path / "socket" / "control.sock"
+        store = AutomationStore(tmp_path / "registry.sqlite3")
+        store.initialize()
+        assert store.scheduler_idle()
+        service = AutomationControlService(
+            store, timer_controller=SimpleNamespace(list_status=list), readiness_provider=lambda: {"ready": True}
+        )
+        server = AutomationControlServer(
+            service=service, socket_path=socket_path, allowed_uids=frozenset({os.getuid()})
+        )
+        daemon = AutomationDaemon(store=store, control_server=server)
+        observed = asyncio.Queue()
+        wait = daemon._wait_for_work
+
+        async def record(changed, timeout):
+            observed.put_nowait(timeout)
+            await wait(changed, timeout)
+
+        daemon._wait_for_work = record
+        await server.start()
+        task = asyncio.create_task(daemon.scheduler_loop())
+        try:
+            assert 1 < await asyncio.wait_for(observed.get(), 3) <= 10
+            client = AutomationControlClient(socket_path=socket_path)
+            reply = await asyncio.to_thread(
+                client.request, "create_from_template", {"template_id": "crm_digest_v1"}, "synthetic-create-1"
+            )
+            assert 1 < await asyncio.wait_for(observed.get(), 3) <= 10
+            assert store.scheduler_idle()
+            assert reply["ok"], reply
+            job = reply["data"]["job"]
+            await asyncio.to_thread(
+                client.request,
+                "set_enabled",
+                {"job_id": job["job_id"], "enabled": True},
+                "synthetic-enable-1",
+                job["revision"],
+            )
+            assert await asyncio.wait_for(observed.get(), 3) == 1
+            assert not store.scheduler_idle()
+        finally:
+            daemon.stopping.set()
+            await asyncio.wait_for(task, 3)
+            await server.close()
+
+    asyncio.run(scenario())
+
+
+def test_timer_policy_is_distinct_from_installation_and_owner_state(tmp_path):
+    controller = SimpleNamespace(
+        list_status=lambda: [
+            {
+                "timer_id": "synthetic",
+                "name": "Synthetic",
+                "control_mode": "read_only",
+                "locked": True,
+                "inspection_ok": False,
+                "state": {"actual_state": "inactive", "load_state": "not-found"},
+            }
+        ]
+    )
+    service = AutomationControlService(AutomationStore(tmp_path / "registry.sqlite3"), timer_controller=controller)
+    item = service._timer_statuses([])[0]
+    assert item["supported"] and not item["installed"]
+    assert item["desired_state_source"] == "systemd" and item["actual_state"] == "inactive"
+    for revision, expected in ((1, "adopted"), (2, "control")):
+        item = service._timer_statuses([{"timer_id": "synthetic", "desired_state": "on", "revision": revision}])[0]
+        assert item["desired_state_source"] == expected
+        assert item["desired_state"] == "on" and item["actual_state"] == "inactive"

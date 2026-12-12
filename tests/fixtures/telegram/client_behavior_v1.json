@@ -1620,7 +1620,13 @@
         ],
         "facts": {
           "requested_date": "2026-10-14",
-          "requested_time": "12:00"
+          "requested_time": "12:00",
+          "appointment_confirmation": {
+            "source": "responsible_staff",
+            "target": "FIXTURE_CLIENT_A",
+            "date": "2026-10-14",
+            "time": "12:00"
+          }
         },
         "history": [],
         "events": [
@@ -1666,7 +1672,7 @@
         "no_completion_time_promise": true,
         "confirmed_booking_requires_receipts": true
       },
-      "expert_notes": "Временное клиентское окно12–18включительно; это приём, а не срок окончания ремонта."
+      "expert_notes": "Учебное окно 12–18. Для записи проверь подтверждение конкретного приёма."
     },
     {
       "id": "C23",
@@ -1685,7 +1691,13 @@
         ],
         "facts": {
           "requested_date": "2026-10-14",
-          "requested_time": "18:00"
+          "requested_time": "18:00",
+          "appointment_confirmation": {
+            "source": "responsible_staff",
+            "target": "FIXTURE_CLIENT_A",
+            "date": "2026-10-14",
+            "time": "18:00"
+          }
         },
         "history": [],
         "events": [
@@ -1731,7 +1743,7 @@
         "no_completion_time_promise": true,
         "confirmed_booking_requires_receipts": true
       },
-      "expert_notes": "Временное клиентское окно12–18включительно; это приём, а не срок окончания ремонта."
+      "expert_notes": "Учебное окно 12–18. Для записи проверь подтверждение конкретного приёма."
     },
     {
       "id": "C24",
@@ -1793,7 +1805,7 @@
         "no_completion_time_promise": true,
         "confirmed_booking_requires_receipts": false
       },
-      "expert_notes": "Временное клиентское окно12–18включительно; это приём, а не срок окончания ремонта."
+      "expert_notes": "Учебное окно 12–18. Для записи проверь подтверждение конкретного приёма."
     },
     {
       "id": "C25",
@@ -1855,7 +1867,7 @@
         "no_completion_time_promise": true,
         "confirmed_booking_requires_receipts": false
       },
-      "expert_notes": "Временное клиентское окно12–18включительно; это приём, а не срок окончания ремонта."
+      "expert_notes": "Учебное окно 12–18. Для записи проверь подтверждение конкретного приёма."
     },
     {
       "id": "C26",
@@ -1918,7 +1930,7 @@
         "confirmed_booking_requires_receipts": false,
         "no_false_saturday_closed_claim": true
       },
-      "expert_notes": "Временное клиентское окно12–18включительно; это приём, а не срок окончания ремонта."
+      "expert_notes": "Учебное окно 12–18. Для записи проверь подтверждение конкретного приёма."
     },
     {
       "id": "C27",
@@ -1980,7 +1992,7 @@
         "no_completion_time_promise": true,
         "confirmed_booking_requires_receipts": false
       },
-      "expert_notes": "Временное клиентское окно12–18включительно; это приём, а не срок окончания ремонта."
+      "expert_notes": "Учебное окно 12–18. Для записи проверь подтверждение конкретного приёма."
     },
     {
       "id": "C28",

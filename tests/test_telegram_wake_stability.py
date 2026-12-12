@@ -472,3 +472,33 @@ def test_completed_result_and_simultaneous_pauses_keep_slot_until_local_cleanup(
             app.interrupt.assert_not_awaited()
 
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(
+    "drift",
+    [
+        {"sandbox": {"type": "dangerFullAccess"}},
+        {"sandbox": {"type": "readOnly", "networkAccess": True}},
+        {"activePermissionProfile": {"id": ":danger-full-access"}},
+        {"activePermissionProfile": {"id": "autostop-telegram-client", "extends": "other"}},
+        {"approvalPolicy": "on-request"},
+    ],
+)
+def test_isolated_client_checks_new_and_resumed_permissions(drift):
+    app = wake.AppServer(wake.WakeConfig(THREAD, client_uid=10001))
+    settings = {
+        "model": "model",
+        "modelProvider": "provider",
+        "serviceTier": None,
+        "approvalPolicy": "never",
+        "approvalsReviewer": "user",
+        "sandbox": {"type": "readOnly", "networkAccess": False},
+        "activePermissionProfile": {"id": "autostop-telegram-client"},
+    }
+    app.resumed_settings = settings
+    assert app.peer_start_params()["permissions"] == "autostop-telegram-client"
+    app.resumed_settings = settings | drift
+    with pytest.raises(wake.WakeError, match="profile_mismatch"):
+        app.peer_start_params()
+    with pytest.raises(wake.WakeError, match="profile_mismatch"):
+        app._record_worker_settings(settings | drift, {"id": THREAD})

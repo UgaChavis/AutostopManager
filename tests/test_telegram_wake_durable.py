@@ -238,7 +238,7 @@ def test_busy_selected_worker_waits_manual_completion_without_poll_or_overlap(tm
                 prompt = next(
                     call["params"]["input"][0]["text"] for call in server.calls if call.get("method") == "turn/start"
                 )
-                assert str(bundle) + "/AGENTS.md" in prompt
+                assert str(bundle) in prompt and "из developer-сообщения этой ревизии" in prompt
                 assert "job-result" in prompt and "kind (ack/result/clarification)." in prompt
                 assert "job-handoff" in prompt
                 assert "role=client" in prompt

@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+from collections.abc import Collection
 from typing import Any
 
 from mcp.types import ToolAnnotations
 from mcp.server.fastmcp import Context
 from pydantic import BeforeValidator
 
+from .mcp_contract import registration_tool
 from .automotive_identity import (
     compare_vehicle_modifications,
     decode_vehicle_batch_async,
@@ -66,7 +68,8 @@ def _guard_work_price_hourly_rate(server: Any) -> None:
         model.model_rebuild(force=True)
 
 
-def register_automotive_tools(server: Any) -> None:
+def register_automotive_tools(server: Any, *, include_tools: Collection[str] | None = None) -> None:
+    tool = registration_tool(server, include_tools)
     from .elcats_catalog import elcats_catalog_query
     from .automotive_offline import (
         corgi_decode,
@@ -150,7 +153,7 @@ def register_automotive_tools(server: Any) -> None:
         ),
     )
     for function, description, network in tools:
-        server.tool(
+        tool(
             name=function.__name__,
             description=description,
             annotations=ToolAnnotations(
@@ -161,7 +164,7 @@ def register_automotive_tools(server: Any) -> None:
     _guard_work_price_hourly_rate(server)
     _guard_deadline(server, "collect_work_price_evidence")
 
-    @server.tool(
+    @tool(
         name="decode_vehicle_batch",
         description="Bounded ordered batch using one selected decoder; request cancellation stops subsequent rows. An issued synchronous read retains its bounded timeout.",
         annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=True),

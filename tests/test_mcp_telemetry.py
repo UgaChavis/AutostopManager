@@ -152,3 +152,33 @@ def test_operation_and_error_text_cannot_be_injected_into_timing_log(monkeypatch
     assert end["result_code"] == "other_error"
     assert end["operation_kind"] == "parts_store_cards"
     assert end["queue_wait_ms"] is None
+
+
+@pytest.mark.parametrize(
+    ("error", "expected"),
+    [
+        ({"code": "source_urls_invalid_or_sensitive"}, "j1_validation"),
+        ({"code": "automotive_context_invalid"}, "j1_validation"),
+        ({"code": "j1_busy"}, "j1_limit"),
+        ({"code": "source_limit_reached"}, "j1_limit"),
+        ({"code": "j1_sources_executor_unavailable", "reason": "busy"}, "j1_limit"),
+        ({"code": "j1_sources_executor_unavailable", "reason": "wait_timeout"}, "j1_unavailable"),
+        ({"code": "j1_store_unavailable"}, "j1_unavailable"),
+        ({"code": "job_not_found"}, "j1_no_data"),
+        ({"code": "idempotency_conflict"}, "j1_conflict"),
+        ({"code": "j1_busy private"}, "other_error"),
+        ({"code": ["private"]}, "other_error"),
+        ("private URL", "other_error"),
+    ],
+)
+def test_j1_failure_records_only_a_known_class(monkeypatch, caplog, error, expected):
+    monkeypatch.setattr(mcp_telemetry.LOGGER, "propagate", True)
+
+    def fail(source_urls: list[str]) -> dict:
+        return {"ok": False, "error": error, "job_id": "private", "message": source_urls[0]}
+
+    result = mcp_telemetry.traced_tool(fail, "j1_research_sources")(["https://example.org/private"])
+    assert result["error"] == error
+    logs = [record.message for record in caplog.records if record.name == mcp_telemetry.LOGGER.name]
+    assert logs and all("private" not in row and "example.org" not in row for row in logs)
+    assert json.loads(logs[-1])["result_code"] == expected

@@ -49,39 +49,49 @@ BLOCKING_CONTROL_TOOLS = frozenset(
 BLOCKING_CRM_CARD_TOOLS = frozenset({"parts_store_cards"})
 _WEB_EXECUTOR = BoundedListingExecutor(max_workers=2, max_waiting_calls=2, timeout_seconds=90)
 _CONTROL_EXECUTOR = BoundedListingExecutor(max_workers=2, max_waiting_calls=2, timeout_seconds=30)
-BLOCKING_J1_STATUS_TOOLS = frozenset({"j1_research_status"})
-_J1_STATUS_EXECUTOR = BoundedListingExecutor(max_workers=1, max_waiting_calls=1, timeout_seconds=30)
-BLOCKING_J1_REPORT_TOOLS = frozenset({"j1_research_report"})
-_J1_REPORT_EXECUTOR = BoundedListingExecutor(max_workers=1, max_waiting_calls=1, timeout_seconds=30)
-BLOCKING_J1_RESULTS_TOOLS = frozenset({"j1_research_results"})
-_J1_RESULTS_EXECUTOR = BoundedListingExecutor(max_workers=1, max_waiting_calls=1, timeout_seconds=30)
-BLOCKING_J1_DOCUMENT_TOOLS = frozenset({"j1_research_document"})
-_J1_DOCUMENT_EXECUTOR = BoundedListingExecutor(max_workers=1, max_waiting_calls=1, timeout_seconds=30)
-BLOCKING_J1_ADD_QUERIES_TOOLS = frozenset({"j1_research_add_queries"})
-_J1_ADD_QUERIES_EXECUTOR = BoundedListingExecutor(max_workers=1, max_waiting_calls=1, timeout_seconds=30)
-BLOCKING_J1_CANCEL_TOOLS = frozenset({"j1_research_cancel"})
-_J1_CANCEL_EXECUTOR = BoundedListingExecutor(max_workers=1, max_waiting_calls=1, timeout_seconds=30)
-BLOCKING_J1_START_TOOLS = frozenset({"j1_research_start", "j1_research_sources"})
-_J1_START_EXECUTOR = BoundedListingExecutor(max_workers=1, max_waiting_calls=1, timeout_seconds=30)
-BLOCKING_J1_RECORD_FACTS_TOOLS = frozenset({"j1_research_record_facts"})
-_J1_RECORD_FACTS_EXECUTOR = BoundedListingExecutor(max_workers=1, max_waiting_calls=1, timeout_seconds=30)
-BLOCKING_J1_VIN_START_TOOLS = frozenset({"j1_research_vin"})
-_J1_VIN_START_EXECUTOR = BoundedListingExecutor(max_workers=1, max_waiting_calls=1, timeout_seconds=30)
+
+
+# Keep independently drainable capacity for status and cancellation. Registration
+# uses a late-bound accessor so a replacement pool is used by both work and drain.
+_J1_ROUTES: dict[str, Callable[[], BoundedListingExecutor]] = {}
+
+
+def _j1_pool() -> BoundedListingExecutor:
+    return BoundedListingExecutor(max_workers=1, max_waiting_calls=1, timeout_seconds=30)
+
+
+def _j1_group(pool: Callable[[], BoundedListingExecutor], *names: str) -> frozenset[str]:
+    tools = frozenset(f"j1_research_{name}" for name in names)
+    if tools.intersection(_J1_ROUTES):
+        raise ValueError("duplicate J1 tool registration")
+    _J1_ROUTES.update(dict.fromkeys(tools, pool))
+    return tools
+
+
+_J1_STATUS_EXECUTOR = _j1_pool()
+BLOCKING_J1_STATUS_TOOLS = _j1_group(lambda: _J1_STATUS_EXECUTOR, "status")
+_J1_REPORT_EXECUTOR = _j1_pool()
+BLOCKING_J1_REPORT_TOOLS = _j1_group(lambda: _J1_REPORT_EXECUTOR, "report")
+_J1_RESULTS_EXECUTOR = _j1_pool()
+BLOCKING_J1_RESULTS_TOOLS = _j1_group(lambda: _J1_RESULTS_EXECUTOR, "results")
+_J1_DOCUMENT_EXECUTOR = _j1_pool()
+BLOCKING_J1_DOCUMENT_TOOLS = _j1_group(lambda: _J1_DOCUMENT_EXECUTOR, "document")
+_J1_ADD_QUERIES_EXECUTOR = _j1_pool()
+BLOCKING_J1_ADD_QUERIES_TOOLS = _j1_group(lambda: _J1_ADD_QUERIES_EXECUTOR, "add_queries")
+_J1_CANCEL_EXECUTOR = _j1_pool()
+BLOCKING_J1_CANCEL_TOOLS = _j1_group(lambda: _J1_CANCEL_EXECUTOR, "cancel")
+_J1_START_EXECUTOR = _j1_pool()
+BLOCKING_J1_START_TOOLS = _j1_group(lambda: _J1_START_EXECUTOR, "start", "sources")
+_J1_RECORD_FACTS_EXECUTOR = _j1_pool()
+BLOCKING_J1_RECORD_FACTS_TOOLS = _j1_group(lambda: _J1_RECORD_FACTS_EXECUTOR, "record_facts")
+_J1_VIN_START_EXECUTOR = _j1_pool()
+BLOCKING_J1_VIN_START_TOOLS = _j1_group(lambda: _J1_VIN_START_EXECUTOR, "vin")
+BLOCKING_J1_TOOLS = frozenset(_J1_ROUTES)
 
 
 def begin_j1_shutdown() -> tuple[BoundedListingExecutor, ...]:
     """Close J1 admissions and return the actual process-wide pools to await."""
-    pools = (
-        _J1_STATUS_EXECUTOR,
-        _J1_REPORT_EXECUTOR,
-        _J1_RESULTS_EXECUTOR,
-        _J1_DOCUMENT_EXECUTOR,
-        _J1_ADD_QUERIES_EXECUTOR,
-        _J1_CANCEL_EXECUTOR,
-        _J1_START_EXECUTOR,
-        _J1_RECORD_FACTS_EXECUTOR,
-        _J1_VIN_START_EXECUTOR,
-    )
+    pools = tuple(dict.fromkeys(resolve() for resolve in _J1_ROUTES.values()))
     for pool in pools:
         pool.begin_drain()
     return pools
@@ -89,12 +99,9 @@ def begin_j1_shutdown() -> tuple[BoundedListingExecutor, ...]:
 
 def _execution_failure(tool_name: str, error: ListingExecutionError) -> dict[str, Any]:
     result: dict[str, Any]
-    if (
-        tool_name
-        in BLOCKING_J1_STATUS_TOOLS | BLOCKING_J1_REPORT_TOOLS | BLOCKING_J1_RESULTS_TOOLS | BLOCKING_J1_DOCUMENT_TOOLS
-    ):
-        # Routing to a general/VIN job itself requires state access. A transport
-        # refusal must not route, echo inputs or claim that housekeeping rolled back.
+    if tool_name in BLOCKING_J1_TOOLS:
+        # A started operation may already have committed. Never route state or
+        # inspect the caller's inputs to infer the schema on transport failure.
         reason = {
             "provider_busy": "busy",
             "provider_wait_timeout": "wait_timeout",
@@ -102,78 +109,18 @@ def _execution_failure(tool_name: str, error: ListingExecutionError) -> dict[str
             "provider_executor_unavailable": "executor_unavailable",
             "provider_executor_draining": "executor_draining",
         }.get(error.code, "executor_unavailable")
+        schema = "autostop.j1.research.v1"
+        if tool_name in BLOCKING_J1_VIN_START_TOOLS | BLOCKING_J1_RECORD_FACTS_TOOLS:
+            schema = "autostop.j1.vin_research.v1"
+        elif tool_name in BLOCKING_J1_REPORT_TOOLS:
+            schema = "autostop.j1.report.v1"
         result = {
             "ok": False,
-            "schema": "autostop.j1.report.v1" if tool_name in BLOCKING_J1_REPORT_TOOLS else "autostop.j1.research.v1",
+            "schema": schema,
             "error": {
-                "code": "j1_report_executor_unavailable"
-                if tool_name in BLOCKING_J1_REPORT_TOOLS
-                else "j1_results_executor_unavailable"
-                if tool_name in BLOCKING_J1_RESULTS_TOOLS
-                else "j1_document_executor_unavailable"
-                if tool_name in BLOCKING_J1_DOCUMENT_TOOLS
-                else "j1_status_executor_unavailable",
+                "code": f"{tool_name.replace('j1_research_', 'j1_')}_executor_unavailable",
                 "reason": reason,
             },
-            "outcome_uncertain": error.adapter_started,
-        }
-    elif tool_name in BLOCKING_J1_ADD_QUERIES_TOOLS | BLOCKING_J1_CANCEL_TOOLS:
-        # These mutations must not borrow each other's admission capacity. A
-        # refusal cannot route state or infer that a started write rolled back.
-        reason = {
-            "provider_busy": "busy",
-            "provider_wait_timeout": "wait_timeout",
-            "provider_execution_failed": "execution_failed",
-            "provider_executor_unavailable": "executor_unavailable",
-            "provider_executor_draining": "executor_draining",
-        }.get(error.code, "executor_unavailable")
-        result = {
-            "ok": False,
-            "schema": "autostop.j1.research.v1",
-            "error": {
-                "code": "j1_add_queries_executor_unavailable"
-                if tool_name in BLOCKING_J1_ADD_QUERIES_TOOLS
-                else "j1_cancel_executor_unavailable",
-                "reason": reason,
-            },
-            "outcome_uncertain": error.adapter_started,
-        }
-    elif tool_name in BLOCKING_J1_START_TOOLS | BLOCKING_J1_RECORD_FACTS_TOOLS:
-        # The tool name fixes the schema without inspecting state or inputs.
-        # A started start/write may have committed even when its caller failed.
-        reason = {
-            "provider_busy": "busy",
-            "provider_wait_timeout": "wait_timeout",
-            "provider_execution_failed": "execution_failed",
-            "provider_executor_unavailable": "executor_unavailable",
-            "provider_executor_draining": "executor_draining",
-        }.get(error.code, "executor_unavailable")
-        result = {
-            "ok": False,
-            "schema": "autostop.j1.research.v1"
-            if tool_name in BLOCKING_J1_START_TOOLS
-            else "autostop.j1.vin_research.v1",
-            "error": {
-                "code": f"{tool_name.replace('j1_research_', 'j1_')}_executor_unavailable"
-                if tool_name in BLOCKING_J1_START_TOOLS
-                else "j1_record_facts_executor_unavailable",
-                "reason": reason,
-            },
-            "outcome_uncertain": error.adapter_started,
-        }
-    elif tool_name in BLOCKING_J1_VIN_START_TOOLS:
-        # VIN start has a known schema; refusal must not inspect private state.
-        reason = {
-            "provider_busy": "busy",
-            "provider_wait_timeout": "wait_timeout",
-            "provider_execution_failed": "execution_failed",
-            "provider_executor_unavailable": "executor_unavailable",
-            "provider_executor_draining": "executor_draining",
-        }.get(error.code, "executor_unavailable")
-        result = {
-            "ok": False,
-            "schema": "autostop.j1.vin_research.v1",
-            "error": {"code": "j1_vin_executor_unavailable", "reason": reason},
             "outcome_uncertain": error.adapter_started,
         }
     elif tool_name in BLOCKING_CONTROL_TOOLS:
@@ -265,24 +212,8 @@ def offload_read(function: Callable[..., Any], tool_name: str = "") -> Callable[
                 deadline_token = read_execution_deadline.set(time.monotonic() + budget)
         context = copy_context()
         pool = (
-            _J1_VIN_START_EXECUTOR
-            if tool_name in BLOCKING_J1_VIN_START_TOOLS
-            else _J1_RECORD_FACTS_EXECUTOR
-            if tool_name in BLOCKING_J1_RECORD_FACTS_TOOLS
-            else _J1_START_EXECUTOR
-            if tool_name in BLOCKING_J1_START_TOOLS
-            else _J1_CANCEL_EXECUTOR
-            if tool_name in BLOCKING_J1_CANCEL_TOOLS
-            else _J1_ADD_QUERIES_EXECUTOR
-            if tool_name in BLOCKING_J1_ADD_QUERIES_TOOLS
-            else _J1_DOCUMENT_EXECUTOR
-            if tool_name in BLOCKING_J1_DOCUMENT_TOOLS
-            else _J1_RESULTS_EXECUTOR
-            if tool_name in BLOCKING_J1_RESULTS_TOOLS
-            else _J1_REPORT_EXECUTOR
-            if tool_name in BLOCKING_J1_REPORT_TOOLS
-            else _J1_STATUS_EXECUTOR
-            if tool_name in BLOCKING_J1_STATUS_TOOLS
+            _J1_ROUTES[tool_name]()
+            if tool_name in BLOCKING_J1_TOOLS
             else _CONTROL_EXECUTOR
             if tool_name in BLOCKING_CONTROL_TOOLS
             else _WEB_EXECUTOR

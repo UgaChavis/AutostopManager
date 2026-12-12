@@ -6,11 +6,13 @@ cannot change cards in another column, place orders, or publish Store offers.
 
 from __future__ import annotations
 
+import hashlib
 import re
+from time import monotonic
 from collections.abc import Awaitable, Callable, Mapping
 from contextlib import AsyncExitStack, closing
 from datetime import timedelta
-from functools import partial
+from functools import lru_cache, partial
 from typing import Any, Protocol, cast
 
 import anyio
@@ -19,7 +21,13 @@ from mcp import ClientSession
 from mcp.client.streamable_http import streamable_http_client
 
 from .config import CrmMcpConnectionConfig, get_crm_mcp_connection_config
-from .crm_mcp_web_research import _payload_from_tool_result, _run_sync
+from .crm_mcp_web_research import (
+    _CachedSchema,
+    _SCHEMA_TTL_SECONDS,
+    _payload_from_tool_result,
+    _run_sync,
+    _schema_mismatch,
+)
 
 PARTS_STORE_COLUMN = "parts_store"
 _RISKS = {"search_cards": "read", "get_card": "read", "create_card": "write", "update_card": "write"}
@@ -133,11 +141,18 @@ class _AsyncInvoke(Protocol):
     ) -> Awaitable[dict[str, Any]]: ...
 
 
+@lru_cache(maxsize=1)
+def _read_schemas(_connection_digest: bytes) -> dict[str, _CachedSchema]:
+    # Two possible keys. Never retain credentials, requests, results or write schemas.
+    return {}
+
+
 class LoopbackCrmPartsStoreTransport:
-    """Use one CRM session per operation, discovering each required schema within it."""
+    """One session per operation. The gateway checks the exact schema on every dispatch."""
 
     def __init__(self, config: CrmMcpConnectionConfig) -> None:
         self._config = config
+        self._schemas = _read_schemas(hashlib.sha256(f"{config.url}\0{config.bearer_token}".encode()).digest())
 
     def invoke(self, name: str, arguments: dict[str, Any], *, idempotency_key: str = "") -> dict[str, Any]:
         return self.run(
@@ -147,7 +162,7 @@ class LoopbackCrmPartsStoreTransport:
 
     def run(self, action: Callable[[_AsyncInvoke], Awaitable[dict[str, Any]]], *, write: bool) -> dict[str, Any]:
         try:
-            # At most three raw calls and two schema calls on one session.
+            # One deadline includes discovery, optional read refresh and teardown.
             return _run_sync(lambda: self._run_async(action), timeout_seconds=_OPERATION_TIMEOUT_SECONDS)
         except Exception:  # noqa: BLE001 - never expose endpoint, bearer or CRM content
             return _failure("crm_mcp_transport_failed", uncertain=write)
@@ -160,7 +175,6 @@ class LoopbackCrmPartsStoreTransport:
                 # Keep the deadline active through MCP teardown and its background tasks.
                 deadline = stack.enter_context(anyio.fail_after(_OPERATION_TIMEOUT_SECONDS))
                 session: ClientSession | None = None
-                hashes: dict[str, str] = {}
 
                 async def invoke(name: str, arguments: dict[str, Any], *, idempotency_key: str = "") -> dict[str, Any]:
                     nonlocal session, write_attempted
@@ -176,17 +190,31 @@ class LoopbackCrmPartsStoreTransport:
                     try:
                         if session is None:
                             session = await self._open_session(stack)
-                        schema_hash = hashes.get(name) or await _capability_schema_hash(session, name)
+                        cached = self._schemas.get(name)
+                        schema_hash = (
+                            cached.schema_hash
+                            if cached and cached.expires_at > monotonic()
+                            else await _capability_schema_hash(session, name)
+                        )
                         if schema_hash is None:
                             return _failure("crm_schema_discovery_failed")
-                        hashes[name] = schema_hash
+                        if not is_write and (not cached or cached.expires_at <= monotonic()):
+                            self._schemas[name] = _CachedSchema(schema_hash, monotonic() + _SCHEMA_TTL_SECONDS)
                     except Exception:  # noqa: BLE001 - no raw operation has been attempted
                         return _failure("crm_mcp_transport_failed")
                     if anyio.current_time() >= deadline.deadline:
                         return _failure("crm_mcp_transport_failed")
                     write_attempted |= is_write
                     try:
-                        return await _call_capability(session, schema_hash, name, arguments, idempotency_key)
+                        response = await _call_capability(session, schema_hash, name, arguments, idempotency_key)
+                        if is_write or response.get("error") != _SCHEMA_MISMATCH:
+                            return response
+                        self._schemas.pop(name, None)
+                        refreshed = await _capability_schema_hash(session, name)
+                        if not refreshed or refreshed == schema_hash:
+                            return _failure("crm_schema_discovery_failed")
+                        self._schemas[name] = _CachedSchema(refreshed, monotonic() + _SCHEMA_TTL_SECONDS)
+                        return await _call_capability(session, refreshed, name, arguments, idempotency_key)
                     except Exception:  # noqa: BLE001 - a dispatched write may have completed
                         return _failure("crm_mcp_transport_failed", uncertain=is_write)
 
@@ -259,6 +287,9 @@ async def _call_capability(
         read_timeout_seconds=timedelta(seconds=_TIMEOUT_SECONDS),
     )
     payload = _payload_from_tool_result(result)
+    structured = getattr(result, "structuredContent", None)
+    if not is_write and isinstance(structured, dict) and _schema_mismatch(structured, name, schema_hash):
+        return _failure(_SCHEMA_MISMATCH)
     if (
         getattr(result, "isError", False)
         or not isinstance(payload, dict)

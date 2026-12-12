@@ -11,6 +11,7 @@ from __future__ import annotations
 import fcntl
 import hashlib
 import hmac
+import json
 import os
 import re
 import secrets
@@ -75,6 +76,38 @@ ACTIVE_STATES = frozenset({"claimed", "start_intent", "running", "needs_review"}
 
 class InboxError(ValueError):
     """A fixed, content-free failure suitable for the private bridge protocol."""
+
+
+def receipt_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    values = dict(pairs)
+    if len(values) != len(pairs):
+        raise InboxError("idempotency_state_invalid")
+    return values
+
+
+def checked_receipts(payload: Any) -> dict[str, dict[str, Any]]:
+    if not isinstance(payload, dict) or any(not isinstance(value, dict) for value in payload.values()):
+        raise InboxError("idempotency_state_invalid")
+    return payload
+
+
+def checked_transport_rows(rows: sqlite3.Cursor) -> dict[str, dict[str, Any]]:
+    records: dict[str, dict[str, Any]] = {}
+    for key, raw, peer_id, message_id in rows:
+        if not isinstance(key, str) or key in records or not isinstance(raw, str):
+            raise InboxError("inbox_receipt_store_invalid")
+        try:
+            entry = json.loads(raw, object_pairs_hook=receipt_fields)
+        except ValueError as exc:
+            raise InboxError("inbox_receipt_store_invalid") from exc
+        if not isinstance(entry, dict) or any(
+            entry.get(name) != value
+            or (value is not None and (type(value) is not int or type(entry.get(name)) is not int))
+            for name, value in (("peer_id", peer_id), ("message_id", message_id))
+        ):
+            raise InboxError("inbox_receipt_store_invalid")
+        records[key] = entry
+    return records
 
 
 @dataclass(frozen=True)
@@ -630,6 +663,69 @@ class TelegramInbox:
         with self._write(changed_only=True, startup=True, verify_only=verify_only):
             yield
 
+    def receipt_store_id(self) -> str | None:
+        row = self._db.execute("SELECT value FROM metadata WHERE key='transport_receipts_v1'").fetchone()
+        if row is None:
+            return None
+        if not re.fullmatch(r"[a-f0-9]{32}", row[0]):
+            raise InboxError("inbox_receipt_store_invalid")
+        self._db.execute("SELECT receipt_key,entry,peer_id,message_id FROM transport_receipts LIMIT 0")
+        return str(row[0])
+
+    def transport_receipts(
+        self, *, key: str | None = None, message_id: int | None = None, peer_id: int | None = None
+    ) -> dict[str, dict[str, Any]]:
+        query = "SELECT receipt_key,entry,peer_id,message_id FROM transport_receipts"
+        args: tuple[Any, ...] = ()
+        if peer_id is not None:
+            query += " WHERE peer_id=? OR peer_id IS NULL"
+            args = (peer_id,)
+        elif key is not None:
+            query += " WHERE receipt_key=?"
+            args = (key,)
+            if message_id is not None:
+                query += " OR message_id=?"
+                args += (message_id,)
+        return checked_transport_rows(self._db.execute(query, args))
+
+    def save_transport_receipt(self, key: str, entry: dict[str, Any]) -> None:
+        with self._write():
+            self._db.execute(
+                "INSERT INTO transport_receipts(receipt_key,entry,peer_id,message_id) VALUES (?,?,?,?) "
+                "ON CONFLICT(receipt_key) DO UPDATE SET entry=excluded.entry,"
+                "peer_id=excluded.peer_id,message_id=excluded.message_id",
+                (
+                    key,
+                    json.dumps(entry, separators=(",", ":"), allow_nan=False),
+                    entry.get("peer_id"),
+                    entry.get("message_id"),
+                ),
+            )
+
+    def import_transport_receipts(self, entries: dict[str, dict[str, Any]]) -> str:
+        """Offline migration. No foreign key to jobs, whose retention is shorter."""
+        store_id = secrets.token_hex(16)
+        with self.work_startup(verify_only=False):
+            self._db.execute(
+                "CREATE TABLE transport_receipts(receipt_key TEXT PRIMARY KEY, entry TEXT NOT NULL, "
+                "peer_id INTEGER, message_id INTEGER)"
+            )
+            self._db.execute("CREATE INDEX transport_by_peer ON transport_receipts(peer_id)")
+            self._db.execute("CREATE INDEX transport_by_message ON transport_receipts(message_id)")
+            for key, entry in entries.items():
+                self.save_transport_receipt(key, entry)
+            if self.transport_receipts() != entries:
+                raise InboxError("inbox_receipt_import_mismatch")
+            self._db.execute("INSERT INTO metadata VALUES ('transport_receipts_v1',?)", (store_id,))
+        return store_id
+
+    def retire_transport_receipts(self, exported: dict[str, dict[str, Any]]) -> None:
+        with self._write():
+            if self.transport_receipts() != exported:
+                raise InboxError("inbox_receipt_export_mismatch")
+            self._db.execute("DROP TABLE transport_receipts")
+            self._db.execute("DELETE FROM metadata WHERE key='transport_receipts_v1'")
+
     def work_release_activation_target(self) -> str | None:
         row = self._db.execute("SELECT value FROM metadata WHERE key='work_release_activation_target'").fetchone()
         return str(row[0]) if row is not None else None
@@ -815,67 +911,6 @@ class TelegramInbox:
                 (limit,),
             )
         ]
-
-    def complete_owner_route(self, event_id: str, receipt_id: str) -> dict[str, Any]:
-        receipt = self.owner_route_receipt(event_id)
-        if receipt is None or receipt["receipt_id"] != receipt_id:
-            raise InboxError("inbox_owner_receipt_conflict")
-        if self._event_row(event_id)["completed_at"] is None:
-            with self._write():
-                self._db.execute(
-                    "UPDATE events SET completed_at=? WHERE sequence=?", (self._now(), self._event_sequence(event_id))
-                )
-        return receipt
-
-    def route_owner_event(
-        self,
-        *,
-        event_id: str,
-        owner_peer_id: int,
-        receipt_id: str,
-        instruction_root: str,
-        instruction_revision: str,
-    ) -> dict[str, Any]:
-        """Commit a verified local delivery receipt without starting a client turn.
-
-        Only the authenticated root router supplies receipts after independently
-        reading the role inbox. This terminal outcome is not a client reply.
-        """
-        self._instruction(instruction_root, instruction_revision)
-        _positive(owner_peer_id, "inbound_peer_invalid")
-        _token(receipt_id, "inbox_owner_receipt_invalid")
-        event = self._event_row(event_id)
-        if event["peer_id"] != owner_peer_id:
-            raise InboxError("inbox_owner_target_mismatch")
-        existing = self.owner_route_receipt(event_id)
-        if existing is not None:
-            if existing["receipt_id"] != receipt_id:
-                raise InboxError("inbox_owner_receipt_conflict")
-            return existing
-        self.require_owner_source(event_id, owner_peer_id)
-        now = self._now()
-        job_id = "job-" + secrets.token_hex(16)
-        with self._write():
-            self._db.execute(
-                "INSERT INTO jobs(job_id,peer_id,state,revision,lease,context_revision,instruction_root,"
-                "instruction_revision,created_at,updated_at,outcome,execution_proof,proof_at,context_mode) "
-                "VALUES (?,?,'completed',1,?,?,?,?,?,?,'routed','not_started',?,'owner_m1')",
-                (
-                    job_id,
-                    owner_peer_id,
-                    secrets.token_urlsafe(32),
-                    event["context_revision"],
-                    instruction_root,
-                    instruction_revision,
-                    now,
-                    now,
-                    now,
-                ),
-            )
-            # Keep the exact reference while M1 may still need to read it.
-            self._db.execute("UPDATE events SET state='routed',job_id=? WHERE sequence=?", (job_id, event["sequence"]))
-            self._db.execute("INSERT INTO owner_routes VALUES (?,?,?,?)", (event["sequence"], receipt_id, job_id, now))
-        return self.owner_route_receipt(event_id) or {}
 
     def record(
         self,
@@ -1499,6 +1534,13 @@ class TelegramInbox:
         if row is None:
             raise InboxError("inbox_job_unavailable")
         return row
+
+    def has_execution_lease(self, job_id: str, lease: str) -> bool:
+        """A completed result is readable only until Wake retires this execution."""
+        return (
+            self._db.execute("SELECT 1 FROM global_slot WHERE job_id=? AND lease=?", (job_id, lease)).fetchone()
+            is not None
+        )
 
     def read_job(self, job_id: str) -> dict[str, Any]:
         result = dict(self._job_row(job_id))

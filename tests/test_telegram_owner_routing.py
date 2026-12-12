@@ -38,43 +38,41 @@ def claim(inbox):
     return inbox.claim(instruction_root=ROOT, instruction_revision=REVISION, exclude_peer_id=OWNER)
 
 
-def test_owner_delivery_does_not_acquire_client_slot_and_receipt_is_idempotent(runtime):
+def legacy_receipt(inbox, event_id, receipt_id):
+    """Seed a pre-cutover backup. The production ledger only reads these receipts."""
+    event = inbox._event_row(event_id)
+    assert event["peer_id"] == OWNER
+    now = inbox._now()
+    job_id = f"job-{int(event['sequence']):032x}"
+    with inbox._write():
+        inbox._db.execute(
+            "INSERT INTO jobs(job_id,peer_id,state,revision,lease,context_revision,instruction_root,"
+            "instruction_revision,created_at,updated_at,outcome,execution_proof,proof_at,context_mode) "
+            "VALUES (?,?,'completed',1,?,?,?,?,?,?,'routed','not_started',?,'owner_m1')",
+            (job_id, OWNER, "retired", event["context_revision"], ROOT, REVISION, now, now, now),
+        )
+        inbox._db.execute("UPDATE events SET state='routed',job_id=? WHERE sequence=?", (job_id, event["sequence"]))
+        inbox._db.execute("INSERT INTO owner_routes VALUES (?,?,?,?)", (event["sequence"], receipt_id, job_id, now))
+    return inbox.owner_route_receipt(event_id)
+
+
+def test_old_receipts_do_not_acquire_client_slot_and_remain_readable(runtime):
     inbox, _, _, _ = runtime
     owner = inbox.record(OWNER, 1)
     client = inbox.record(43, 2)
     job = claim(inbox)
     assert job["event_ids"] == [client]
-    receipt = inbox.route_owner_event(
-        event_id=owner,
-        owner_peer_id=OWNER,
-        receipt_id="owner-receipt-1",
-        instruction_root=ROOT,
-        instruction_revision=REVISION,
-    )
+    receipt = legacy_receipt(inbox, owner, "owner-receipt-1")
     assert receipt["outcome"] == "routed"
     assert inbox.read_job(receipt["job_id"])["outcome"] == "routed"
     assert inbox.execution_slot()["job_id"] == job["job_id"]
     assert inbox.owner_pending(OWNER) == []
     assert inbox.owner_routes_unfinished() == [{"event_id": owner, "receipt_id": "owner-receipt-1"}]
-    assert (
-        inbox.route_owner_event(
-            event_id=owner,
-            owner_peer_id=OWNER,
-            receipt_id="owner-receipt-1",
-            instruction_root=ROOT,
-            instruction_revision=REVISION,
-        )
-        == receipt
-    )
-    with pytest.raises(InboxError, match="inbox_owner_receipt_conflict"):
-        inbox.route_owner_event(
-            event_id=owner,
-            owner_peer_id=OWNER,
-            receipt_id="owner-receipt-2",
-            instruction_root=ROOT,
-            instruction_revision=REVISION,
-        )
-    assert inbox.complete_owner_route(owner, "owner-receipt-1") == receipt
+    assert inbox.owner_route_receipt(owner) == receipt
+    assert not hasattr(TelegramInbox, "route_owner_event")
+    assert not hasattr(TelegramInbox, "complete_owner_route")
+    with inbox._write():
+        inbox._db.execute("UPDATE events SET completed_at=? WHERE job_id=?", (inbox._now(), receipt["job_id"]))
     assert inbox.owner_routes_unfinished() == []
     with pytest.raises(InboxError, match="inbox_owner_target_mismatch"):
         inbox.require_owner_source(client, OWNER)
@@ -113,13 +111,7 @@ def test_startup_cutover_holds_old_tests_and_survives_restart(tmp_path):
         recovered = restored.record(OWNER, 4, (clock[0] - timedelta(seconds=3)).isoformat())
         with pytest.raises(InboxError, match="inbox_owner_event_not_pending"):
             restored.require_owner_source(recovered, OWNER)
-        receipt = restored.route_owner_event(
-            event_id=fresh,
-            owner_peer_id=OWNER,
-            receipt_id="owner-restart",
-            instruction_root=ROOT,
-            instruction_revision=REVISION,
-        )
+        receipt = legacy_receipt(restored, fresh, "owner-restart")
     with TelegramInbox(path, clock=lambda: clock[0]) as restored:
         assert restored.owner_route_receipt(fresh) == receipt
         assert restored.require_owner_source(fresh, OWNER).message_id == 2
@@ -129,13 +121,7 @@ def test_owner_source_exact_read_after_routing_preserves_reply_reference(runtime
     inbox, monitor, config, _ = runtime
     event_id = inbox.record(OWNER, 25)
     client_id = inbox.record(43, 26)
-    inbox.route_owner_event(
-        event_id=event_id,
-        owner_peer_id=OWNER,
-        receipt_id="owner-receipt",
-        instruction_root=ROOT,
-        instruction_revision=REVISION,
-    )
+    legacy_receipt(inbox, event_id, "owner-receipt")
     source = SimpleNamespace(id=25, message="Разрешаю именно этот выпуск", reply_to_msg_id=24, media=None)
     reads = []
 
@@ -204,13 +190,7 @@ def test_owner_read_and_route_rpc_require_root_before_source_access(runtime, mon
 def test_client_only_cutover_preserves_old_owner_receipts_and_routes_new_as_clients(runtime):
     inbox, monitor, config, clock = runtime
     routed = inbox.record(OWNER, 1)
-    receipt = inbox.route_owner_event(
-        event_id=routed,
-        owner_peer_id=OWNER,
-        receipt_id="historical-owner",
-        instruction_root=ROOT,
-        instruction_revision=REVISION,
-    )
+    receipt = legacy_receipt(inbox, routed, "historical-owner")
     pending = inbox.record(OWNER, 2)
     inbox.configure_client_only(OWNER)
     assert inbox.owner_route_receipt(routed) == receipt
@@ -239,13 +219,7 @@ def test_routed_owner_voice_uses_exact_source_and_cleanup_without_client_lease(r
     owner = inbox.record(OWNER, 1)
     client = inbox.record(43, 2)
     job = claim(inbox)
-    inbox.route_owner_event(
-        event_id=owner,
-        owner_peer_id=OWNER,
-        receipt_id="owner-voice",
-        instruction_root=ROOT,
-        instruction_revision=REVISION,
-    )
+    legacy_receipt(inbox, owner, "owner-voice")
     audio = b"OggSsynthetic-voice"
     attribute = type("DocumentAttributeAudio", (), {"voice": True, "duration": 8})()
     voice = SimpleNamespace(

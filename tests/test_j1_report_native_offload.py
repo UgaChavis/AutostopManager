@@ -362,7 +362,7 @@ def test_report_executor_failures_have_finite_private_j1_transport_shape(
 
 
 def test_report_offload_preserves_all_native_metadata_and_effectful_hints(monkeypatch, inert_registration):
-    monkeypatch.setattr(mcp_tools, "instrument_manager_tools", lambda server: None)
+    monkeypatch.setattr(mcp_tools, "instrument_manager_tools", lambda server, include_tools=None: None)
     server = _native(monkeypatch, inert_registration, lambda **kwargs: {"ok": True}, all_tools=True)
     tools = server._tool_manager._tools
     signatures = {name: inspect.signature(tool.fn) for name, tool in tools.items()}

@@ -276,7 +276,7 @@ def test_native_benchmark_reports_executor_refusal_without_echo(monkeypatch, ine
 
 
 def test_benchmark_offload_preserves_all_native_schemas_annotations_and_signatures(monkeypatch, inert_registration):
-    monkeypatch.setattr(mcp_tools, "instrument_manager_tools", lambda server: None)
+    monkeypatch.setattr(mcp_tools, "instrument_manager_tools", lambda server, include_tools=None: None)
     server = _native(monkeypatch, inert_registration, lambda received: {"ok": True}, all_tools=True)
     tools = server._tool_manager._tools
     signatures = {name: inspect.signature(tool.fn) for name, tool in tools.items()}

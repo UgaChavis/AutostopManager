@@ -888,7 +888,10 @@ def _validate_store_quote_conductor_changes(
             blockers.append(f"invalid_store_quote_conductor_{field}")
     for field in ("entries_count", "coverage_count"):
         value = changes.get(field)
-        if value is not None and (type(value) is not int or not 1 <= value <= 50):
+        minimum = (
+            0 if field == "entries_count" and changes.get("entries_sha256") == hashlib.sha256(b"[]").hexdigest() else 1
+        )
+        if value is not None and (type(value) is not int or not minimum <= value <= 50):
             blockers.append(f"invalid_store_quote_conductor_{field}")
     provenance = changes.get("provenance")
     if provenance is not None and provenance != "AUTOSTOP_MANAGER":

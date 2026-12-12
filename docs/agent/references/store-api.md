@@ -1,6 +1,6 @@
 # Адаптер Store
 
-Сценарии: [F1 — адаптер](../modules/F1.md), [F2 — Store](../modules/F2.md). Source: [store_api.py](../../../autostop_manager/store_api.py), [store_integration.py](../../../autostop_manager/store_integration.py), [store_owner_api.py](../../../autostop_manager/store_owner_api.py), [store_quote_conductor.py](../../../autostop_manager/store_quote_conductor.py). Store contract: текущие `/opt/autostopapp/docs/store_agent_api.md`, `docs/openapi/store-agent-v1.json`, `backend/app/routers/agent.py`.
+Сценарии: [F1 — адаптер](../modules/F1.md), [F2 — Store](../modules/F2.md). Source: [store_api.py](../../../autostop_manager/store_api.py), [store_integration.py](../../../autostop_manager/store_integration.py), [store_owner_api.py](../../../autostop_manager/store_owner_api.py), [store_quote_conductor.py](../../../autostop_manager/store_quote_conductor.py). Для работающего Store используй схему выбранного endpoint и файлы из снимка, совпадающего с ревизией его образа. Для разработки сверь HEAD и diff рабочего дерева Store. В обоих случаях пути от корня Store — `docs/store_agent_api.md`, `docs/openapi/store-agent-v1.json`, `backend/app/routers/agent.py`.
 
 ## Доступ и данные
 

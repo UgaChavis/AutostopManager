@@ -84,6 +84,7 @@ class _QuoteGateway:
                 "revision": self.revision,
                 "status": self.status,
                 "convertedOrderId": self.converted_order_id,
+                "convertedOrderStatus": "UNDER_REVIEW" if self.converted_order_id else None,
                 "hasQuoteOffers": self.has_offers,
                 "estimate": deepcopy(self.estimate),
             },
@@ -130,8 +131,8 @@ class _QuoteGateway:
         self.calls.append(("submit", deepcopy(kwargs)))
         if kwargs["mode"] == "apply":
             self.revision = "revision-3"
-            self.status = "WAITING_FOR_APPROVAL"
             assert self.estimate is not None
+            self.status = "WAITING_FOR_APPROVAL" if self.estimate["entries"] else "DECLINED"
             for entry in self.estimate["entries"]:
                 if entry.get("type") == "position":
                     entry["warranty"] = "Configured Store warranty"
@@ -367,7 +368,7 @@ def test_delivery_term_http_rejection_requires_unchanged_readback(
     assert gateway.converted_order_id is None
 
 
-def test_conductor_runs_verified_estimate_to_one_waiting_payment_order_without_ledger_pii(tmp_path):
+def test_conductor_runs_verified_estimate_to_one_order_under_review_without_ledger_pii(tmp_path):
     conductor, gateway, store = _conductor(tmp_path)
     published = _published(conductor)
 
@@ -383,10 +384,11 @@ def test_conductor_runs_verified_estimate_to_one_waiting_payment_order_without_l
         published_snapshot_hash=_SNAPSHOT_HASH,
     )
     assert ordered["ok"] is True
-    assert ordered["summary"]["phase"] == "waiting_payment"
+    assert ordered["summary"]["phase"] == "order_under_review"
+    assert ordered["next_actions"] == ["verify_exact_order_fulfillment_and_payment_status"]
     assert ordered["summary"]["technical_review"] == {
         "route_version": "store_quote_conductor_v1",
-        "outcome": "waiting_payment",
+        "outcome": "order_under_review",
         "failure_class": "none",
         "offers": 2,
         "entries": 1,
@@ -394,6 +396,13 @@ def test_conductor_runs_verified_estimate_to_one_waiting_payment_order_without_l
     }
     assert [name for name, _ in gateway.calls].count("confirm") == 2
     assert gateway.status == "APPROVED"
+    declined = conductor.execute(
+        operation="decline",
+        quote_request_id="quote-1",
+        run_id=ordered["run_id"],
+        expected_state_version=ordered["summary"]["state_version"],
+    )
+    assert not declined["ok"] and declined["summary"]["phase"] == "order_under_review"
 
     persisted = store.get_manager_run(ordered["run_id"], include_events=True, include_external_steps=True)
     serialized = json.dumps(persisted, ensure_ascii=False)
@@ -1083,3 +1092,145 @@ def test_store_quote_owner_api_fails_closed_before_invoke_when_the_operation_con
     assert blocked["ok"] is False
     assert blocked["summary"]["error_code"] == "store_quote_owner_operation_contract_changed"
     assert changed_client.invoke_calls == []
+
+
+def test_verified_refusal_does_not_claim_fictitious_offers_or_permit_order(tmp_path):
+    conductor, gateway, store = _conductor(tmp_path)
+    run = _start(conductor)
+
+    def invoke(operation, revision="", **kwargs):
+        return conductor.execute(
+            operation=operation,
+            run_id=run["run_id"],
+            expected_state_version=run["summary"]["state_version"],
+            expected_revision=revision,
+            quote_request_id="quote-1",
+            idempotency_key=f"quote-{operation}-001",
+            correlation_id="quote-correlation-001",
+            **kwargs,
+        )
+
+    run = invoke("evidence", evidence={"offer_count": 0, "recommendation_basis": "no_offer"})
+    assert run["ok"], run
+    assert not invoke("draft", "revision-1", entries=deepcopy(_ENTRIES), coverage=deepcopy(_COVERAGE))["ok"]
+    assert not invoke("draft", "revision-1", entries=[], coverage=deepcopy(_COVERAGE))["ok"]
+    run = invoke(
+        "draft",
+        "revision-1",
+        entries=[],
+        coverage=[{"requestItemId": "item-1", "state": "DECLINED", "clientReason": "Synthetic unavailable"}],
+    )
+    assert run["ok"], run
+    run = invoke("publish", "revision-2", customer_response="No suitable part found")
+    assert run["ok"] and run["summary"]["phase"] == "decline_published", run
+    assert run["summary"]["technical_review"]["offers"] == 0
+    assert run["verification"]["readback_verified"] is True
+    assert run["summary"]["revision_sha256"] == sha256(b"revision-3").hexdigest()
+    assert gateway.status == "DECLINED"
+    assert not invoke(
+        "order", "revision-3", consent_context_hash=_CONSENT_HASH, published_snapshot_hash=_SNAPSHOT_HASH
+    )["ok"]
+    assert not any(name == "confirm" for name, _ in gateway.calls)
+    assert "Synthetic unavailable" not in json.dumps(store.get_manager_run(run["run_id"], include_events=True))
+
+
+@pytest.mark.parametrize(
+    "purchase,delivery,expenses,lower,upper",
+    [
+        (700, 0, 0, 100000, 100000),
+        ("690.05", "9.90", "0.05", 100000, 100000),
+        ("0.01", 0, 0, 1, 2),
+    ],
+)
+def test_price_preview_is_offline_and_does_not_pick_rounding(purchase, delivery, expenses, lower, upper):
+    conductor = StoreQuoteConductor(store=None, gateway=None)
+    amounts = {"purchase": purchase, "delivery": delivery, "expenses": expenses}
+    assert not conductor.execute(operation="price_preview", evidence=amounts)["ok"]
+    result = conductor.execute(operation="price_preview", mode="dry_run", evidence=amounts)
+    assert result["ok"]
+    summary = result["summary"]
+    assert summary["price_kopecks"] == (lower if lower == upper else None)
+    assert (summary["lower_kopecks"], summary["upper_kopecks"]) == (lower, upper)
+    assert summary["rounding_required"] == (lower != upper)
+
+
+@pytest.mark.parametrize("amount", [None, True, -1, "1.001", "NaN", 0, "1e2", "", 10**10, 1.1])
+def test_price_preview_rejects_invalid_cost_or_missing_terms(amount):
+    conductor = StoreQuoteConductor(store=None, gateway=None)
+    for terms in ({"purchase": amount, "delivery": 0, "expenses": 0}, {"purchase": 700, "expenses": 0}):
+        assert not conductor.execute(operation="price_preview", mode="dry_run", evidence=terms)["ok"]
+
+
+def test_explicit_preview_cannot_create_or_transition_quote_run(tmp_path, monkeypatch):
+    conductor, gateway, store = _conductor(tmp_path)
+    blocked = conductor.execute(
+        operation="start",
+        mode="dry_run",
+        quote_request_id="quote-1",
+        idempotency_key="quote-start-001",
+        correlation_id="quote-correlation-001",
+    )
+    assert not blocked["ok"] and not gateway.calls and not blocked["run_id"]
+    ready = _evidence_ready(conductor)
+    run_id = ready["run_id"]
+    before = store.get_manager_run(run_id, include_events=True)
+    args = {
+        "operation": "draft",
+        "mode": "dry_run",
+        "run_id": run_id,
+        "expected_state_version": ready["summary"]["state_version"],
+        "quote_request_id": "quote-1",
+        "expected_revision": gateway.revision,
+        "idempotency_key": "quote-draft-001",
+        "correlation_id": "quote-correlation-001",
+        "entries": deepcopy(_ENTRIES),
+        "coverage": deepcopy(_COVERAGE),
+    }
+    gateway.has_offers = True
+    assert conductor.execute(**args)["status"] == "conflict"
+    assert store.get_manager_run(run_id, include_events=True) == before
+    gateway.has_offers = False
+    monkeypatch.setattr(
+        gateway,
+        "replace_estimate_draft",
+        lambda **kw: {"ok": False, "error": {"code": "QUOTE_ESTIMATE_DELIVERY_EXPIRED"}},
+    )
+    assert not conductor.execute(**args)["ok"]
+    assert store.get_manager_run(run_id, include_events=True) == before
+
+
+def test_comment_only_draft_cannot_turn_positive_evidence_into_a_refusal(tmp_path):
+    conductor, gateway, _ = _conductor(tmp_path)
+    ready = _evidence_ready(conductor)
+    comment = {"type": "comment", "html": "<p>Note</p>"}
+    result = conductor.execute(
+        operation="draft",
+        run_id=ready["run_id"],
+        expected_state_version=ready["summary"]["state_version"],
+        quote_request_id="quote-1",
+        expected_revision=gateway.revision,
+        idempotency_key="quote-draft-001",
+        correlation_id="quote-correlation-001",
+        entries=[comment],
+        coverage=[{"requestItemId": "item-1", "state": "DECLINED", "clientReason": "No stock"}],
+    )
+    assert not result["ok"]
+    assert not any(name == "replace" for name, _ in gateway.calls)
+
+
+def test_publish_blocks_changed_draft_even_with_same_revision(tmp_path):
+    conductor, gateway, _ = _conductor(tmp_path)
+    drafted = _draft_saved(conductor)
+    gateway.estimate["entries"] = [{"type": "comment", "html": "<p>Note</p>"}]
+    result = conductor.execute(
+        operation="publish",
+        run_id=drafted["run_id"],
+        expected_state_version=drafted["summary"]["state_version"],
+        quote_request_id="quote-1",
+        expected_revision=gateway.revision,
+        idempotency_key="quote-publish-001",
+        correlation_id="quote-correlation-001",
+        customer_response="Synthetic response",
+    )
+    assert result["status"] == "conflict"
+    assert not any(name == "submit" for name, _ in gateway.calls)
