@@ -152,6 +152,25 @@ def test_native_batch_preserves_context_and_equivalent_aliases_around_malformed_
     asyncio.run(run())
 
 
+def test_native_local_identity_returns_while_caller_stays_connected():
+    async def run():
+        async with native_server() as url:
+            async with streamable_http_client(url) as (reader, writer, _):
+                async with ClientSession(reader, writer) as session:
+                    await session.initialize()
+                    result = await asyncio.wait_for(
+                        session.call_tool(
+                            "decode_vehicle_identity",
+                            {"identifier": SYNTHETIC_VIN, "live_vpic": False, "live_wmi": False},
+                        ),
+                        2,
+                    )
+                    assert result.isError is False
+                    assert result.structuredContent["processing"]["http_attempts"] == 0
+
+    asyncio.run(run())
+
+
 def test_native_ping_remains_responsive_during_provider_wait(monkeypatch):
     original = mcp_tools.decode_vehicle_identity_async
 

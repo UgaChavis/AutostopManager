@@ -62,7 +62,7 @@ def envelope(item=None):
     }
 
 
-def register(tmp_path, names):
+def register(tmp_path, names, *, workers=None, embedded=False):
     client = StoreApiClient(
         api_url="https://store.synthetic.example/internal/agent/v1",
         read_token="synthetic-read",
@@ -71,9 +71,10 @@ def register(tmp_path, names):
         max_read_attempts=1,
     )
     server = FastMCP("synthetic-native-store")
-    mcp_tools.register_manager_tools(
-        server, store=StoreState(tmp_path / "state.sqlite3"), store_client=client, include_tools=names
-    )
+    if workers is not None:
+        server.store_workers = workers
+    registrar = mcp_tools.register_manager_memory_tools if embedded else mcp_tools.register_manager_tools
+    registrar(server, store=StoreState(tmp_path / "state.sqlite3"), store_client=client, include_tools=names)
     return server._tool_manager._tools
 
 
@@ -83,14 +84,86 @@ async def drained(pool):
             await asyncio.sleep(0)
 
 
+@pytest.mark.parametrize("embedded", [False, True])
+def test_supplier_queue_and_transport_do_not_delay_ordinary_store_reads(monkeypatch, tmp_path, embedded):
+    workers = mcp_store_executor.StoreWorkers()
+    entered, release = threading.Event(), threading.Event()
+    calls = []
+    names = {"store_search", "store_entity_context"}
+
+    if not embedded:
+        names.add("parts_store_cards")
+        monkeypatch.setattr(mcp_tools, "parts_store_cards", lambda operation, **kwargs: {"ok": operation == "list"})
+    tools = register(tmp_path, names, workers=workers, embedded=embedded)
+
+    def urlopen(request, timeout):
+        parsed = urlsplit(request.full_url)
+        entity = parse_qs(parsed.query).get("entity", ["store_order"])[0]
+        calls.append(entity)
+        sourcing = entity == "store_sourcing_offer"
+        transport = store_api.store_transport_admission.get()
+        assert transport is (workers.sourcing_transport if sourcing else workers.transport)
+        assert transport.acquire()
+        try:
+            if sourcing:
+                entered.set()
+                assert not transport.acquire()
+                assert release.wait(4)
+            return BytesIO(json.dumps(envelope()).encode())
+        finally:
+            transport.release()
+
+    monkeypatch.setattr(store_api, "urlopen", urlopen)
+
+    async def run():
+        # Match StoreApiClient's entity normalization before choosing the worker.
+        first = asyncio.create_task(tools["store_search"].run({"entity": "  STORE_SOURCING_OFFER  "}))
+        waiting = asyncio.create_task(tools["store_search"].run({"entity": "store_sourcing_offer"}))
+        try:
+            async with asyncio.timeout(3):
+                while not entered.is_set() or workers.sourcing.pending_count != 2:
+                    await asyncio.sleep(0.001)
+            refused = await tools["store_search"].run({"entity": "store_sourcing_offer"})
+            assert refused["summary"]["error_code"] == "store_executor_busy"
+            assert refused["meta"]["request_dispatched"] is False
+            async with asyncio.timeout(1):
+                assert (await tools["store_search"].run({"entity": "store_order"}))["ok"] is True
+                assert (await tools["store_entity_context"].run({"entity": "store_order", "entity_id": "order-1"}))[
+                    "ok"
+                ] is True
+                if not embedded:
+                    assert (await tools["parts_store_cards"].run({"operation": "list"}))["ok"] is True
+            assert workers.status()["pending"] == {"read": 2, "stateful": 0, "transport": 1}
+            assert calls == ["store_sourcing_offer", "store_order", "store_order"]
+            waiting.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await waiting
+            assert workers.begin_drain()["drained"] is False
+            refused = await tools["store_search"].run({"entity": "store_sourcing_offer"})
+            assert refused["summary"]["error_code"] == "store_executor_draining"
+            release.set()
+            assert (await first)["ok"] is True
+            assert (await workers.drain(2))["drained"] is True
+            assert calls == ["store_sourcing_offer", "store_order", "store_order"]
+        finally:
+            release.set()
+            await asyncio.gather(first, waiting, return_exceptions=True)
+            await workers.drain(2)
+
+    try:
+        asyncio.run(run())
+    finally:
+        workers.close()
+
+
 def test_original_store_registrations_become_async_without_changing_sdk_contract(monkeypatch, tmp_path):
     instrument = mcp_tools.instrument_manager_tools
     captured = {}
 
-    def observe(server):
+    def observe(server, include_tools=None):
         for name, tool in server._tool_manager._tools.items():
             captured[name] = (tool.parameters, deepcopy(tool.parameters), tool.fn_metadata, tool.annotations)
-        instrument(server)
+        instrument(server, include_tools)
 
     monkeypatch.setattr(mcp_tools, "instrument_manager_tools", observe)
     names = mcp_store_executor.STORE_BLOCKING_TOOLS

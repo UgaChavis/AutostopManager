@@ -906,6 +906,16 @@ def _selected_decoders() -> dict[str, Callable[..., dict[str, Any]]]:
     }
 
 
+def _batch_decoder(
+    decoder: str, decoders: dict[str, Callable[..., dict[str, Any]]], expires: float
+) -> Callable[..., dict[str, Any]]:
+    if decoder == "corgi_decode":
+        from .automotive_offline import _CorgiBatchDecoder
+
+        return _CorgiBatchDecoder(expires)
+    return decoders[decoder]
+
+
 def _batch_failure_data(item: dict[str, Any] | str, decoder: str, outcome: str) -> dict[str, Any]:
     """Never fabricate a binding for a row the selected decoder would reject."""
     identifier = item.get("identifier") if isinstance(item, dict) else item
@@ -1057,9 +1067,10 @@ def decode_vehicle_batch(
     ):
         return invalid("decode_vehicle_batch", "items_or_decoder_or_deadline")
     expires = time.monotonic() + deadline
+    run = _batch_decoder(decoder, decoders, expires)
     rows: list[dict[str, Any]] = []
     for index, item in enumerate(items):
-        row = _QueuedDecode(item, decoder, decoders[decoder], expires).execute()
+        row = _QueuedDecode(item, decoder, run, expires).execute()
         rows.append({"item_index": index, "result": row})
     return _batch_response(decoder, rows, deadline)
 
@@ -1083,12 +1094,13 @@ async def decode_vehicle_batch_async(
     inherited_deadline = read_execution_deadline.get()
     if inherited_deadline is not None:
         expires = min(expires, inherited_deadline)
+    run = _batch_decoder(decoder, decoders, expires)
     for index, item in enumerate(items):
         remaining = expires - time.monotonic()
         if remaining <= 0:
             row = _expired_batch_row(decoder, item)
         else:
-            work = _QueuedDecode(item, decoder, decoders[decoder], expires)
+            work = _QueuedDecode(item, decoder, run, expires)
             row = await _run_batch_read(work)
         rows.append({"item_index": index, "result": row})
     return _batch_response(decoder, rows, deadline)

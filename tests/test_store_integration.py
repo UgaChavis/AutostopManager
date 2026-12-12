@@ -280,7 +280,8 @@ def test_unacknowledged_page_is_replayed_from_fixed_window_and_raw_cursor_is_rej
     assert stale["summary"]["error_code"] == "store_digest_ack_stale_or_foreign"
 
 
-def test_intermediate_ack_response_loss_replays_current_unacknowledged_next_page(tmp_path):
+@pytest.mark.parametrize("summary_mode", ["full", "changes_only"])
+def test_intermediate_ack_response_loss_replays_current_unacknowledged_next_page(tmp_path, summary_mode):
     store = StoreState(tmp_path / "memory.sqlite3")
     _seed_checkpoint(store)
     page_one = _digest_page(
@@ -299,7 +300,7 @@ def test_intermediate_ack_response_loss_replays_current_unacknowledged_next_page
     integration = StoreIntegration(client=client, store=store)
 
     first = integration.digest(limit=1)
-    second = integration.digest(cursor=first["page"]["next_cursor"], limit=1)
+    second = integration.digest(cursor=first["page"]["next_cursor"], limit=1, summary_mode=summary_mode)
     retry = integration.digest(cursor=first["page"]["next_cursor"], limit=1)
     checkpoint = store.get_store_checkpoint()
 
@@ -308,7 +309,13 @@ def test_intermediate_ack_response_loss_replays_current_unacknowledged_next_page
     assert retry["meta"]["replayed_delivery"] is True
     assert client.calls == [
         {"baseline": False, "since": None, "cursor": "cursor-0", "limit": 1},
-        {"baseline": False, "since": None, "cursor": "page-2", "limit": 1},
+        {
+            "baseline": False,
+            "since": None,
+            "cursor": "page-2",
+            "limit": 1,
+            **({"summary_mode": "changes_only"} if summary_mode == "changes_only" else {}),
+        },
         {"baseline": False, "since": None, "cursor": "page-2", "limit": 1},
     ]
     assert checkpoint["cursor"] == "cursor-0"
@@ -622,6 +629,18 @@ def test_digest_rejects_arbitrary_checkpoint_stream(tmp_path):
     assert result["status"] == "blocked"
     assert result["summary"]["error_code"] == "invalid_store_digest_stream"
     assert client.calls == []
+
+
+def test_digest_rejects_unknown_summary_mode_before_creating_checkpoint(tmp_path):
+    path = tmp_path / "memory.sqlite3"
+    client = _DigestClient([])
+
+    result = StoreIntegration(client=client, store=StoreState(path)).digest(summary_mode="unknown")
+
+    assert result["status"] == "blocked"
+    assert result["summary"]["error_code"] == "invalid_store_digest_summary_mode"
+    assert client.calls == []
+    assert not path.exists()
 
 
 def test_management_action_runs_contract_pre_read_and_dry_run_with_correlation(tmp_path):

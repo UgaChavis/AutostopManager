@@ -1,14 +1,17 @@
 from __future__ import annotations
 
 from copy import deepcopy
+from hashlib import sha256
 import json
 
 import pytest
 
 from autostop_manager.storage import StoreState
+from autostop_manager.store_owner_api import OwnerCapability, _http_error
 from autostop_manager.store_quote_conductor import (
     StoreQuoteConductor,
     StoreQuoteOwnerApi,
+    _estimate_entries_contract_hash,
     assess_quote_evidence,
 )
 
@@ -23,6 +26,7 @@ _ENTRIES = [
         "manufacturer": "TEST",
         "quantity": 1,
         "delivery": "2 days",
+        "sourcingProof": "other",
         "cost": "1300.00",
         "requestItemId": "item-1",
         "source": "original_request",
@@ -39,6 +43,21 @@ _EVIDENCE = {
     "offer_count": 2,
     "handoff_reasons": [],
 }
+
+
+def _quote_http_rejection(*, operation_id, route_suffix, status, code, mode):
+    capability = OwnerCapability(
+        operation_id=operation_id,
+        method="POST",
+        path_template=f"/api/v1/admin/quote-requests/{{quote_request_id}}/estimate-draft:{route_suffix}",
+        risk="write",
+        request_content_types=("application/json",),
+        request_required=True,
+        path_parameters=("quote_request_id",),
+    )
+    detail = {"code": code, "message": "Synthetic private Store message"}
+    raw = json.dumps({"error": detail, "detail": detail}).encode()
+    return _http_error(status, raw, is_write=mode == "apply", capability=capability)
 
 
 class _QuoteGateway:
@@ -65,6 +84,7 @@ class _QuoteGateway:
                 "revision": self.revision,
                 "status": self.status,
                 "convertedOrderId": self.converted_order_id,
+                "convertedOrderStatus": "UNDER_REVIEW" if self.converted_order_id else None,
                 "hasQuoteOffers": self.has_offers,
                 "estimate": deepcopy(self.estimate),
             },
@@ -111,12 +131,13 @@ class _QuoteGateway:
         self.calls.append(("submit", deepcopy(kwargs)))
         if kwargs["mode"] == "apply":
             self.revision = "revision-3"
-            self.status = "WAITING_FOR_APPROVAL"
             assert self.estimate is not None
+            self.status = "WAITING_FOR_APPROVAL" if self.estimate["entries"] else "DECLINED"
             for entry in self.estimate["entries"]:
                 if entry.get("type") == "position":
                     entry["warranty"] = "Configured Store warranty"
             self.estimate["publishedSnapshotHash"] = _SNAPSHOT_HASH
+            self.estimate["publishedResponseHash"] = sha256(kwargs["customer_response"].strip().encode()).hexdigest()
         return {"ok": True, "summary": {"dry_run_proof": "d" * 64}}
 
     def reopen_estimate(self, **kwargs) -> dict:
@@ -126,6 +147,7 @@ class _QuoteGateway:
             self.status = "WAITING_FOR_QUOTE"
             assert self.estimate is not None
             self.estimate["publishedSnapshotHash"] = None
+            self.estimate["publishedResponseHash"] = None
         return {"ok": True, "summary": {"dry_run_proof": "e" * 64}}
 
     def confirm_estimate_order_from_telegram(self, **kwargs) -> dict:
@@ -217,7 +239,136 @@ def _published(conductor: StoreQuoteConductor) -> dict:
     return result
 
 
-def test_conductor_runs_verified_estimate_to_one_waiting_payment_order_without_ledger_pii(tmp_path):
+def test_conductor_uses_separate_keys_for_preview_and_apply(tmp_path):
+    conductor, gateway, _store = _conductor(tmp_path)
+    drafted = _draft_saved(conductor)
+    customer_response = " \t" + ("Я" * 247) + "\n" + ("Ю" * 248) + "\r\n"
+    assert len(customer_response) == 500
+    request = {
+        "operation": "publish",
+        "quote_request_id": "quote-1",
+        "run_id": drafted["run_id"],
+        "expected_state_version": drafted["summary"]["state_version"],
+        "expected_revision": "revision-2",
+        "correlation_id": "quote-correlation-001",
+        "customer_response": customer_response,
+    }
+
+    preview = conductor.execute(**request, mode="dry_run", idempotency_key="quote-preview-001")
+    assert preview["ok"] and preview["status"] == "planned"
+    assert gateway.status == "WAITING_FOR_QUOTE"
+    applied = conductor.execute(**request, mode="apply", idempotency_key="quote-publish-001")
+    assert applied["ok"] and applied["summary"]["phase"] == "published"
+    calls = [kwargs for name, kwargs in gateway.calls if name == "submit"]
+    assert [(call["mode"], call["idempotency_key"]) for call in calls] == [
+        ("dry_run", "quote-preview-001.dry"),
+        ("dry_run", "quote-publish-001.dry"),
+        ("apply", "quote-publish-001"),
+    ]
+    assert {call["correlation_id"] for call in calls} == {request["correlation_id"]}
+    assert {call["customer_response"] for call in calls} == {customer_response}
+
+
+@pytest.mark.parametrize("customer_response", [" \t\n", ("Я" * 500) + "\n"])
+def test_conductor_rejects_invalid_response_before_store_request(tmp_path, customer_response):
+    conductor, gateway, _store = _conductor(tmp_path)
+    drafted = _draft_saved(conductor)
+    gateway.calls.clear()
+    result = conductor.execute(
+        operation="publish",
+        quote_request_id="quote-1",
+        run_id=drafted["run_id"],
+        expected_state_version=drafted["summary"]["state_version"],
+        expected_revision="revision-2",
+        idempotency_key="quote-publish-001",
+        correlation_id="quote-correlation-001",
+        customer_response=customer_response,
+    )
+    assert result["summary"]["error_code"] == "store_quote_conductor_publish_input_invalid"
+    assert gateway.calls == []
+
+
+def test_conductor_stops_before_apply_on_dry_run_revision_conflict(tmp_path, monkeypatch):
+    conductor, gateway, _store = _conductor(tmp_path)
+    drafted = _draft_saved(conductor)
+    calls = []
+
+    def submit_estimate(**kwargs):
+        calls.append(kwargs["mode"])
+        return {
+            "ok": False,
+            "status": "conflict",
+            "error": {"code": "store_owner_expected_revision_stale"},
+        }
+
+    monkeypatch.setattr(gateway, "submit_estimate", submit_estimate)
+    result = conductor.execute(
+        operation="publish",
+        quote_request_id="quote-1",
+        run_id=drafted["run_id"],
+        expected_state_version=drafted["summary"]["state_version"],
+        expected_revision=gateway.revision,
+        idempotency_key="quote-publish-stale-001",
+        correlation_id="quote-correlation-001",
+        customer_response="client-visible response",
+    )
+
+    assert result["status"] == "conflict"
+    assert result["summary"]["error_code"] == "store_owner_expected_revision_stale"
+    assert result["summary"]["phase"] == drafted["summary"]["phase"]
+    assert calls == ["dry_run"]
+
+
+@pytest.mark.parametrize("operation", ["publish", "order"])
+@pytest.mark.parametrize(("failure_mode", "revision_changed"), [("dry_run", False), ("apply", False), ("apply", True)])
+def test_delivery_term_http_rejection_requires_unchanged_readback(
+    tmp_path, monkeypatch, failure_mode, revision_changed, operation
+):
+    conductor, gateway, _store = _conductor(tmp_path)
+    published = operation == "order"
+    ready = _published(conductor) if published else _draft_saved(conductor)
+    method = "confirm_estimate_order_from_telegram" if published else "submit_estimate"
+
+    def expired(**kwargs):
+        if kwargs["mode"] == failure_mode:
+            if revision_changed:
+                gateway.revision = "concurrent-revision"
+            return _quote_http_rejection(
+                operation_id=method,
+                route_suffix="confirm-telegram" if published else "submit",
+                status=409,
+                code="QUOTE_ESTIMATE_DELIVERY_EXPIRED",
+                mode=kwargs["mode"],
+            )
+        assert kwargs["mode"] == "dry_run"
+        return {"ok": True, "summary": {"dry_run_proof": "d" * 64}}
+
+    monkeypatch.setattr(gateway, method, expired)
+    response = conductor.execute(
+        operation=operation,
+        quote_request_id="quote-1",
+        run_id=ready["run_id"],
+        expected_state_version=ready["summary"]["state_version"],
+        expected_revision=gateway.revision,
+        idempotency_key="quote-delivery-rejection-test",
+        correlation_id="quote-correlation-001",
+        customer_response="client-visible response",
+        published_snapshot_hash=_SNAPSHOT_HASH,
+        consent_context_hash="e" * 64,
+    )
+    if revision_changed:
+        assert response["status"] == "compensating"
+        assert response["summary"]["error_code"] == "store_quote_conductor_readback_mismatch"
+    else:
+        assert response["status"] == "conflict"
+        assert response["summary"]["error_code"] == "QUOTE_ESTIMATE_DELIVERY_EXPIRED"
+        assert response["summary"]["phase"] == ready["summary"]["phase"]
+        assert response["next_actions"] == ["reopen_estimate" if published else "refresh_evidence_and_replace_estimate"]
+    assert "Synthetic private" not in json.dumps(response)
+    assert gateway.converted_order_id is None
+
+
+def test_conductor_runs_verified_estimate_to_one_order_under_review_without_ledger_pii(tmp_path):
     conductor, gateway, store = _conductor(tmp_path)
     published = _published(conductor)
 
@@ -233,10 +384,11 @@ def test_conductor_runs_verified_estimate_to_one_waiting_payment_order_without_l
         published_snapshot_hash=_SNAPSHOT_HASH,
     )
     assert ordered["ok"] is True
-    assert ordered["summary"]["phase"] == "waiting_payment"
+    assert ordered["summary"]["phase"] == "order_under_review"
+    assert ordered["next_actions"] == ["verify_exact_order_fulfillment_and_payment_status"]
     assert ordered["summary"]["technical_review"] == {
         "route_version": "store_quote_conductor_v1",
-        "outcome": "waiting_payment",
+        "outcome": "order_under_review",
         "failure_class": "none",
         "offers": 2,
         "entries": 1,
@@ -244,6 +396,13 @@ def test_conductor_runs_verified_estimate_to_one_waiting_payment_order_without_l
     }
     assert [name for name, _ in gateway.calls].count("confirm") == 2
     assert gateway.status == "APPROVED"
+    declined = conductor.execute(
+        operation="decline",
+        quote_request_id="quote-1",
+        run_id=ordered["run_id"],
+        expected_state_version=ordered["summary"]["state_version"],
+    )
+    assert not declined["ok"] and declined["summary"]["phase"] == "order_under_review"
 
     persisted = store.get_manager_run(ordered["run_id"], include_events=True, include_external_steps=True)
     serialized = json.dumps(persisted, ensure_ascii=False)
@@ -268,6 +427,153 @@ def test_conductor_accepts_owner_canonical_draft_and_store_owned_warranty(tmp_pa
     persisted = store.get_manager_run(published["run_id"], include_events=False, include_external_steps=True)
     assert persisted["item"]["status"] == "executing"
     assert persisted["item"]["checkpoint"]["phase"] == "published"
+
+
+def test_estimate_consent_binds_supplier_deadline_across_owner_readback():
+    entries = deepcopy(_ENTRIES)
+    entries[0]["deliveryValidUntil"] = "2026-12-05T00:45:00+07:00"
+    readback = deepcopy(entries)
+    readback[0]["deliveryValidUntil"] = "2026-12-04T17:45:00+00:00"
+    assert _estimate_entries_contract_hash(entries) == _estimate_entries_contract_hash(readback)
+
+    readback[0]["deliveryValidUntil"] = "2026-12-04T17:50:00+00:00"
+    assert _estimate_entries_contract_hash(entries) != _estimate_entries_contract_hash(readback)
+    assert _estimate_entries_contract_hash(entries) != _estimate_entries_contract_hash(_ENTRIES)
+
+
+def test_estimate_hash_binds_store_proof_without_requiring_deadline_to_be_transcribed():
+    entries = deepcopy(_ENTRIES)
+    entries[0]["sourcingProof"] = "berg.synthetic." + "a" * 64
+    readback = deepcopy(entries)
+    readback[0]["deliveryValidUntil"] = "2026-12-04T17:45:00+00:00"
+    assert _estimate_entries_contract_hash(entries) == _estimate_entries_contract_hash(readback)
+    readback[0]["sourcingProof"] = "berg.synthetic." + "b" * 64
+    assert _estimate_entries_contract_hash(entries) != _estimate_entries_contract_hash(readback)
+
+
+def test_replacing_a_saved_draft_requires_renewed_evidence(tmp_path):
+    conductor, gateway, _store = _conductor(tmp_path)
+    saved = _draft_saved(conductor)
+    scope = {"run_id": saved["run_id"], "quote_request_id": "quote-1"}
+    version = saved["summary"]["state_version"]
+    replacement = {
+        "expected_revision": gateway.revision,
+        "idempotency_key": "quote-replacement-001",
+        "correlation_id": "quote-correlation-001",
+        "entries": deepcopy(_ENTRIES),
+        "coverage": deepcopy(_COVERAGE),
+    }
+
+    blocked = conductor.execute(operation="draft", **scope, expected_state_version=version, **replacement)
+    assert blocked["summary"]["error_code"] == "store_quote_conductor_draft_phase_invalid"
+
+    renewed = conductor.execute(
+        operation="evidence", **scope, expected_state_version=version, evidence=deepcopy(_EVIDENCE)
+    )
+    assert renewed["summary"]["phase"] == "evidence_ready", renewed
+    version = renewed["summary"]["state_version"]
+    without_source = deepcopy(replacement)
+    without_source["entries"][0].pop("sourcingProof")
+    rejected = conductor.execute(operation="draft", **scope, expected_state_version=version, **without_source)
+    assert rejected["summary"]["error_code"] == "store_quote_conductor_sourcing_proof_required"
+
+    saved_again = conductor.execute(operation="draft", **scope, expected_state_version=version, **replacement)
+    assert saved_again["summary"]["phase"] == "draft_saved", saved_again
+
+
+@pytest.mark.parametrize("failure_mode", ["dry_run", "apply"])
+def test_rejected_draft_can_only_retry_after_updating_evidence(tmp_path, monkeypatch, failure_mode):
+    conductor, gateway, store = _conductor(tmp_path)
+    ready = _evidence_ready(conductor)
+    replace = gateway.replace_estimate_draft
+    stale = True
+
+    def guarded_replace(**kwargs):
+        if stale and kwargs["mode"] == failure_mode:
+            return _quote_http_rejection(
+                operation_id="replace_estimate_draft",
+                route_suffix="replace",
+                status=409,
+                code="QUOTE_ESTIMATE_SOURCING_CHANGED",
+                mode=kwargs["mode"],
+            )
+        return replace(**kwargs)
+
+    monkeypatch.setattr(gateway, "replace_estimate_draft", guarded_replace)
+    scope = {"run_id": ready["run_id"], "quote_request_id": "quote-1"}
+    request = {
+        **scope,
+        "operation": "draft",
+        "expected_revision": gateway.revision,
+        "correlation_id": "quote-correlation-001",
+        "entries": deepcopy(_ENTRIES),
+        "coverage": deepcopy(_COVERAGE),
+    }
+    rejected = conductor.execute(
+        **request, expected_state_version=ready["summary"]["state_version"], idempotency_key="draft-old-evidence"
+    )
+    assert rejected["summary"]["error_code"] == "QUOTE_ESTIMATE_SOURCING_CHANGED"
+    assert rejected["summary"]["phase"] == "revision_needed"
+    assert rejected["next_actions"] == ["refresh_evidence_and_replace_estimate"]
+    checkpoint = store.get_manager_run(ready["run_id"])["item"]["checkpoint"]
+    assert "evidence_hash" not in checkpoint
+
+    stale = False
+    blocked = conductor.execute(
+        **request, expected_state_version=rejected["summary"]["state_version"], idempotency_key="draft-retry-too-soon"
+    )
+    assert blocked["summary"]["error_code"] == "store_quote_conductor_draft_phase_invalid"
+    refreshed = conductor.execute(
+        operation="evidence",
+        **scope,
+        expected_state_version=rejected["summary"]["state_version"],
+        evidence={**_EVIDENCE, "offer_count": 3},
+    )
+    assert refreshed["summary"]["phase"] == "evidence_ready", refreshed
+    saved = conductor.execute(
+        **request, expected_state_version=refreshed["summary"]["state_version"], idempotency_key="draft-new-evidence"
+    )
+    assert saved["ok"] is True
+    assert saved["summary"]["phase"] == "draft_saved"
+    checkpoint = store.get_manager_run(ready["run_id"])["item"]["checkpoint"]
+    assert checkpoint["counts"]["offers"] == 3
+
+
+@pytest.mark.parametrize("observed_response", ["exact", "other", "legacy"])
+def test_uncertain_publication_requires_matching_customer_response(tmp_path, monkeypatch, observed_response):
+    conductor, gateway, _store = _conductor(tmp_path)
+    saved = _draft_saved(conductor)
+    submit = gateway.submit_estimate
+    expected_response = "Деталь можно забрать 5 декабря 2026 года до 14:00."
+
+    def interrupted_submit(**kwargs):
+        if kwargs["mode"] == "dry_run":
+            return submit(**kwargs)
+        if observed_response == "other":
+            kwargs["customer_response"] = "Деталь можно забрать 7 декабря 2026 года до 17:00."
+        submit(**kwargs)
+        if observed_response == "legacy":
+            del gateway.estimate["publishedResponseHash"]
+        return {"ok": False, "meta": {"outcome_uncertain": True, "readback_required": True}}
+
+    monkeypatch.setattr(gateway, "submit_estimate", interrupted_submit)
+    result = conductor.execute(
+        operation="publish",
+        quote_request_id="quote-1",
+        run_id=saved["run_id"],
+        expected_state_version=saved["summary"]["state_version"],
+        expected_revision=gateway.revision,
+        idempotency_key="quote-verify-response",
+        correlation_id="quote-correlation-001",
+        customer_response=expected_response,
+    )
+    assert result["ok"] is (observed_response == "exact"), result
+    if observed_response == "exact":
+        assert result["summary"]["readback_verified"] is True
+    else:
+        assert result["status"] == "compensating"
+        assert result["summary"]["error_code"] == "store_quote_conductor_readback_mismatch"
+    assert [args["mode"] for name, args in gateway.calls if name == "submit"] == ["dry_run", "apply"]
 
 
 @pytest.mark.parametrize("readback_available", [True, False])
@@ -722,6 +1028,7 @@ def test_store_quote_owner_api_uses_only_approved_operations_and_a_prepared_plan
     assert client.invoke_calls[0]["mode"] == "read"
     assert client.invoke_calls[3]["owner_intent"] == "store_quote_conductor_reopen_estimate"
     assert all(call["expected_plan_hash"] == "b" * 64 for call in client.invoke_calls)
+    assert [call["_use_server_dry_run_revision"] for call in client.invoke_calls] == [False, True, False, False, False]
 
 
 def test_store_quote_owner_api_reopen_uses_no_request_body():
@@ -785,3 +1092,145 @@ def test_store_quote_owner_api_fails_closed_before_invoke_when_the_operation_con
     assert blocked["ok"] is False
     assert blocked["summary"]["error_code"] == "store_quote_owner_operation_contract_changed"
     assert changed_client.invoke_calls == []
+
+
+def test_verified_refusal_does_not_claim_fictitious_offers_or_permit_order(tmp_path):
+    conductor, gateway, store = _conductor(tmp_path)
+    run = _start(conductor)
+
+    def invoke(operation, revision="", **kwargs):
+        return conductor.execute(
+            operation=operation,
+            run_id=run["run_id"],
+            expected_state_version=run["summary"]["state_version"],
+            expected_revision=revision,
+            quote_request_id="quote-1",
+            idempotency_key=f"quote-{operation}-001",
+            correlation_id="quote-correlation-001",
+            **kwargs,
+        )
+
+    run = invoke("evidence", evidence={"offer_count": 0, "recommendation_basis": "no_offer"})
+    assert run["ok"], run
+    assert not invoke("draft", "revision-1", entries=deepcopy(_ENTRIES), coverage=deepcopy(_COVERAGE))["ok"]
+    assert not invoke("draft", "revision-1", entries=[], coverage=deepcopy(_COVERAGE))["ok"]
+    run = invoke(
+        "draft",
+        "revision-1",
+        entries=[],
+        coverage=[{"requestItemId": "item-1", "state": "DECLINED", "clientReason": "Synthetic unavailable"}],
+    )
+    assert run["ok"], run
+    run = invoke("publish", "revision-2", customer_response="No suitable part found")
+    assert run["ok"] and run["summary"]["phase"] == "decline_published", run
+    assert run["summary"]["technical_review"]["offers"] == 0
+    assert run["verification"]["readback_verified"] is True
+    assert run["summary"]["revision_sha256"] == sha256(b"revision-3").hexdigest()
+    assert gateway.status == "DECLINED"
+    assert not invoke(
+        "order", "revision-3", consent_context_hash=_CONSENT_HASH, published_snapshot_hash=_SNAPSHOT_HASH
+    )["ok"]
+    assert not any(name == "confirm" for name, _ in gateway.calls)
+    assert "Synthetic unavailable" not in json.dumps(store.get_manager_run(run["run_id"], include_events=True))
+
+
+@pytest.mark.parametrize(
+    "purchase,delivery,expenses,lower,upper",
+    [
+        (700, 0, 0, 100000, 100000),
+        ("690.05", "9.90", "0.05", 100000, 100000),
+        ("0.01", 0, 0, 1, 2),
+    ],
+)
+def test_price_preview_is_offline_and_does_not_pick_rounding(purchase, delivery, expenses, lower, upper):
+    conductor = StoreQuoteConductor(store=None, gateway=None)
+    amounts = {"purchase": purchase, "delivery": delivery, "expenses": expenses}
+    assert not conductor.execute(operation="price_preview", evidence=amounts)["ok"]
+    result = conductor.execute(operation="price_preview", mode="dry_run", evidence=amounts)
+    assert result["ok"]
+    summary = result["summary"]
+    assert summary["price_kopecks"] == (lower if lower == upper else None)
+    assert (summary["lower_kopecks"], summary["upper_kopecks"]) == (lower, upper)
+    assert summary["rounding_required"] == (lower != upper)
+
+
+@pytest.mark.parametrize("amount", [None, True, -1, "1.001", "NaN", 0, "1e2", "", 10**10, 1.1])
+def test_price_preview_rejects_invalid_cost_or_missing_terms(amount):
+    conductor = StoreQuoteConductor(store=None, gateway=None)
+    for terms in ({"purchase": amount, "delivery": 0, "expenses": 0}, {"purchase": 700, "expenses": 0}):
+        assert not conductor.execute(operation="price_preview", mode="dry_run", evidence=terms)["ok"]
+
+
+def test_explicit_preview_cannot_create_or_transition_quote_run(tmp_path, monkeypatch):
+    conductor, gateway, store = _conductor(tmp_path)
+    blocked = conductor.execute(
+        operation="start",
+        mode="dry_run",
+        quote_request_id="quote-1",
+        idempotency_key="quote-start-001",
+        correlation_id="quote-correlation-001",
+    )
+    assert not blocked["ok"] and not gateway.calls and not blocked["run_id"]
+    ready = _evidence_ready(conductor)
+    run_id = ready["run_id"]
+    before = store.get_manager_run(run_id, include_events=True)
+    args = {
+        "operation": "draft",
+        "mode": "dry_run",
+        "run_id": run_id,
+        "expected_state_version": ready["summary"]["state_version"],
+        "quote_request_id": "quote-1",
+        "expected_revision": gateway.revision,
+        "idempotency_key": "quote-draft-001",
+        "correlation_id": "quote-correlation-001",
+        "entries": deepcopy(_ENTRIES),
+        "coverage": deepcopy(_COVERAGE),
+    }
+    gateway.has_offers = True
+    assert conductor.execute(**args)["status"] == "conflict"
+    assert store.get_manager_run(run_id, include_events=True) == before
+    gateway.has_offers = False
+    monkeypatch.setattr(
+        gateway,
+        "replace_estimate_draft",
+        lambda **kw: {"ok": False, "error": {"code": "QUOTE_ESTIMATE_DELIVERY_EXPIRED"}},
+    )
+    assert not conductor.execute(**args)["ok"]
+    assert store.get_manager_run(run_id, include_events=True) == before
+
+
+def test_comment_only_draft_cannot_turn_positive_evidence_into_a_refusal(tmp_path):
+    conductor, gateway, _ = _conductor(tmp_path)
+    ready = _evidence_ready(conductor)
+    comment = {"type": "comment", "html": "<p>Note</p>"}
+    result = conductor.execute(
+        operation="draft",
+        run_id=ready["run_id"],
+        expected_state_version=ready["summary"]["state_version"],
+        quote_request_id="quote-1",
+        expected_revision=gateway.revision,
+        idempotency_key="quote-draft-001",
+        correlation_id="quote-correlation-001",
+        entries=[comment],
+        coverage=[{"requestItemId": "item-1", "state": "DECLINED", "clientReason": "No stock"}],
+    )
+    assert not result["ok"]
+    assert not any(name == "replace" for name, _ in gateway.calls)
+
+
+def test_publish_blocks_changed_draft_even_with_same_revision(tmp_path):
+    conductor, gateway, _ = _conductor(tmp_path)
+    drafted = _draft_saved(conductor)
+    gateway.estimate["entries"] = [{"type": "comment", "html": "<p>Note</p>"}]
+    result = conductor.execute(
+        operation="publish",
+        run_id=drafted["run_id"],
+        expected_state_version=drafted["summary"]["state_version"],
+        quote_request_id="quote-1",
+        expected_revision=gateway.revision,
+        idempotency_key="quote-publish-001",
+        correlation_id="quote-correlation-001",
+        customer_response="Synthetic response",
+    )
+    assert result["status"] == "conflict"
+    assert not any(name == "submit" for name, _ in gateway.calls)

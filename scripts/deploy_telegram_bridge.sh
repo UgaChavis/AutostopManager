@@ -7,6 +7,7 @@ BRANCH="AutostopManager"
 usage() {
   printf 'usage: %s --account personal [revision]\n       %s --account work --no-start [revision]\n' "$0" "$0" >&2
   printf '%s\n' 'Work requires --no-start for compatibility. Deployment enables and starts the bridge.' \
+    'Code-only work release on a shared MNG1 interpreter: add --reuse-runtime.' \
     'The bridge uses the existing inbound configuration.' >&2
 }
 
@@ -17,11 +18,15 @@ fi
 account="$2"
 shift 2
 no_start=0
+reuse_runtime=0
 revision=""
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --no-start)
       no_start=1
+      ;;
+    --reuse-runtime)
+      reuse_runtime=1
       ;;
     --*)
       usage
@@ -65,6 +70,10 @@ case "${account}" in
     ;;
 esac
 
+if [[ "${reuse_runtime}" -eq 1 && "${account}" != "work" ]]; then
+  echo "ERROR: --reuse-runtime requires the work account" >&2
+  exit 2
+fi
 if [[ "${no_start}" -eq 1 && "${account}" != "work" ]]; then
   echo "ERROR: --no-start is available only for the work account" >&2
   exit 2
@@ -92,7 +101,7 @@ work_runtime_alias_target() {
 }
 
 if [[ "${account}" == "work" ]]; then
-  if [[ -e "${release_root}/current" ]] && ! work_runtime_alias_target "${venv_root}" 1 >/dev/null; then
+  if [[ "${reuse_runtime}" -eq 0 && -e "${release_root}/current" ]] && ! work_runtime_alias_target "${venv_root}" 1 >/dev/null; then
     echo "ERROR: existing work Telegram release requires a valid previous runtime venv alias" >&2
     exit 1
   fi
@@ -213,9 +222,52 @@ if [[ -e "${release_dir}" || -L "${release_dir}" ]]; then
   exit 1
 fi
 
+shared_work_python() {
+  local bridge_python wake_python runtime
+  bridge_python="$(bash "${SOURCE_DIR}/scripts/work-telegram-python.sh" bridge)" || return 1
+  wake_python="$(bash "${SOURCE_DIR}/scripts/work-telegram-python.sh" wake)" || return 1
+  [[ "${bridge_python}" == "${wake_python}" && -x "${bridge_python}" ]] || return 1
+  [[ "${bridge_python}" =~ ^/opt/autostop-manager-cold-releases/[0-9a-f]{40}/venv/bin/python$ ]] || return 1
+  runtime="${bridge_python%/bin/python}"
+  [[ "$(readlink -e -- "${runtime}")" == "${runtime}" ]] || return 1
+  printf '%s\n' "${bridge_python}"
+}
+
+check_shared_work_runtime() {
+  local python
+  python="$(shared_work_python)" || return 1
+  [[ "${python}" == "${venv_root}/bin/python" ]] || return 1
+  sudo -u "${service_user}" /usr/bin/timeout 25s "${python}" -I -B - "${staging_dir}" <<'PYTHON'
+import sys
+from importlib.metadata import version
+from pathlib import Path
+from telethon.network.mtprotosender import MTProtoSender
+
+sys.path.insert(0, sys.argv[1])
+from autostop_manager import telegram_bridge as bridge
+from autostop_manager import telegram_wake
+
+if (
+    Path(bridge.__file__).resolve().parents[1] != Path(sys.argv[1])
+    or Path(telegram_wake.__file__).resolve().parents[1] != Path(sys.argv[1])
+    or not bridge._supported_reconnect_tracking()
+    or not callable(getattr(MTProtoSender, "_start_reconnect", None))
+    or version("websockets") != "15.0.1"
+):
+    raise SystemExit(1)
+PYTHON
+}
+
 prepare_work_runtime_candidate() {
   local candidate_manifest require_previous_venv=0
   [[ "${account}" == "work" ]] || return 0
+  if [[ "${reuse_runtime}" -eq 1 ]]; then
+    [[ -n "${previous_release}" && -f "${unit_path}" && ! -L "${unit_path}" ]] || return 1
+    local effective
+    effective="$(shared_work_python)" || return 1
+    venv_root="${effective%/bin/python}"
+    return 0
+  fi
   work_runtime_dir="${work_runtime_root}/${revision}"
   candidate_work_venv="${work_runtime_dir}/venv"
   candidate_work_model="${work_runtime_dir}/model"
@@ -263,7 +315,7 @@ restore_work_runtime_link() {
 }
 
 activate_work_runtime() {
-  [[ "${account}" == "work" ]] || return 0
+  [[ "${account}" == "work" && "${reuse_runtime}" -eq 0 ]] || return 0
   switch_work_runtime_link "${venv_root}" "${candidate_work_venv}" || return 1
   work_runtime_switched=1
   if ! switch_work_runtime_link "${work_model_link}" "${candidate_work_model}"; then
@@ -668,12 +720,15 @@ try:
     connection = sqlite3.connect(database.as_uri() + "?mode=ro", uri=True, timeout=1)
     try:
         metadata = dict(connection.execute(
-            "SELECT key,value FROM metadata WHERE key IN ('schema_version','work_account_peer_id')"
+            "SELECT key,value FROM metadata WHERE key IN ('schema_version','work_account_peer_id','transport_receipts_v1')"
         ))
     finally:
         connection.close()
     if metadata.get("schema_version") not in {str(version) for version in versions}:
         raise ValueError("unsupported_inbox_contract")
+    if "transport_receipts_v1" in metadata:
+        if not (package.parent / "scripts/migrate-work-telegram-receipts.py").is_file():
+            raise ValueError("unsupported_receipt_storage")
     if "work_account_peer_id" in metadata:
         bridge = ast.parse((package / "telegram_bridge.py").read_text())
         starts_bound_account = any(
@@ -732,7 +787,7 @@ restore_previous_release_assets() {
   rollback_link="${release_root}/.rollback-${release_id}"
   ln -s "${previous_release}" "${rollback_link}" || return 1
   mv -Tf -- "${rollback_link}" "${current_link}" || return 1
-  if ! install -o root -g root -m 0644 "${previous_release}/${unit_relative_path}" "${unit_path}"; then
+  if [[ "${reuse_runtime}" -eq 0 ]] && ! install -o root -g root -m 0644 "${previous_release}/${unit_relative_path}" "${unit_path}"; then
     return 1
   fi
   restore_media_wrapper || return 1
@@ -741,10 +796,13 @@ restore_previous_release_assets() {
 
 activate_new_release_assets() {
   local next_link
-  if ! install -o root -g root -m 0644 "${release_dir}/${unit_relative_path}" "${unit_path}"; then
+  if [[ "${reuse_runtime}" -eq 0 ]] && ! install -o root -g root -m 0644 "${release_dir}/${unit_relative_path}" "${unit_path}"; then
     return 1
   fi
   if ! systemctl daemon-reload; then
+    return 1
+  fi
+  if [[ "${reuse_runtime}" -eq 1 && "$(shared_work_python)" != "${venv_root}/bin/python" ]]; then
     return 1
   fi
   activate_work_runtime || return 1
@@ -833,6 +891,10 @@ if [[ "${account}" == "work" ]]; then
     echo "durable_inbox_rollback_preflight_incompatible=true" >&2
     exit 1
   fi
+fi
+if [[ "${reuse_runtime}" -eq 1 ]] && ! check_shared_work_runtime; then
+  echo "work_telegram_shared_runtime_incompatible=true" >&2
+  exit 1
 fi
 if ! backup_initial_release_assets; then
   echo "ERROR: existing Telegram release assets cannot be safely backed up" >&2

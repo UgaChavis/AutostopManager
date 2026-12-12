@@ -88,8 +88,9 @@ def test_title_masks_a_right_boundary_vin_with_a_whole_label(catalog, visible):
     assert "A" not in hit["title"].replace(LABEL, "")
 
 
-def test_pdf_previous_masks_both_edges_of_the_original_selected_context(catalog):
-    previous = "p" * 250 + " " + "A" * 17 + " " + "." * 74 + " " + "B" * 17 + " tail"
+@pytest.mark.parametrize("suffix", ["", " longer row" * 512], ids=["ordinary-line", "long-line"])
+def test_pdf_previous_masks_both_edges_of_the_original_selected_context(catalog, suffix):
+    previous = "p" * 250 + " " + "A" * 17 + " " + "." * 74 + " " + "B" * 17 + " tail" + suffix
     path = catalog("\f[PAGE 7]\n" + previous + "\nDEMO-PART found\n")
 
     hit = _hit(path, locator={"page": 7})
@@ -97,6 +98,24 @@ def test_pdf_previous_masks_both_edges_of_the_original_selected_context(catalog)
     context = hit["excerpt"].split(" | ", 1)[0]
     assert context.count(LABEL) == 2 and len(context) <= 100
     assert "A" not in context.replace(LABEL, "") and "B" not in context.replace(LABEL, "")
+
+
+def test_pdf_previous_context_is_redacted_only_when_used(catalog, monkeypatch):
+    vin = "A" * 17
+    lines = ["\f[PAGE 7]", *(["Unrelated catalog row"] * 128), f"\tHeading  {vin}", "\u2003\t", "DEMO-PART"]
+    path = catalog("\n".join(lines) + "\n")
+    calls = []
+    redact = catalogs._redact_match_window
+
+    def observed(window, left, right):
+        calls.append(window)
+        return redact(window, left, right)
+
+    monkeypatch.setattr(catalogs, "_redact_match_window", observed)
+
+    last_line = len(lines)
+    assert catalogs._pdf_locators(path, {last_line}, time.monotonic() + 3) == {last_line: (7, f"Heading {LABEL}")}
+    assert calls == [f"Heading {vin}"]
 
 
 def test_metadata_controls_keep_invalid_tokens_and_budget_complete_labels():

@@ -37,6 +37,7 @@ def backup(path, artifacts):
 
 @pytest.fixture
 def lab(tmp_path, monkeypatch):
+    monkeypatch.setattr(joint, "available_kib", lambda: 500000)
     root = tmp_path / "coordinator"
     root.mkdir(mode=0o700)
     directory = root / ID
@@ -133,6 +134,10 @@ def test_checkpoint_accept_and_open(lab):
     capture()
     assert run("checkpoint", store) == "checkpointed"
     receipt = joint.read_json(directory / "receipt.json")
+    assert [row["action"] for row in receipt["host_actions"]] == ["hold", "snapshot"]
+    for observation in receipt["host_actions"]:
+        assert observation["available_kib_before"] == observation["available_kib_after"] == 500000
+        assert observation["elapsed_ms"] >= 0 and observation["unix_start"] > 0
     assert receipt["store_manifest_sha256"] == joint.digest(store / "SHA256SUMS")
     assert receipt["manager_manifest_sha256"] == joint.digest(directory / "backup/SHA256SUMS")
     assert run("activate") == "activated"
@@ -243,3 +248,12 @@ def test_recipe_validation_precedes_command_execution(tmp_path):
     joint.write_json(plan_path, {"host_commands_sha256": joint.digest(recipe_path)})
     assert subprocess.run(command, check=False, cwd=tmp_path).returncode == 1
     assert not marker.exists()
+
+
+def test_memory_sample_is_optional_and_reads_only_memavailable(tmp_path):
+    sample = tmp_path / "meminfo"
+    assert joint.available_kib(sample) is None
+    sample.write_text("MemFree: 90 kB\nMemAvailable:    120 kB\n")
+    assert joint.available_kib(sample) == 120
+    sample.write_text("MemAvailable: unknown")
+    assert joint.available_kib(sample) is None

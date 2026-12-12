@@ -81,11 +81,11 @@ def registered(tmp_path, monkeypatch, backend, *, workers=None):
     )
     before = {}
 
-    def capture_registration(server):
+    def capture_registration(server, include_tools=None):
         for name, tool in server._tool_manager._tools.items():
             before[name] = (tool.parameters, tool.fn_metadata, inspect.signature(tool.fn), tool.annotations)
         fingerprint = mcp_schema_fingerprint({name: row[0] for name, row in before.items()})
-        instrument_manager_tools(server)
+        instrument_manager_tools(server, include_tools)
         assert (
             mcp_schema_fingerprint({name: tool.parameters for name, tool in server._tool_manager._tools.items()})
             == fingerprint

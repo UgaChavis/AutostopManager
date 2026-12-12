@@ -10,7 +10,11 @@ _T = TypeVar("_T")
 
 
 async def _wait_for_disconnect(request: Any) -> None:
+    watcher = asyncio.current_task()
     while not await request.is_disconnected():
+        # The ASGI disconnect probe can consume a cancellation in its own scope.
+        if watcher is not None and watcher.cancelling():
+            raise asyncio.CancelledError
         await asyncio.sleep(0.05)
 
 

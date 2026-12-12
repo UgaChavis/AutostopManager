@@ -64,7 +64,11 @@ not part of routine CI; run it for a performance change, rather than every edit.
 
 ## Files and input preparation
 
-- Fixture: `tests/fixtures/telegram/client_behavior_v1.json`.
+- Fixture: `tests/fixtures/telegram/client_behavior_v1.json`. C22–C27 use
+  synthetic weekday hours of 12:00 through 18:00 inclusive. Only an exact
+  staff confirmation or reservation for that client, day and time supports
+  a confirmed appointment after CRM and handoff verification. Without it,
+  request provisional scheduling with consent.
 - Local input/check helper: `scripts/client-behavior-eval.py`.
 - Each `cases[].inputs.profiles` overlays `fake_profiles` in listed order.
   Finally overlay `cases[].inputs.facts`. This is a shallow merge: an overriding

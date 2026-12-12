@@ -12,6 +12,7 @@ import signal
 import socket
 from collections.abc import Awaitable, Callable, Mapping
 from contextlib import suppress
+from time import monotonic
 from typing import Any, cast
 from uuid import uuid4
 
@@ -347,51 +348,78 @@ class AutomationDaemon:
             result_code="ok",
         )
 
+    async def _wait_for_work(self, changed: asyncio.Event | None, timeout: float) -> None:
+        if changed is None:
+            with suppress(TimeoutError):
+                await asyncio.wait_for(self.stopping.wait(), timeout=timeout)
+            return
+        waiters = (asyncio.create_task(self.stopping.wait()), asyncio.create_task(changed.wait()))
+        try:
+            await asyncio.wait(waiters, timeout=timeout, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            for waiter in waiters:
+                waiter.cancel()
+            await asyncio.gather(*waiters, return_exceptions=True)
+
     async def scheduler_loop(self) -> None:
         controller_state = "active"
+        published_state: str | None = None
+        next_heartbeat_at = 0.0
+
+        def heartbeat_if_due(state: str) -> None:
+            nonlocal published_state, next_heartbeat_at
+            started = monotonic()
+            if published_state == state and started < next_heartbeat_at:
+                return
+            # The store timestamps the heartbeat before waiting for SQLite.
+            next_heartbeat_at = started + CONTROLLER_HEARTBEAT_SECONDS
+            # A failed periodic write should be retried on the next poll.
+            published_state = None
+            self.store.controller_heartbeat(owner=self.owner, state=state)
+            published_state = state
 
         async def heartbeat_loop() -> None:
             while True:
-                await asyncio.sleep(CONTROLLER_HEARTBEAT_SECONDS)
+                await asyncio.sleep(max(0.0, next_heartbeat_at - monotonic()))
                 # A transient status write must not abort an in-flight claim.
                 with suppress(Exception):
-                    self.store.controller_heartbeat(
-                        owner=self.owner,
-                        state="stopping" if self.stopping.is_set() else controller_state,
-                    )
+                    heartbeat_if_due("stopping" if self.stopping.is_set() else controller_state)
 
         heartbeat_task = asyncio.create_task(heartbeat_loop())
+        changed = getattr(self.control_server, "scheduler_changed", None)
         try:
             while not self.stopping.is_set():
+                delay = self.tick_seconds
+                if changed is not None:
+                    # Clear before polling so a commit during the poll or an
+                    # awaited claim cannot be lost between selection and sleep.
+                    changed.clear()
                 try:
-                    # Keep a reported failure visible until work succeeds again.
-                    self.store.controller_heartbeat(owner=self.owner, state=controller_state)
-                    reconciled = self.store.reconcile_next_job()
-                    immediate_next_tick = False
-                    if reconciled is not None:
-                        # An active lease can keep a revision pending until a later tick.
-                        immediate_next_tick = bool(reconciled.get("applied"))
-                    elif (
-                        outbox := self.store.claim_outbox(owner=self.owner, lease_seconds=self.lease_seconds)
-                    ) is not None:
-                        await self._execute_outbox(outbox)
-                        immediate_next_tick = True
-                    elif (
-                        claim := self.store.claim_next_run(owner=self.owner, lease_seconds=self.lease_seconds)
-                    ) is not None:
-                        await self._execute_claim(claim)
-                        immediate_next_tick = True
+                    # Slow synchronous polls can delay the event-loop timer.
+                    heartbeat_if_due(controller_state)
+                    work = self.store.poll_next_work(owner=self.owner, lease_seconds=self.lease_seconds)
+                    immediate_next_tick = work is not None
+                    if work is not None:
+                        kind, item = work
+                        if kind == "reconcile":
+                            # An active lease can keep a revision pending until a later tick.
+                            immediate_next_tick = bool(item.get("applied"))
+                        elif kind == "outbox":
+                            await self._execute_outbox(item)
+                        else:
+                            await self._execute_claim(item)
                     controller_state = "active"
                     if immediate_next_tick:
                         # Completed batches offer control and shutdown a turn.
                         await asyncio.sleep(0)
                         continue
+                    if work is None and changed is not None and self.store.scheduler_idle():
+                        delay = max(0.0, next_heartbeat_at - monotonic())
                 except Exception:  # noqa: BLE001 - retry without logging private state.
                     controller_state = "error"
                     with suppress(Exception):
-                        self.store.controller_heartbeat(owner=self.owner, state="error")
-                with suppress(TimeoutError):
-                    await asyncio.wait_for(self.stopping.wait(), timeout=self.tick_seconds)
+                        heartbeat_if_due(controller_state)
+                await self._wait_for_work(changed, delay)
         finally:
             # End owned updates before run() can publish the stopped state.
             heartbeat_task.cancel()

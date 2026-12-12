@@ -27,7 +27,6 @@ from autostop_manager.catalog_clients import (
     extract_partsapi_cross_candidates,
     extract_partsapi_fill_volumes,
     extract_partsapi_search_tree_rows,
-    extract_partsapi_parts_by_vin_candidates,
     extract_partsapi_vehicle_profiles,
     mann_filter_catalog_lookup,
     parse_exist_catalog_candidates,
@@ -35,7 +34,6 @@ from autostop_manager.catalog_clients import (
     partsapi_catalog_lookup,
     partsapi_operation_status,
     public_aftermarket_catalog_lookup,
-    resolve_partsapi_category,
 )
 
 
@@ -382,7 +380,6 @@ def test_partsapi_incomplete_or_conflicting_profile_cannot_hide_evidence(
     ("extractor", "row", "empty_row"),
     [
         (extract_partsapi_cross_candidates, {"crossBrand": "TEST", "crossNumber": "TEST-1"}, {"crossNumber": ""}),
-        (extract_partsapi_parts_by_vin_candidates, {"parts": "TEST|TEST-1"}, {"parts": ""}),
         (extract_partsapi_article_candidates, {"ART_ID": 1, "ART_ARTICLE_NR": "TEST-1"}, {"ART_ID": None}),
     ],
 )
@@ -405,17 +402,6 @@ def test_partsapi_candidate_parsers_filter_noise_and_duplicates(extractor, row, 
     assert candidates[0]["part_number"] == "TEST-1"
     assert candidates[0]["fitment_evidence"].get("fitment_confirmed") is not True
     assert candidates[0]["fitment_evidence"].get("is_fit_for_this_vin") is not True
-
-
-@pytest.mark.parametrize(
-    ("parts", "expected"),
-    [("TEST-1", [(None, "TEST-1")]), ("TEST|TEST-1|TEST-2", [("TEST", "TEST-1"), (None, "TEST-2")]), ("|||", [])],
-)
-def test_partsapi_vin_scoped_tokens_do_not_confirm_fitment(parts, expected):
-    candidates = extract_partsapi_parts_by_vin_candidates(payload={"parts": parts, "group": "brakes"})
-    assert [(item["brand"], item["part_number"]) for item in candidates] == expected
-    assert all(item["fitment_evidence"]["fitment_status"] == "unconfirmed" for item in candidates)
-    assert all(item["confidence"] == 0.72 for item in candidates)
 
 
 @pytest.mark.parametrize(
@@ -1426,61 +1412,6 @@ def test_exist_lookup_network_error_returns_json_error(monkeypatch):
     assert "network timeout" in result["error"]
 
 
-def test_resolve_partsapi_category_keeps_only_inactive_legacy_hints():
-    explicit = resolve_partsapi_category("стойка стабилизатора", explicit_category="1191")
-    text = resolve_partsapi_category("стойка стабилизатора")
-    unknown = resolve_partsapi_category("непонятная редкая деталь")
-
-    assert explicit["category"] is None
-    assert explicit["legacy_category_hint"] == "1191"
-    assert explicit["legacy_category_kind"] == "numeric_id"
-    assert explicit["category_mode"] == "legacy_inactive"
-    assert explicit["category_queryable"] is False
-    assert text["category"] is None
-    assert text["legacy_category_kind"] == "numeric_id"
-    assert text["category_unresolved"] is True
-    assert text["source"] == "partsapi_category_index"
-    assert "stabilizer link" in text["text_candidates"]
-    assert unknown["category_kind"] == "unresolved"
-
-
-def test_resolve_partsapi_category_curated_text_is_not_a_tecdoc_tree_node():
-    result = resolve_partsapi_category("тормозные диски")
-
-    assert result["category"] is None
-    assert result["legacy_category_hint"] == "brake disc"
-    assert result["legacy_category_kind"] == "text_candidate"
-    assert result["category_mode"] == "legacy_inactive"
-    assert result["category_queryable"] is False
-
-
-def test_resolve_partsapi_category_rejects_untrusted_explicit_text():
-    result = resolve_partsapi_category("амортизатор", explicit_category="untrusted category")
-
-    assert result["category"] is None
-    assert result["legacy_category_hint"] == "untrusted category"
-    assert result["category_queryable"] is False
-    assert result["category_unresolved"] is True
-
-
-@pytest.mark.parametrize(
-    "phrase",
-    [
-        "передние колодки и задние амортизаторы",
-        "передние колодки 1 комплект и прокладка клапанной крышки 1 шт",
-        "передние колодки 1 комплект и передние колодки 2 комплекта",
-    ],
-)
-def test_compound_part_request_does_not_automatically_select_one_index_category(phrase):
-    result = resolve_partsapi_category(phrase)
-    assert result["part_intent"]["intent_id"] == "multiple_parts"
-    assert result["index_matches"]  # Retain useful hints without selecting one for the whole request.
-    assert result["category"] is None
-    assert result["category_unresolved"] is True
-    assert result["legacy_category_hint"] is None
-    assert resolve_partsapi_category(phrase, explicit_category="1191")["legacy_category_hint"] == "1191"
-
-
 def test_extract_partsapi_vehicle_profiles_handles_vin_decode_payload():
     profiles = extract_partsapi_vehicle_profiles(
         operation="vin_decode",
@@ -1580,44 +1511,6 @@ def test_extract_partsapi_vehicle_profiles_handles_top_level_vin_decode_oe_paylo
     assert "production_date" not in profiles[0]
     assert profiles[0]["transmission"] == "5AT"
     assert "modification" not in profiles[0]
-
-
-def test_extract_partsapi_parts_by_vin_candidates_splits_brand_article_pairs():
-    candidates = extract_partsapi_parts_by_vin_candidates(
-        payload=[
-            {
-                "group": "Body",
-                "name": "Windshield",
-                "shortname": "Windshield",
-                "parts": "CITROEN|5610106660|PEUGEOT|9823628180",
-            }
-        ]
-    )
-
-    assert [candidate["part_number"] for candidate in candidates] == ["5610106660", "9823628180"]
-    assert candidates[0]["brand"] == "CITROEN"
-    assert candidates[0]["name"] == "Windshield"
-    assert candidates[0]["fitment_evidence"]["group"] == "Body"
-    assert candidates[0]["fitment_evidence"]["vin_query_scoped"] is True
-    assert candidates[0]["fitment_evidence"]["fitment_status"] == "unconfirmed"
-    assert "is_fit_for_this_vin" not in candidates[0]["fitment_evidence"]
-    assert candidates[0]["confidence"] == 0.72
-
-
-def test_partsapi_parts_by_vin_preserves_explicit_negative_fitment():
-    candidates = extract_partsapi_parts_by_vin_candidates(
-        payload=[
-            {
-                "group": "Brake",
-                "name": "Rear brake pads",
-                "parts": "TEST|P-REAR",
-                "is_fit_for_this_vin": "false",
-            }
-        ]
-    )
-
-    assert candidates[0]["fitment_evidence"]["is_fit_for_this_vin"] is False
-    assert candidates[0]["confidence"] == 0.72
 
 
 def test_partsapi_tecdoc_vin_tree_articles_live_payloads_are_normalized(monkeypatch):

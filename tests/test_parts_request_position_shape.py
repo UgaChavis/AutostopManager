@@ -238,3 +238,19 @@ def test_raw_text_and_string_rows_keep_existing_quantity_extraction(call, struct
     assert item["raw"] == raw
     assert item["quantity"] == 2 and item["unit"] == "set"
     assert item["axle"] == "front"
+
+
+def test_structured_quantity_is_not_reparsed_and_position_conflict_is_retained(monkeypatch):
+    from autostop_manager import automotive_parts
+
+    def unexpected(_text):
+        raise AssertionError("explicit quantity and unit must not be parsed again")
+
+    monkeypatch.setattr(automotive_parts, "_quantity", unexpected)
+    result = automotive_parts.normalize_parts_request(
+        items=[{"raw": "передние колодки, не задние", "axle": "rear", "quantity": 1, "unit": "set"}]
+    )
+    assert result["outcome"] == "partial"
+    item = result["data"]["items"][0]
+    assert "split_by_axle" in item["missing_fields"]
+    assert item["quantity"] == 1

@@ -64,7 +64,7 @@ def test_actual_registration_matches_independent_ast_and_all_provider_methods(ca
         keyword.value.value
         for tree in trees
         for node in ast.walk(tree)
-        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "tool"
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "tool"
         for keyword in node.keywords
         if keyword.arg == "name" and isinstance(keyword.value, ast.Constant)
     }
@@ -72,7 +72,7 @@ def test_actual_registration_matches_independent_ast_and_all_provider_methods(ca
     names.update(
         keyword.value.value
         for node in ast.walk(atomic)
-        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "tool"
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "tool"
         for keyword in node.keywords
         if keyword.arg == "name" and isinstance(keyword.value, ast.Constant)
     )
@@ -183,6 +183,12 @@ def test_bundle_is_self_contained_hashes_content_separately_and_keeps_shared_ids
     assert sum(t["tool_id"] == "partsapi.getArticleCriteria" for t in bundle["tools"]) == 1
     assert all(m["instruction_text"] and m["instruction_hash"] for m in bundle["modules"])
     assert "tool_statuses" not in bundle
+    assert bundle["project_instructions"]["A2"] == (ROOT / "AGENTS.md").read_text()
+    assert bundle["project_instructions"]["B2"] == (ROOT / "docs/agent/modules/B2.md").read_text()
+    assert set(bundle["project_instructions"]).isdisjoint(modules)
+    mutated = deepcopy(bundle)
+    mutated["project_instructions"]["A1"] += "drift"
+    assert content_hash(mutated) != bundle["content_hash"]
 
 
 def test_documents_cannot_escape_the_snapshot(tmp_path):

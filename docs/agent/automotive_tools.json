@@ -2998,12 +2998,20 @@
       "limitations": [
         "Private Store read; do not send returned business data to public web or persist it in the general source registry.",
         "entity is one of store_part/store_order/store_quote_request/store_batch/store_warehouse_operation/store_marketplace_listing/store_state/store_sourcing_offer.",
-        "Use the live Store response for offer/stock/order claims; this operation makes no reservation, order or payment."
+        "Use the live Store response for offer/stock/order claims; this operation makes no reservation, order or payment.",
+        "При подборе ROSSKO и BERG передавай filters.required_qty и сверяй available_qty, availability и lead_time_days. 0 означает получение сегодня по подтверждённым условиям источника, null — неизвестный числовой срок.",
+        "Для точного поиска ARMTEK используй store_sourcing_offer, артикул в query, бренд в filters.armtek_brand и требуемое количество в filters.required_qty.",
+        "ARMTEK проверяет одну единицу при опущенном required_qty. Используй limit>=4, чтобы оставить ему место в общей выдаче.",
+        "Проверяй summary.armtek_status, warnings и provider=armtek. Для срока используй estimated_delivery_at и guaranteed_delivery_at по [F4](../modules/F4.md), lead_time_days служит для сравнения. Учитывай delivery_probability_percent по [справочнику ARMTEK](../references/armtek.md)."
       ],
       "example": {
-        "entity": "store_part",
-        "query": "DEMO деталь",
-        "limit": 5
+        "entity": "store_sourcing_offer",
+        "query": "DEMO-123",
+        "filters": {
+          "armtek_brand": "DEMO",
+          "required_qty": 2
+        },
+        "limit": 8
       },
       "invalid_example": {
         "entity": null
@@ -3044,6 +3052,7 @@
       "limitations": [
         "Private Store read; do not send returned business data to public web or persist it in the general source registry.",
         "entity context supports store_part/store_order/store_quote_request/store_batch/store_warehouse_operation/store_marketplace_listing/store_state. store_sourcing_offer is search-only: reread the exact offer through store_search; entity_context rejects it before HTTP.",
+        "Для точной проценки `full` и `full_with_vin_photo` Manager запрашивает действующие предложения. Предупреждение `quote_active_offers_truncated` означает, что часть действующих предложений не поместилась в ответ. История заменённых вариантов доступна в карточке Store Admin V2.",
         "Use the live Store response for offer/stock/order claims; this operation makes no reservation, order or payment.",
         "Replace the synthetic entity_id with an ID returned by Store; the example does not assert an existing record."
       ],
@@ -6182,7 +6191,8 @@
         "cursor",
         "ack_token",
         "limit",
-        "stream"
+        "stream",
+        "summary_mode"
       ],
       "defaults": {
         "baseline": false,
@@ -6190,7 +6200,8 @@
         "cursor": null,
         "ack_token": null,
         "limit": 25,
-        "stream": "store_digest"
+        "stream": "store_digest",
+        "summary_mode": "full"
       },
       "outputs": [
         "Bounded page/summary/items/changes; meta сообщает stream, baseline, checkpoint/delivery/ack и advancement."
@@ -6451,7 +6462,9 @@
       ],
       "limitations": [
         "Назначение и полномочия определяет профильный контур; automotive smoke не выполняет записи.",
-        "Наличие в общем native inventory не разрешает business action или чтение клиента."
+        "Наличие в общем native inventory не разрешает business action или чтение клиента.",
+        "Для ROSSKO и BERG передавай `sourcing_proof` и `quote_delivery` как `entries[].sourcingProof` и `entries[].delivery`. Для другого подтверждённого источника укажи `sourcingProof=\"other\"`. Перед заменой черновика запиши свежие сведения через `operation=evidence` по [F4](../modules/F4.md).",
+        "Для отдельного dry_run и последующего apply используй разные idempotency_key по [F4](../modules/F4.md)."
       ],
       "example": {
         "operation": "status"

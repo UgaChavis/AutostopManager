@@ -20,7 +20,7 @@ Native MCP работает на loopback `http://127.0.0.1:41931/mcp`, stateles
 
 `instruction_sha256` сохраняет совместимый смысл отпечатка протокола. `instruction_protocol_sha256` явно обозначает этот протокол, а `instruction_bundle_sha256` — содержимое проверенного комплекта. Hash и подтверждение RPC не доказывают загрузку или соблюдение правил моделью. `doctor --project-only` проверяет исходники без зависимостей от рабочего Codex. Только явный `doctor --instruction-sources` читает объявленный wake-комплект, metadata без turns, raw `skills/list` без reload и файловую effective config. Флаги несовместимы. Raw discovery не учитывает per-thread overrides; расчёт scoped-профиля не доказывает его применения и не объявляет файловую конфигурацию снимком индивидуальных настроек чата. Изолированная модельная проверка выполняется в объёме соответствующего поручения; владелец может отменить её для конкретного пакета. Такая отмена не снимает обычные проверки metadata, readback и приёмку служб. `skills/list` и metadata сами по себе не доказывают модельную загрузку.
 
-Действующий installed source определяет физическая цель `/opt/autostop-manager-releases/current` и её `REVISION`. `/opt/AutostopManager` остаётся стабильным cwd служб: каталог, данные, env и `.git` не переносятся, tracked код и инструкции доступны через aliases на `current`. `.gitignore` остаётся обычным Git-control файлом. Не правь этот workspace через Git checkout/reset/clean или запись через alias; разработка идёт в отдельном source worktree. [Workspace helper](../../../scripts/refresh-manager-runtime-workspace.py) проверяет и обновляет aliases в порученном выпуске; перенос всего workspace или копирование второго дерева правил не нужны. Совместимые `.venv/bin/python*` — маленькие wrappers, исполняющие точный Python из effective `ExecStart`, без копии пакетов. До удаления прежнего окружения helper проверяет каждый такой путь, стандартную библиотеку, `sys.prefix` и выбранный Manager origin; одной проверки прямого interpreter недостаточно. Общий Git hook выбирает development Python текущего source worktree, а не runtime-окружение. Историческое имя `cold-releases` не задаёт ревизию приложения и не является основанием для удаления. CRM получает выбранный source через read-only mount. Перед операцией сверяй `/proc/<PID>/cwd`, разрешённые aliases, `PYTHONPATH` и physical target `autostop_manager.__file__`; HEAD сохранённого `.git` и датированные записи не подтверждают runtime-код.
+Действующий installed source определяет физическая цель `/opt/autostop-manager-releases/current` и её `REVISION`. Фактический cwd процесса может указывать на физический каталог релиза. Стабильный путь `/opt/AutostopManager` служит для совместимости, каталог, данные, env и `.git` не переносятся, tracked код и инструкции доступны через aliases на `current`. `.gitignore` остаётся обычным Git-control файлом. Не правь этот workspace через Git checkout/reset/clean или запись через alias; разработка идёт в отдельном source worktree. [Workspace helper](../../../scripts/refresh-manager-runtime-workspace.py) проверяет и обновляет aliases в порученном выпуске; перенос всего workspace или копирование второго дерева правил не нужны. Совместимые `.venv/bin/python*` — маленькие wrappers, исполняющие точный Python из effective `ExecStart`, без копии пакетов. До удаления прежнего окружения helper проверяет каждый такой путь, стандартную библиотеку, `sys.prefix` и выбранный Manager origin; одной проверки прямого interpreter недостаточно. Общий Git hook выбирает development Python текущего source worktree, а не runtime-окружение. Историческое имя `cold-releases` не задаёт ревизию приложения и не является основанием для удаления. CRM получает выбранный source через read-only mount. Перед операцией сверяй `/proc/<PID>/cwd`, разрешённые aliases, `PYTHONPATH` и physical target `autostop_manager.__file__`; HEAD сохранённого `.git` и датированные записи не подтверждают runtime-код.
 
 `doctor --instruction-sources` отдельно показывает `raw_project_skill_differences` и `raw_project_skill_unverified`: stale или непроверенные проектные skills делают `ok=false`. Отсутствие runtime bundle hash и состояния подтверждённой доставки тоже не превращается в успешную аттестацию по одному наличию файлов. Сквозные hashes, полный manifest, raw discovery и источники сеанса сверяются раздельно; известные ограничения thread overrides и модельной загрузки остаются явными. Успех `doctor --project-only` подтверждает только выбранные исходники, без installed/сеансовой аттестации.
 
@@ -30,7 +30,7 @@ Native MCP работает на loopback `http://127.0.0.1:41931/mcp`, stateles
 
 `codex mcp list` показывает config, endpoint `tools/list` — схемы сервера, а declarations текущего хода — доступные клиенту инструменты; эти срезы могут различаться. После разрешённой активации вызови App Server `config/mcpServer/reload` с `params: null`; он лишь ставит refresh загруженных чатов в очередь. Reload и следующий ход не гарантируют обновление desktop declarations. В новом ходе сравни endpoint `tools/list`, thread-specific `mcpServerStatus/list` и фактические declarations. Reload не является read-only и ради аудита не выполняется. Установка и rollback: [m2-server-update.md](m2-server-update.md). Контракт API: [Codex App Server](https://learn.chatgpt.com/docs/app-server#api-overview).
 
-Для content-free проверки существующего work Telegram чата используй `WakeConfig.load()` и `AppServer` из active bridge release. Root-only `wake.json` даёт thread ID; его не выводи. `AppServer.manager_mcp_schema_status(expected_schemas, declarations=...)` использует `threadId`, `serverName="autostopmanager"`, `detail="toolsAndAuthOnly"` и все страницы `cursor=nextCursor`. Передай input schemas из endpoint и отдельно реально доступные клиенту declarations; без последних результат явно `model_declarations_unverified`. `runtimeStatus="connected"` и `toolsError=null` могут сопровождать cached catalog, поэтому сами по себе обновление не доказывают. При `model_declarations_stale` не подгоняй аргументы под старую схему. Для уже разрешённого bounded вызова доступен существующий App Server `mcpServer/tool/call` с `threadId`, `server`, `tool`, `arguments`, либо обычный MCP SDK через актуальный endpoint; это обход cached declaration, а не доказательство её обновления. Схему локального App Server уточняй через `codex app-server generate-json-schema --out <temporary-dir> --experimental`. Не перезапускай daemon ради schema mismatch.
+Для content-free проверки существующего work Telegram чата используй `WakeConfig.load()` и `AppServer` из active bridge release. Для проверки схемы в сеансе возьми точный thread ID из авторизованной клиентской привязки и передай его в `AppServer`; ID не выводи. В конфигурации Wake без служебного чата ID отсутствует. `AppServer.manager_mcp_schema_status(expected_schemas, declarations=...)` использует `threadId`, `serverName="autostopmanager"`, `detail="toolsAndAuthOnly"` и все страницы `cursor=nextCursor`. Передай input schemas из endpoint и отдельно реально доступные клиенту declarations; без последних результат явно `model_declarations_unverified`. `runtimeStatus="connected"` и `toolsError=null` могут сопровождать cached catalog, поэтому сами по себе обновление не доказывают. При `model_declarations_stale` не подгоняй аргументы под старую схему. Для уже разрешённого bounded вызова доступен существующий App Server `mcpServer/tool/call` с `threadId`, `server`, `tool`, `arguments`, либо обычный MCP SDK через актуальный endpoint; это обход cached declaration, а не доказательство её обновления. Схему локального App Server уточняй через `codex app-server generate-json-schema --out <temporary-dir> --experimental`. Не перезапускай daemon ради schema mismatch.
 
 Каждый выполненный Manager MCP tool, включая отдельные вызовы J1 search/excerpt/browser, получает `tool_execution`: случайный технический `call_id`, `started_at`, `ended_at`, `wall_ms`, отдельные backend/processing elapsed и известные network/attempt counts. Неизвестные backend значения — `null`, существующий `execution` сохраняется; технический outcome ограничен `ok/error/unknown`, доменный outcome остаётся в исходном ответе. Безопасные `mcp_tool_start`/`mcp_tool_end` JSON events пишутся только в stderr/journal, без аргументов, URL, клиентских идентификаторов, хешей, provider payload и текста исключений. Это время внутри инструмента; полный ход Codex измеряется по внешним `task_started` → `task_complete` (или явно указанным user-message → final границам), включая чтение инструкций и финальный ответ.
 
@@ -85,8 +85,10 @@ Busy/timeout возвращают безопасные `error`, `stage`, `adapte
 
 Все десять Store entrypoints выполняются вне MCP event loop через
 [Store executor](../../../autostop_manager/mcp_store_executor.py).
-Runtime/search/entity/photo, analytics и owner capabilities используют отдельные
-два workers, два ожидающих вызова и 60 секунд ожидания. Digest, management action,
+Runtime, обычный search, entity, photo, analytics и owner capabilities используют
+два workers, два ожидающих вызова и 60 секунд ожидания.
+`store_search(entity="store_sourcing_offer")` использует собственный пул с одним
+worker, одним ожидающим вызовом и 60 секундами ожидания. Digest, management action,
 owner API и quote conductor могут менять Store или Manager state; их отдельный
 пул имеет один worker, два ожидающих вызова и 90 секунд ожидания. Это сохраняет
 последовательность операций с состоянием и оставляет чтения для проверки результата.
@@ -167,14 +169,15 @@ cleanup удерживает слот после timeout; `provider_transport_bu
 ### Завершение Store перед остановкой Manager
 
 Native HTTP-приложение имеет собственные Store pools, также обслуживающие
-CRM callback `parts_store_cards`, и три отслеживаемых HTTP
-слота. Управление не добавляет MCP tools и не меняет manifest:
+CRM callback `parts_store_cards`. Для основных операций есть три отслеживаемых
+HTTP-слота, для поиска поставщиков — ещё один.
 
 - `GET /internal/store-workers` возвращает `store_worker_lifecycle_v1`,
   `instance_id`, `pid`, `accepting`, `status`, `drained` и `pending` отдельно для
-  `read`, `stateful`, `transport`. Ответ не содержит аргументов и бизнес-данных.
+  `read`, `stateful`, `transport`. Счётчики `read` и `transport` включают поиск
+  поставщиков. Ответ содержит только техническое состояние.
 - `POST /internal/store-workers/drain` с пустым телом и заголовком
-  `X-Autostop-Store-Instance: <instance_id>` необратимо закрывает admission обоих
+  `X-Autostop-Store-Instance: <instance_id>` необратимо закрывает admission всех
   Store pools. Ответ `202` означает продолжающийся drain, `200` — завершение.
   Повтор для того же instance идемпотентен; отсутствующий/чужой instance даёт `409`.
 - Новые Store calls получают `store_executor_draining` до запуска adapter:
@@ -190,8 +193,9 @@ native MCP, а не отдельная аутентификация root.
 Контроллер до SIGTERM закрывает внешние источники работы, получает instance и
 начинает drain, затем в ограниченный срок опрашивает GET того же instance.
 `accepting=false` и `drained=true` требуют нуля реальных adapter jobs и HTTP workers,
-включая очистку/DNS после timeout caller. HTTP admission закрывается только после
-завершения всех принятых workflows, чтобы сохранить их readback. При превышении
+включая очистку/DNS после timeout caller. Каждый HTTP admission закрывается
+после завершения всех принятых вызовов соответствующих пулов, чтобы сохранить их
+readback. При превышении
 срока admission остаётся закрытым; остановка/переключение релиза не разрешается.
 Перед сигналом отдельно проверяются MainPID/start identity и installed snapshot.
 Новый процесс получает новый instance. Resume и force-stop здесь отсутствуют.
@@ -282,6 +286,8 @@ CLI не создаёт старый E4 cache и не предоставляет
 | Скрипт | Вход и эффект |
 | --- | --- |
 | `scripts/doctor.sh` | Wrapper передаёт аргументы в `doctor`; обычный режим read-only, `--full` требует одноразовой среды. |
+| `scripts/migrate-work-telegram-receipts.py` | Перенос квитанций одной учётной записи. Только при остановленном мосте, паузе исполнения и отсутствии активных слотов. После резервирования укажи физический `--state-dir` и `--to sqlite`. Перед возвратом старой версии выполни `--to json` и сверь число записей. |
+| `scripts/prepare-recovery.py` | Офлайн-подготовка копий. `inventory` сверяет версии, `catalog` создаёт архив, `seal` шифрует комплект с проверкой отпечатка сертификата. Доставка, ротация и пробное восстановление выполняются отдельно. |
 | `scripts/release-gates.sh` | Локальные проверки с disposable данными, не deploy. |
 | `scripts/refresh-manager-runtime-workspace.py` | `plan --output PRIVATE_JSON` проверяет clean tracked workspace, sealed current и effective Python. `apply --plan PRIVATE_JSON --expected-old-head SHA --receipt-dir NEW_PRIVATE_DIR [--remove-legacy-venv]` заменяет только проверенные source entries aliases, сохраняя data/env/Git и обычные Git-control файлы; удаление старой physical venv требует отдельного флага. Службы не перезапускает, приложение не выпускает, локальную ops-ветку не публикует. После commit ошибка cleanup сохраняет исправные aliases и точный остаток staging в receipt. |
 | `scripts/check-e2-branch-coverage.py` | Читает coverage JSON; требует 82% ветвей исторического E2 gate для catalog_clients/vin_oem_resolver/benchmark, не меняет данные. |

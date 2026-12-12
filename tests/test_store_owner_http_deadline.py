@@ -349,7 +349,7 @@ def test_openapi_uses_its_own_larger_budget(monkeypatch, local_owner):
         handler.wfile.write(body)
 
     state = local_owner(respond)
-    assert client(state.url)._read_openapi()["info"]["title"] == "Synthetic OpenAPI"
+    assert client(state.url)._read_openapi()[0]["info"]["title"] == "Synthetic OpenAPI"
 
 
 def test_invalid_request_is_not_write_uncertainty(monkeypatch):

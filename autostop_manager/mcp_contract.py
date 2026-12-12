@@ -3,7 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from collections.abc import Mapping
+from collections.abc import Callable, Collection, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -11,6 +11,20 @@ from .config import PROJECT_ROOT
 
 
 MANAGER_MCP_CATALOG_PATH = PROJECT_ROOT / "docs" / "agent" / "manager_mcp_catalog.json"
+
+
+def registration_tool(server: Any, include_tools: Collection[str] | None) -> Callable[..., Any]:
+    """Choose declarations locally without modifying a shared FastMCP server."""
+    if include_tools is None:
+        return server.tool
+    selected = frozenset(include_tools)
+
+    def tool(*, name: str, **kwargs: Any) -> Any:
+        if name in selected:
+            return server.tool(name=name, **kwargs)
+        return lambda function: function
+
+    return tool
 
 
 class ManagerMcpContractError(RuntimeError):

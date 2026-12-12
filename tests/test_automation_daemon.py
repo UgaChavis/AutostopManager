@@ -717,7 +717,7 @@ def test_outbox_rechecks_fence_before_apply_and_holds_unknown_result():
 
 
 @pytest.mark.parametrize("mode", ["reconcile", "outbox", "run", "error"])
-def test_scheduler_loop_prioritizes_each_work_class_and_recovers_errors(monkeypatch, mode):
+def test_scheduler_loop_dispatches_each_work_class_and_recovers_errors(monkeypatch, mode):
     events = []
 
     class Store:
@@ -728,23 +728,14 @@ def test_scheduler_loop_prioritizes_each_work_class_and_recovers_errors(monkeypa
             if mode == "error":
                 daemon.stopping.set()
 
-        def reconcile_next_job(self):
-            if mode == "reconcile":
-                daemon.stopping.set()
-                return {"applied": True}
-            return None
-
-        def claim_outbox(self, **_values):
-            if mode == "outbox":
-                daemon.stopping.set()
-                return {"outbox_id": "out"}
-            return None
-
-        def claim_next_run(self, **_values):
-            if mode == "run":
-                daemon.stopping.set()
-                return {"run_id": "run"}
+        def poll_next_work(self, **_values):
             daemon.stopping.set()
+            if mode == "reconcile":
+                return mode, {"applied": True}
+            if mode == "outbox":
+                return mode, {"outbox_id": "out"}
+            if mode == "run":
+                return mode, {"run_id": "run"}
             return None
 
     store = Store()
@@ -774,22 +765,18 @@ def test_pending_reconciliation_yields_for_control_and_waits_before_retry(stop_f
 
     class Store:
         calls = 0
-        outbox_calls = 0
 
         def controller_heartbeat(self, **_values):
             pass
 
-        def reconcile_next_job(self):
+        def poll_next_work(self, **_values):
             self.calls += 1
             if self.calls == 1:
                 asyncio.get_running_loop().call_soon(control_callback)
             # Keep a regression bounded even if the scheduler never yields.
             if self.calls == (3 if stop_from_callback else 2):
                 daemon.stopping.set()
-            return {"applied": False}
-
-        def claim_outbox(self, **_values):
-            self.outbox_calls += 1
+            return "reconcile", {"applied": False}
 
     def control_callback():
         observed.append(store.calls)
@@ -808,7 +795,6 @@ def test_pending_reconciliation_yields_for_control_and_waits_before_retry(stop_f
 
     assert observed == [1]
     assert store.calls == (1 if stop_from_callback else 2)
-    assert store.outbox_calls == 0
 
 
 def test_daemon_run_initializes_adopts_serves_and_stops_cleanly(monkeypatch):

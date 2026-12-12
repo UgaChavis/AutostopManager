@@ -5,10 +5,13 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+from dataclasses import dataclass
 from pathlib import Path
 import re
+import stat
 import subprocess
 import sys
+import time
 from typing import Any
 
 from .automotive_contracts import binding, identity_source_data, invalid, result
@@ -157,8 +160,34 @@ def _sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
-def _runtime(provider: str) -> tuple[Path | None, dict[str, Any], str | None]:
-    configured = os.environ.get("AUTOSTOP_AUTOMOTIVE_OFFLINE_RUNTIME", RUNTIME_DEFAULT)
+@dataclass(frozen=True)
+class _FileStamp:
+    path: Path
+    device: int
+    inode: int
+    size: int
+    mtime_ns: int
+    ctime_ns: int
+
+
+def _file_stamp(path: Path) -> _FileStamp:
+    resolved = path.resolve(strict=True)
+    details = resolved.stat()
+    if not stat.S_ISREG(details.st_mode):
+        raise ValueError("offline_runtime_file_not_regular")
+    return _FileStamp(
+        resolved, details.st_dev, details.st_ino, details.st_size, details.st_mtime_ns, details.st_ctime_ns
+    )
+
+
+def _runtime_selector() -> str:
+    return os.environ.get("AUTOSTOP_AUTOMOTIVE_OFFLINE_RUNTIME", RUNTIME_DEFAULT)
+
+
+def _runtime(
+    provider: str, *, selector: str | None = None, stamps: dict[Path, _FileStamp] | None = None
+) -> tuple[Path | None, dict[str, Any], str | None]:
+    configured = _runtime_selector() if selector is None else selector
     try:
         root = Path(configured).resolve()
         manifest_path = root / "manifest.json"
@@ -167,6 +196,8 @@ def _runtime(provider: str) -> tuple[Path | None, dict[str, Any], str | None]:
     except (OSError, RuntimeError, ValueError):
         return None, {}, "configuration_missing"
     try:
+        if stamps is not None:
+            stamps[manifest_path] = _file_stamp(manifest_path)
         if manifest_path.stat().st_size > MAX_MANIFEST_BYTES:
             return None, {}, "configuration_missing"
         manifest = json.loads(manifest_path.read_text())
@@ -195,6 +226,8 @@ def _runtime(provider: str) -> tuple[Path | None, dict[str, Any], str | None]:
             if not path.is_file():
                 outcome = "database_missing" if relative == "vpic.lite.db" else "dependency_missing"
                 return None, {}, outcome
+            if stamps is not None:
+                stamps[path] = _file_stamp(path)
             if _sha256(path) != expected:
                 return None, {}, "configuration_missing"
     except (OSError, RuntimeError, ValueError, TypeError, AttributeError):
@@ -286,7 +319,103 @@ def vininfo_decode(identifier: str) -> dict[str, Any]:
     )
 
 
+@dataclass(frozen=True)
+class _CorgiRuntime:
+    root: Path
+    manifest: dict[str, Any]
+    node: Path
+
+
+@dataclass(frozen=True)
+class _CorgiUnavailable:
+    outcome: str
+    missing_field: str | None = None
+    warning: str | None = None
+
+    def response(self, identifier: str) -> dict[str, Any]:
+        return result(
+            "corgi_decode",
+            self.outcome,
+            identity_source_data(identifier, self.outcome),
+            missing_fields=[self.missing_field] if self.missing_field else None,
+            warnings=[self.warning] if self.warning else None,
+        )
+
+
+def _prepare_corgi(
+    root: Path | None,
+    manifest: dict[str, Any],
+    error: str | None,
+    *,
+    stamps: dict[Path, _FileStamp] | None = None,
+) -> _CorgiRuntime | _CorgiUnavailable:
+    if error or root is None:
+        return _CorgiUnavailable(error or "dependency_missing", missing_field="prepared_offline_runtime")
+    if not (root / "vpic.lite.db").is_file():
+        return _CorgiUnavailable("database_missing", missing_field="vpic_database")
+    node_metadata = manifest.get("node", {})
+    if not isinstance(node_metadata, dict):
+        return _CorgiUnavailable("configuration_missing", warning="invalid_node_runtime_metadata")
+    node = node_metadata.get("executable")
+    try:
+        if not isinstance(node, str) or not Path(node).is_absolute() or not Path(node).is_file():
+            return _CorgiUnavailable("dependency_missing", missing_field="node_runtime")
+        node_path = Path(node)
+        if stamps is not None:
+            stamps[node_path] = _file_stamp(node_path)
+            node_path = stamps[node_path].path
+        node_digest = _sha256(node_path)
+    except (OSError, RuntimeError, ValueError):
+        return _CorgiUnavailable("configuration_missing", warning="node_runtime_unreadable")
+    if node_digest != node_metadata.get("sha256"):
+        return _CorgiUnavailable("configuration_missing", warning="node_runtime_hash_mismatch")
+    return _CorgiRuntime(root, manifest, node_path)
+
+
+class _CorgiBatchDecoder:
+    """Pin one fully verified runtime to the lifetime of a single decode batch."""
+
+    def __init__(self, expires: float):
+        self.expires = expires
+        self.selector: str | None = None
+        self.stamps: dict[Path, _FileStamp] = {}
+        self.prepared: _CorgiRuntime | _CorgiUnavailable | None = None
+
+    def _matches(self, root: Path) -> bool:
+        selector = _runtime_selector()
+        try:
+            return (
+                selector == self.selector
+                and Path(selector).resolve(strict=True) == root
+                and all(_file_stamp(path) == stamp for path, stamp in self.stamps.items())
+            )
+        except (OSError, RuntimeError, ValueError):
+            return False
+
+    def runtime(self) -> _CorgiRuntime | _CorgiUnavailable:
+        prepared = self.prepared
+        if prepared is None:
+            self.selector = _runtime_selector()
+            runtime = _runtime("corgi", selector=self.selector, stamps=self.stamps)
+            prepared = _prepare_corgi(*runtime, stamps=self.stamps)
+        if isinstance(prepared, _CorgiRuntime) and not self._matches(prepared.root):
+            # A changed runtime is terminal for this batch. A new batch can
+            # independently attest the new selector and artifacts.
+            prepared = _CorgiUnavailable("configuration_missing", warning="offline_runtime_changed_during_batch")
+        self.prepared = prepared
+        return prepared
+
+    def __call__(self, identifier: str, *, timeout_seconds: float) -> dict[str, Any]:
+        return _decode_corgi(identifier, None, timeout_seconds, batch=self)
+
+
 def corgi_decode(identifier: str, model_year: int | None = None, timeout_seconds: float = 10) -> dict[str, Any]:
+    return _decode_corgi(identifier, model_year, timeout_seconds)
+
+
+def _decode_corgi(
+    identifier: str, model_year: int | None, timeout_seconds: float, *, batch: _CorgiBatchDecoder | None = None
+) -> dict[str, Any]:
     tool_id = "corgi_decode"
     normalized = _normalize(identifier, VIN_PATTERN)
     if normalized is None:
@@ -301,55 +430,20 @@ def corgi_decode(identifier: str, model_year: int | None = None, timeout_seconds
         or not 0 < timeout_seconds <= 30
     ):
         return invalid(tool_id, "timeout_seconds")
-    root, manifest, error = _runtime("corgi")
-    if error or root is None:
-        outcome = error or "dependency_missing"
-        return result(
-            tool_id, outcome, identity_source_data(normalized, outcome), missing_fields=["prepared_offline_runtime"]
-        )
-    if not (root / "vpic.lite.db").is_file():
-        return result(
-            tool_id,
-            "database_missing",
-            identity_source_data(normalized, "database_missing"),
-            missing_fields=["vpic_database"],
-        )
-    node_metadata = manifest.get("node", {})
-    if not isinstance(node_metadata, dict):
-        return result(
-            tool_id,
-            "configuration_missing",
-            identity_source_data(normalized, "configuration_missing"),
-            warnings=["invalid_node_runtime_metadata"],
-        )
-    node = node_metadata.get("executable")
-    try:
-        if not isinstance(node, str) or not Path(node).is_absolute() or not Path(node).is_file():
-            return result(
-                tool_id,
-                "dependency_missing",
-                identity_source_data(normalized, "dependency_missing"),
-                missing_fields=["node_runtime"],
-            )
-        node_digest = _sha256(Path(node))
-    except (OSError, RuntimeError, ValueError):
-        return result(
-            tool_id,
-            "configuration_missing",
-            identity_source_data(normalized, "configuration_missing"),
-            warnings=["node_runtime_unreadable"],
-        )
-    if node_digest != node_metadata.get("sha256"):
-        return result(
-            tool_id,
-            "configuration_missing",
-            identity_source_data(normalized, "configuration_missing"),
-            warnings=["node_runtime_hash_mismatch"],
-        )
+    if batch is None:
+        prepared = _prepare_corgi(*_runtime("corgi"))
+    else:
+        prepared = batch.runtime()
+        timeout_seconds = min(timeout_seconds, batch.expires - time.monotonic())
+        if timeout_seconds <= 0:
+            return _CorgiUnavailable("deadline_exceeded", warning="batch_deadline_exceeded").response(normalized)
+    if isinstance(prepared, _CorgiUnavailable):
+        return prepared.response(normalized)
+    root, manifest, node = prepared.root, prepared.manifest, prepared.node
     worker = Path(__file__).resolve().parent.parent / "scripts" / "automotive-corgi-worker.mjs"
     decoded, error = _worker(
         [
-            node,
+            str(node),
             "--jitless",
             "--permission",
             f"--allow-fs-read={root}",
@@ -360,6 +454,12 @@ def corgi_decode(identifier: str, model_year: int | None = None, timeout_seconds
         {"identifier": normalized, "model_year": model_year},
         timeout_seconds,
     )
+    if batch is not None:
+        rechecked = batch.runtime()
+        if isinstance(rechecked, _CorgiUnavailable):
+            return rechecked.response(normalized)
+        if time.monotonic() >= batch.expires:
+            return _CorgiUnavailable("deadline_exceeded", warning="batch_deadline_exceeded").response(normalized)
     if error:
         return _decoder_error(tool_id, error, normalized)
     profile = decoded.get("vehicle_profile", {})

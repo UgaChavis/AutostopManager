@@ -688,6 +688,7 @@ def verify_oem_candidates_web(
             )
 
     candidate_evidence: list[dict[str, Any]] = []
+    gateway_results_by_query: dict[str, dict[str, Any]] = {}
     for candidate in prepared:
         query = _search_query(candidate, context)
         query, query_removed = _strip_vin_like_text(query, limit=360)
@@ -718,12 +719,14 @@ def verify_oem_candidates_web(
             "warnings": ["Публичный поиск не подтверждает VIN-специфичную применимость."],
         }
         if live_search:
-            gateway = research_part_public_evidence(
-                query=query,
-                limit=result_limit,
-                max_pages=1,
-                timeout_seconds=timeout_seconds,
-            )
+            if query not in gateway_results_by_query:
+                gateway_results_by_query[query] = research_part_public_evidence(
+                    query=query,
+                    limit=result_limit,
+                    max_pages=1,
+                    timeout_seconds=timeout_seconds,
+                )
+            gateway = gateway_results_by_query[query]
             item["research_gateway"] = {
                 "schema": _compact(gateway.get("schema"), limit=80),
                 "capability": _compact(gateway.get("capability"), limit=80),

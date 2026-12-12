@@ -647,6 +647,8 @@ _ASSEMBLY_ATTACHMENT = re.compile(
 def _part_list_boundaries(text: str) -> list[tuple[int, int]]:
     """Return recognized item boundaries in casefolded text coordinates."""
     normalized = text.casefold()
+    if not _ITEM_SEPARATOR.search(normalized):
+        return []
     spans = _match_part_spans(normalized)
     clauses: list[tuple[str, tuple[int, int] | None]] = []
     start = 0
@@ -737,6 +739,8 @@ def _legacy_position_coordinates(position: str | None) -> tuple[str | None, str 
 
 
 def _text_position_hints(text: str, patterns: dict[str, str]) -> set[str]:
+    if not text:
+        return set()
     normalized = re.sub(r"[_/\\-]+", " ", text.casefold())
     return {value for value, pattern in patterns.items() if re.search(pattern, normalized)}
 
@@ -824,17 +828,6 @@ def _position_context_issues(
     return issues
 
 
-def _infer_position_context(text: str) -> dict[str, str]:
-    """Extract only unambiguous axle/side hints from a recognised part request.
-
-    Wording such as "front and rear" deliberately yields no axle value and
-    keeps the request on the clarification path.
-    """
-
-    coordinates = {field: _single_text_position_hint(text, patterns) for field, patterns in _POSITION_PATTERNS.items()}
-    return {key: value for key, value in coordinates.items() if value is not None}
-
-
 def normalize_part_intent(
     raw: str | None,
     *,
@@ -849,10 +842,6 @@ def normalize_part_intent(
     position = position.strip() if position else None
     inner_outer = inner_outer.strip() if inner_outer else None
     legacy_axle, legacy_inner_outer = _legacy_position_coordinates(position)
-    inferred_context = _infer_position_context(text)
-    effective_axle = axle or legacy_axle or inferred_context.get("axle")
-    effective_side = side or inferred_context.get("side")
-    effective_inner_outer = inner_outer or legacy_inner_outer or inferred_context.get("inner_outer")
     explicit_positions = list(dict.fromkeys(value for value in [axle, side, position, inner_outer] if value))
     matches = _match_parts(text)
     matched = matches[0] if len(matches) == 1 and not _has_explicit_part_list(text) else None
@@ -883,6 +872,8 @@ def normalize_part_intent(
 
     payload = asdict(matched)
     position_issues = _position_context_issues(text, axle, side, position, matched.positions, inner_outer)
+    if position_issues:
+        payload["position_conflicts"] = position_issues
     required_position_tokens = {
         "axle": any(
             "front_or_rear_required" in value or "front_axle_or_rear_axle_required" in value or value == "axle_required"
@@ -891,21 +882,17 @@ def normalize_part_intent(
         "side": any("left_right_required" in value or value == "side_required" for value in matched.positions),
         "inner_outer": any("inner_outer_required" in value for value in matched.positions),
     }
-    supplied_context = {
-        "axle": effective_axle,
-        "side": effective_side,
-        "position": position,
-        "inner_outer": effective_inner_outer,
-    }
     explicit_context = {
         "axle": axle or legacy_axle,
         "side": side,
         "position": position,
         "inner_outer": inner_outer or legacy_inner_outer,
     }
-    inferred_context = {
-        key: value for key, value in inferred_context.items() if value and not explicit_context.get(key)
-    }
+    inferred_context = {}
+    for field, patterns in _POSITION_PATTERNS.items():
+        if not explicit_context.get(field) and (hint := _single_text_position_hint(text, patterns)):
+            inferred_context[field] = hint
+    supplied_context = {**explicit_context, **inferred_context}
     derived_required_fields = list(
         dict.fromkeys(
             [field for field, required in required_position_tokens.items() if required]

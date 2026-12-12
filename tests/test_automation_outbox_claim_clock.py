@@ -106,20 +106,22 @@ def test_outbox_claim_after_pre_begin_pause_can_complete_without_unknown_recover
     clock = [START]
     monkeypatch.setattr(registry, "utc_now", lambda: clock[0])
     store, outbox_id = _due_notification(tmp_path / "registry.sqlite3")
-    initialized = threading.Event()
+    connection_ready = threading.Event()
     release = threading.Event()
-    original_initialize = registry.AutomationStore.initialize
+    original_connect = registry.AutomationStore.connect
 
-    def pause_after_initialize(self):
-        original_initialize(self)
-        if self is store:
-            initialized.set()
-            assert release.wait(timeout=3)
+    @contextmanager
+    def observed_connect(self):
+        with original_connect(self) as connection:
+            if self is store and threading.current_thread().name == "synthetic-outbox-claim":
+                connection_ready.set()
+                assert release.wait(timeout=3)
+            yield connection
 
-    monkeypatch.setattr(registry.AutomationStore, "initialize", pause_after_initialize)
+    monkeypatch.setattr(registry.AutomationStore, "connect", observed_connect)
     worker, future = _start_claim(store)
     try:
-        assert initialized.wait(timeout=3)
+        assert connection_ready.wait(timeout=3)
         clock[0] += timedelta(seconds=61)
     finally:
         release.set()
@@ -157,30 +159,24 @@ def test_outbox_claim_gets_full_lease_after_waiting_for_sqlite_writer(tmp_path: 
     clock = [START]
     monkeypatch.setattr(registry, "utc_now", lambda: clock[0])
     store, outbox_id = _due_notification(tmp_path / "registry.sqlite3")
-    initialized = threading.Event()
+    connection_ready = threading.Event()
     release = threading.Event()
     begin_attempted = threading.Event()
-    original_initialize = registry.AutomationStore.initialize
     original_connect = registry.AutomationStore.connect
-
-    def pause_after_initialize(self):
-        original_initialize(self)
-        if self is store:
-            initialized.set()
-            assert release.wait(timeout=3)
 
     @contextmanager
     def observed_connect(self):
         with original_connect(self) as connection:
-            if self is store and initialized.is_set() and threading.current_thread().name == "synthetic-outbox-claim":
+            if self is store and threading.current_thread().name == "synthetic-outbox-claim":
                 connection.set_trace_callback(lambda sql: begin_attempted.set() if sql == "BEGIN IMMEDIATE" else None)
+                connection_ready.set()
+                assert release.wait(timeout=3)
             yield connection
 
-    monkeypatch.setattr(registry.AutomationStore, "initialize", pause_after_initialize)
     monkeypatch.setattr(registry.AutomationStore, "connect", observed_connect)
     worker, future = _start_claim(store)
     try:
-        assert initialized.wait(timeout=3)
+        assert connection_ready.wait(timeout=3)
         with original_connect(store) as writer:
             writer.execute("BEGIN IMMEDIATE")
             try:

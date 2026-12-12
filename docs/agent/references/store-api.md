@@ -1,6 +1,6 @@
 # Адаптер Store
 
-Сценарии: [F1 — адаптер](../modules/F1.md), [F2 — Store](../modules/F2.md). Source: [store_api.py](../../../autostop_manager/store_api.py), [store_integration.py](../../../autostop_manager/store_integration.py), [store_owner_api.py](../../../autostop_manager/store_owner_api.py), [store_quote_conductor.py](../../../autostop_manager/store_quote_conductor.py). Store contract: текущие `/opt/autostopapp/docs/store_agent_api.md`, `docs/openapi/store-agent-v1.json`, `backend/app/routers/agent.py`.
+Сценарии: [F1 — адаптер](../modules/F1.md), [F2 — Store](../modules/F2.md). Source: [store_api.py](../../../autostop_manager/store_api.py), [store_integration.py](../../../autostop_manager/store_integration.py), [store_owner_api.py](../../../autostop_manager/store_owner_api.py), [store_quote_conductor.py](../../../autostop_manager/store_quote_conductor.py). Для работающего Store используй схему выбранного endpoint и файлы из снимка, совпадающего с ревизией его образа. Для разработки сверь HEAD и diff рабочего дерева Store. В обоих случаях пути от корня Store — `docs/store_agent_api.md`, `docs/openapi/store-agent-v1.json`, `backend/app/routers/agent.py`.
 
 ## Доступ и данные
 
@@ -11,15 +11,19 @@ Codex → native Manager MCP (`:41931/mcp`) → adapter → loopback `AUTOSTOP_S
 | Инструмент / маршрут | Вход и результат | Эффект |
 | --- | --- | --- |
 | `store_runtime_status` → `/runtime-status`, `/bootstrap-snapshot` | `live`, `bootstrap_snapshot`; redacted readiness | Default читает локальную готовность/circuit. `live=true` читает HTTP runtime; `bootstrap_snapshot=true` читает HTTP snapshot и имеет приоритет. Checkpoint не меняет. |
-| `store_digest` → `/digest` | `baseline`, `since`, `cursor`, `ack_token`, `limit`, `stream`; bounded page | Читает Store по HTTP, пишет Manager baseline/pending/cursor/ack и состояние отказа; первый вызов может создать baseline. Без кейса не продвигай production checkpoint. |
+| `store_digest` → `/digest` | `baseline`, `since`, `cursor`, `ack_token`, `limit`, `stream`, `summary_mode`; bounded page | Читает Store по HTTP, пишет Manager baseline/pending/cursor/ack и состояние отказа; первый вызов может создать baseline. Без кейса не продвигай production checkpoint. |
 | `store_search` → `/search` | Entity/query/filters/cursor/limit; redacted matches | Чтение с bounded scope. |
 | `store_entity_context` → `/entities/{entity}/{id}` | Точные entity/id/detail; один объект | Приватное чтение текущего кейса. |
 | `download_store_quote_vin_photo` | Quote ID, expected SHA-256 исходного вложения; bounded JPEG preview | HTTP-чтение; возвращает `data.content_base64`/`content_type` в памяти, локальный файл не создаёт. |
 | `get_store_analytics_report` | Период/query; обезличенные агрегаты | HTTP POST читает aggregate-only отчёт; бизнес-запись не выполняет. |
 | `store_owner_capabilities` | Query/operation ID; input contract/schema_hash | Холодный/просроченный кеш читает owner-scoped OpenAPI по HTTP; тёплый in-memory cache обходится без сети. Бизнес-данные не возвращает. |
 | `store_management_action` → `/actions` | Exact target/revision/changes | Guarded запись: current read → contract → dry-run → fresh key apply → readback. |
-| `store_quote_conductor` → owner Admin V2 | `start/status/evidence/draft/publish/reopen/order/handoff/decline`; quote/run/revision | Status читает; остальные шаги могут писать/публиковать. |
+| `store_quote_conductor` → owner Admin V2 | `start/status/evidence/draft/publish/reopen/order/handoff/decline`; quote/run/revision | Status читает. `apply` включает собственную проверку Store. Отдельный `dry_run` и `apply` используют разные ключи по [F4](../modules/F4.md). |
 | `store_owner_api` → `/api/v1` | Текущий operation_id, typed path/query/body, mode, target/revision/contract/proof | GET читает; prepare проверяет input, dry_run — metadata, apply — запись. High-risk нужен dry-run proof/readback. |
+
+В отчётах об ошибках выгрузки `/digest` и `/bootstrap-snapshot` поле `retention` может указывать срок полной истории в часах. При `counts_scope: retained_records` счётчики учитывают только сохранённые записи, в том числе в поле `all_time`. Ответ без `retention` не подтверждает полноту истории.
+
+Для чтения, повтора и подтверждения страниц ленты используй `summary_mode="changes_only"`, когда нужны только изменения. `full` по умолчанию включает операционную сводку. Старый Store может вернуть полную сводку и в облегчённом режиме. Режим можно менять между запросами одного обхода.
 
 Owner query проверяется по текущему OpenAPI до нормализации. Допустимый `null` необязательного параметра означает отсутствие параметра: он исключается до query/plan hash, dry-run и отправки. Обязательный `null` возвращает `store_owner_query_null_unrepresentable` до отправки; строка `"None"`, `false`, `0`, значения списков и JSON body сохраняют прежнюю семантику. При изменении подготовленного плана нельзя переиспользовать старый write proof или считать изменённый URL повтором неизвестного исхода.
 
@@ -34,6 +38,16 @@ Manager возвращает этот SHA в `summary.attachment.sha256`, а SHA
 Allowlisted management actions: `assign_quote_request`, `set_quote_request_status`, `update_quote_request_comment`, `set_batch_storage_location`, `mark_order_ready`, `set_order_payment_status`, `add_quote_request_note`. Изменение оплаты требует отдельного текущего поручения владельца, scope `store:write:order_payment` и `owner_intent="owner_finance: <описание поручения>"`; автоматическое предоставление scope не выполняется. При uncertain apply сначала читай exact target/receipt, не повторяй запрос вслепую. HTTP 200/readiness не доказывают запись. Store search и public web не подтверждают применимость детали.
 
 Sourcing — lookup-only: `store_sourcing_offer` не поддерживает entity context.
+Для точной закупки передай артикул в `query` и бренд в `filters.exact_brand`. Этот режим ограничивает поиск точным артикулом и брендом. При включении ARMTEK его `filters.armtek_brand` должен совпадать с `exact_brand` без учёта регистра.
+Если Store вернул `AGENT_FILTERS_INVALID` и в `summary.details.allowed` отсутствует `exact_brand`, используй обычный поиск и сверяй бренд и артикул в выдаче.
+Для точного запроса ARMTEK передавай артикул в `query`, бренд в `filters.armtek_brand` и нужное количество в `filters.required_qty`. Без заданного количества ARMTEK проверяет одну единицу. Для сравнения поставщиков используй `limit>=4` и сверяй `summary.armtek_status` вместе с `provider=armtek` в выдаче. Проверяй `warnings`, ориентировочную `estimated_delivery_at`, гарантированную `guaranteed_delivery_at` и вероятность `delivery_probability_percent`. При `partial` уточни неполные условия. При `armtek_rate_limited` дождись окончания паузы. См. [справочник ARMTEK](armtek.md).
+Для ROSSKO и BERG передавай требуемое количество в `filters.required_qty` и сверяй точную позицию, `available_qty`, `lead_time_days` и `availability`. `lead_time_days=0` означает получение сегодня по подтверждённым условиям источника, `null` означает неизвестный числовой срок. Для BERG текст `availability` уточняет доставку или самовывоз у поставщика. Для ARMTEK `lead_time_days` служит для сравнения, а клиентский срок определяется именованными датами по [F4](../modules/F4.md).
+Если ROSSKO или BERG подтвердили календарную дату и срок заказа, закрытый поиск
+передаёт `pickup_date` в формате `YYYY-MM-DD` и `supplier_valid_until` в ISO 8601
+с часовым поясом. Для проценки по подтверждённому предложению передай
+`sourcing_proof` и `quote_delivery` как `entries[].sourcingProof` и
+`entries[].delivery`. Для другого подтверждённого источника укажи
+`sourcingProof="other"`. Store сохраняет срок заказа у поставщика из предложения.
 Ответ с `sourcing_provider_deadline_exceeded`, `sourcing_provider_capacity_exhausted`
 или `sourcing_provider_unavailable` сохраняет готовые предложения, но неполон;
 пустой ответ не подтверждает отсутствие предложений. Manager принимает эти
@@ -48,8 +62,8 @@ warning-контракт, проверь совместимость итогов
 
 ## Проверки и восстановление
 
-Native MCP выполняет Store HTTP вне event loop с отдельной ограниченной очередью
-чтения и последовательным worker для операций с состоянием; точные бюджеты —
+Native MCP выполняет Store HTTP вне event loop с отдельными ограниченными очередями
+обычного чтения и поиска у поставщиков и последовательным worker для операций с состоянием. Точные бюджеты —
 [runtime-контракт](manager-runtime.md#ограничения-выполнения).
 При `store_executor_*` смотри `adapter_started`, `adapter_may_continue` и
 `meta.outcome_uncertain`: истечение ожидания не останавливает уже начатую операцию.
@@ -67,13 +81,16 @@ Aggregate-only отчёт `get_store_analytics_report` использует те
 `StoreApiClient` использует один HTTP deadline на вызов JSON API или загрузки фото:
 соединение, заголовки и тело делят `timeout`, а GET-повторы получают только остаток
 этого времени. Лимит — до трёх попыток для временных сетевых ошибок и HTTP 5xx;
-HTTP 4xx, redirects и повреждённые ответы не повторяются. Ошибки фото 5xx учитываются
-в circuit так же, как ошибки JSON API. POST отправляется не более одного раза;
+HTTP 4xx, redirects и повреждённые ответы не повторяются.
+Для поиска поставщиков типизированный HTTP 503 `AGENT_FEATURE_DISABLED`
+сразу возвращается как штатный отказ. У поиска поставщиков собственный circuit.
+Ошибки фото 5xx учитываются в основном circuit так же, как ошибки JSON API. POST отправляется не более одного раза;
 при timeout после начала отправки результат остаётся неопределённым и требует
 отдельного чтения. Каждый preread, POST и readback получает собственный deadline.
 Известный HTTP-статус ошибки сохраняется и при зависшем или оборванном теле.
 
-Store имеет три отдельных HTTP worker-слота. `store_transport_busy` и
+Для обычных операций Store есть три HTTP-слота, для поиска поставщиков — свой
+слот. `store_transport_busy` и
 `store_transport_unavailable` до отправки возвращают `request_dispatched=false`,
 `outcome_uncertain=false` и не ухудшают circuit. Caller прекращает ожидание по
 deadline; слот удерживается до фактического завершения worker, включая очистку и

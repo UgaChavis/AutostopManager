@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import base64
 from contextvars import ContextVar
-from datetime import datetime
+from datetime import date, datetime
 import hashlib
 from http.client import HTTPException
 import json
@@ -10,7 +10,7 @@ import math
 import re
 import threading
 import time
-from typing import Any
+from typing import Any, Literal
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlencode
 from urllib.request import Request
@@ -29,6 +29,17 @@ from autostop_manager.store_change_feed_contract import (
 
 
 STORE_AGENT_FORMAT = "store_agent_v1"
+STORE_SOURCING_ENTITY = "store_sourcing_offer"
+StoreDigestSummaryMode = Literal["full", "changes_only"]
+_ARMTEK_DELIVERY_DATE_FIELDS = ("estimated_delivery_at", "guaranteed_delivery_at")
+_ARMTEK_TERMS_FIELDS = frozenset((*_ARMTEK_DELIVERY_DATE_FIELDS, "delivery_probability_percent"))
+_ARMTEK_PERCENT_PATTERN = re.compile(r"(?:[0-9]{1,2}(?:\.[0-9]{1,6})?|100(?:\.0{1,6})?)\Z")
+_SUPPLIER_RECEIVING_FIELDS = frozenset({"pickup_date", "supplier_valid_until", "sourcing_proof", "quote_delivery"})
+_SUPPLIER_PROOF_PATTERN = re.compile(r"(?:rossko|berg)\.[A-Za-z0-9_-]+\.[0-9a-f]{64}")
+_SUPPLIER_DEADLINE_PATTERN = re.compile(
+    r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,6})?"
+    r"(?:Z|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])"
+)
 STORE_ENTITIES = frozenset(
     {
         "store_part",
@@ -121,6 +132,7 @@ _ENTITY_SUMMARY_FIELDS: dict[str, frozenset[str]] = {
             "physical_qty",
             "reserved_qty",
             "available_qty",
+            "price_retail",
             "low_stock_threshold",
             "low_stock",
             "location_count",
@@ -175,6 +187,8 @@ _ENTITY_SUMMARY_FIELDS: dict[str, frozenset[str]] = {
             "price_basis",
             "fitment_confidence",
             "public_url",
+            *_ARMTEK_TERMS_FIELDS,
+            *_SUPPLIER_RECEIVING_FIELDS,
         }
     ),
     "store_batch": frozenset(
@@ -392,7 +406,8 @@ _COMPACT_OPERATION_FIELDS = frozenset(
         "completed_at",
     }
 )
-_MARKETPLACE_ERRORS_FIELDS = frozenset({"failed_listings", "failed_export_jobs", "latest"})
+_MARKETPLACE_ERRORS_FIELDS = frozenset({"failed_listings", "failed_export_jobs", "latest", "retention"})
+_MARKETPLACE_EXPORT_RETENTION_FIELDS = frozenset({"enabled", "full_history_hours", "counts_scope"})
 _MARKETPLACE_ERROR_ITEM_FIELDS = frozenset(
     {
         "job_id",
@@ -427,12 +442,15 @@ _BOOTSTRAP_MARKETPLACES_FIELDS = frozenset(
 )
 _BOOTSTRAP_LISTING_STATUS_FIELDS = frozenset({"draft", "published", "failed", "archived"})
 _BOOTSTRAP_EXPORT_STATUS_FIELDS = frozenset({"pending", "sent", "failed"})
-_BOOTSTRAP_ERROR_REPORT_FIELDS = frozenset({"counts", "latest"})
+_BOOTSTRAP_ERROR_REPORT_FIELDS = frozenset({"counts", "latest", "retention"})
 _BOOTSTRAP_ERROR_COUNT_FIELDS = frozenset({"last_24_hours", "last_7_days", "all_time"})
 _BOOTSTRAP_ERROR_ITEM_FIELDS = frozenset({"error_at", "error_code", "part_id", "account_id", "attempt_count"})
 _CHANGED_ORDER_FIELDS = frozenset({"entity_id", "order_number", "status", "items"})
 _CHANGED_ORDER_ITEM_FIELDS = frozenset({"item_id", "source", "part_id", "sku", "name", "qty"})
 _SEARCH_SUMMARY_FIELDS = frozenset({"entity", "matches"})
+_ARMTEK_SEARCH_STATUSES = frozenset(
+    {"returned", "no_offers", "partial", "disabled", "invalid_query", "skipped_by_limit", "truncated", "unavailable"}
+)
 _ENTITY_CONTEXT_SUMMARY_FIELDS = frozenset({"entity", "entity_id", "detail"})
 _ACTION_SUMMARY_FIELDS = frozenset({"operation", "mode", "target_id", "changed", "result"})
 _ACTION_CHANGE_FIELDS = frozenset({"field", "before", "after"})
@@ -554,8 +572,12 @@ _SOURCING_WARNING_VALUES = frozenset(
         "sourcing_provider_deadline_exceeded",
         "sourcing_provider_capacity_exhausted",
         "sourcing_provider_unavailable",
+        "armtek_stock_quantity_unverified",
+        "armtek_provider_warning",
+        "armtek_rate_limited",
     }
 )
+_ACTIVE_QUOTE_OFFERS_WARNING = "quote_active_offers_truncated"
 _WARNING_VALUES = _SOURCING_WARNING_VALUES | frozenset(
     {
         "since_replayed_from_change_feed_origin_for_no_skip",
@@ -602,6 +624,7 @@ _IDENTIFIER_REDACT_KEYS = {"license_plate", "vin"}
 
 # Separate from public-provider capacity: two Store readers and one stateful worker.
 _STORE_TRANSPORT_ADMISSIONS = threading.BoundedSemaphore(3)
+_STORE_SOURCING_TRANSPORT_ADMISSIONS = TrackedTransportAdmission(1)
 store_transport_admission: ContextVar[TrackedTransportAdmission | None] = ContextVar(
     "store_transport_admission", default=None
 )
@@ -628,13 +651,22 @@ def urlopen(request: Request, *, timeout: float):
         raise URLError("provider_request_invalid") from exc
 
 
-def _open_response(request: Request, *, timeout: float, deadline: float, maximum: int, error_maximum: int):
+def _open_response(
+    request: Request, *, timeout: float, deadline: float, maximum: int, error_maximum: int, sourcing: bool = False
+):
     budget_token = _RESPONSE_BUDGET.set(maximum)
     error_budget_token = _ERROR_RESPONSE_BUDGET.set(error_maximum)
     deadline_token = _HTTP_DEADLINE.set(deadline)
+    transport_token = (
+        store_transport_admission.set(_STORE_SOURCING_TRANSPORT_ADMISSIONS)
+        if sourcing and store_transport_admission.get() is None
+        else None
+    )
     try:
         return urlopen(request, timeout=timeout)
     finally:
+        if transport_token is not None:
+            store_transport_admission.reset(transport_token)
         _HTTP_DEADLINE.reset(deadline_token)
         _ERROR_RESPONSE_BUDGET.reset(error_budget_token)
         _RESPONSE_BUDGET.reset(budget_token)
@@ -654,6 +686,34 @@ def clamp_store_limit(limit: int, *, default: int = DEFAULT_STORE_LIMIT) -> int:
     except (TypeError, ValueError):
         return default
     return max(1, min(value, MAX_STORE_LIMIT))
+
+
+class _StoreCircuit:
+    def __init__(self) -> None:
+        self._failure_count = 0
+        self._opened_at: float | None = None
+        self._lock = threading.Lock()
+
+    def status(self, cooldown_seconds: float) -> tuple[bool, int]:
+        with self._lock:
+            if self._opened_at is None:
+                return False, self._failure_count
+            if time.monotonic() - self._opened_at < cooldown_seconds:
+                return True, self._failure_count
+            self._opened_at = None
+            self._failure_count = 0
+            return False, 0
+
+    def record_success(self) -> None:
+        with self._lock:
+            self._failure_count = 0
+            self._opened_at = None
+
+    def record_failure(self, threshold: int) -> None:
+        with self._lock:
+            self._failure_count += 1
+            if self._failure_count >= threshold:
+                self._opened_at = time.monotonic()
 
 
 class StoreApiClient:
@@ -688,9 +748,8 @@ class StoreApiClient:
         self.max_response_bytes = max(1024, int(max_response_bytes))
         self.failure_threshold = max(1, int(failure_threshold))
         self.circuit_cooldown_seconds = max(0.0, float(circuit_cooldown_seconds))
-        self._failure_count = 0
-        self._circuit_opened_at: float | None = None
-        self._lock = threading.Lock()
+        self._circuit = _StoreCircuit()
+        self._sourcing_circuit = _StoreCircuit()
 
     def __repr__(self) -> str:
         return (
@@ -739,9 +798,7 @@ class StoreApiClient:
         )
 
     def local_status(self) -> dict[str, Any]:
-        circuit_open = self._circuit_is_open()
-        with self._lock:
-            failure_count = self._failure_count
+        circuit_open, failure_count = self._circuit.status(self.circuit_cooldown_seconds)
         return {
             "read_configured": bool(self.api_url and self._read_token),
             "manage_configured": bool(self.api_url and self._manage_token),
@@ -757,13 +814,18 @@ class StoreApiClient:
         since: str | None = None,
         cursor: str | None = None,
         limit: int = DEFAULT_STORE_LIMIT,
+        summary_mode: StoreDigestSummaryMode = "full",
     ) -> dict[str, Any]:
+        if summary_mode not in ("full", "changes_only"):
+            return self._error("invalid_store_digest_summary_mode", attempt_count=0, status="blocked")
         page_limit = clamp_store_limit(limit)
         query: dict[str, Any] = {"baseline": "true" if baseline else "false", "limit": page_limit}
         if since:
             query["since"] = str(since)
         if cursor:
             query["cursor"] = self._validate_cursor(cursor)
+        if summary_mode == "changes_only":
+            query["summary_mode"] = summary_mode
         return self._request(
             "GET",
             "/digest",
@@ -810,7 +872,7 @@ class StoreApiClient:
             expected_change_limit=0,
             response_contract="search",
             expected_entity=normalized_entity,
-            quote_access=normalized_entity == "store_sourcing_offer",
+            quote_access=normalized_entity == STORE_SOURCING_ENTITY,
         )
 
     def entity_context(
@@ -821,7 +883,7 @@ class StoreApiClient:
         detail: str = "summary",
     ) -> dict[str, Any]:
         normalized_entity = self._validate_entity(entity)
-        if normalized_entity == "store_sourcing_offer":
+        if normalized_entity == STORE_SOURCING_ENTITY:
             raise ValueError("store_sourcing_offer is lookup-only")
         normalized_id = str(entity_id or "").strip()
         if not normalized_id:
@@ -833,18 +895,21 @@ class StoreApiClient:
             raise ValueError("unsupported store detail level")
         if normalized_detail == "full_with_vin_photo" and normalized_entity != "store_quote_request":
             raise ValueError("full_with_vin_photo is available only for store_quote_request")
+        full_quote = normalized_entity == "store_quote_request" and normalized_detail in {"full", "full_with_vin_photo"}
+        query = {"detail": normalized_detail}
+        if full_quote:
+            query["quote_offers"] = "active"
         path = f"/entities/{quote(normalized_entity, safe='')}/{quote(normalized_id, safe='')}"
         return self._request(
             "GET",
             path,
-            query={"detail": normalized_detail},
+            query=query,
             expected_item_limit=1,
             expected_change_limit=0,
             response_contract="entity",
             expected_entity=normalized_entity,
             expected_detail=normalized_detail,
-            quote_access=normalized_entity == "store_quote_request"
-            and normalized_detail in {"full", "full_with_vin_photo"},
+            quote_access=full_quote,
         )
 
     def quote_vin_photo_preview(
@@ -865,7 +930,7 @@ class StoreApiClient:
             return self._error("store_api_url_missing", attempt_count=0)
         if not self._quote_token:
             return self._error("store_quote_token_missing", attempt_count=0)
-        if self._circuit_is_open():
+        if self._circuit.status(self.circuit_cooldown_seconds)[0]:
             return self._error("store_circuit_open", attempt_count=0)
 
         deadline = time.monotonic() + self.timeout
@@ -908,7 +973,7 @@ class StoreApiClient:
                 if not content or len(content) > MAX_QUOTE_VIN_PHOTO_PREVIEW_BYTES:
                     raise ValueError("store_attachment_response_too_large")
                 actual_sha256 = hashlib.sha256(content).hexdigest()
-                self._record_success()
+                self._circuit.record_success()
                 return {
                     "ok": True,
                     "format": STORE_AGENT_FORMAT,
@@ -944,7 +1009,7 @@ class StoreApiClient:
                 code = "store_attachment_not_found" if http_status == 404 else "store_attachment_request_rejected"
                 if http_status == 409:
                     code = "store_attachment_stale"
-                self._record_success()
+                self._circuit.record_success()
                 return self._error(
                     code,
                     attempt_count=attempt,
@@ -966,14 +1031,14 @@ class StoreApiClient:
             except (OSError, HTTPException):
                 last_error = "store_attachment_timeout_or_network_error"
             except (TypeError, ValueError):
-                self._record_failure()
+                self._circuit.record_failure(self.failure_threshold)
                 return self._error(
                     "store_attachment_response_invalid",
                     attempt_count=attempt,
                     request_dispatched=True,
                     outcome_uncertain=False,
                 )
-        self._record_failure()
+        self._circuit.record_failure(self.failure_threshold)
         return self._error(
             last_error,
             attempt_count=attempt_count,
@@ -1049,7 +1114,9 @@ class StoreApiClient:
                 else ("store_quote_token_missing" if quote_access else "store_read_token_missing")
             )
             return self._error(error_code, attempt_count=0)
-        if self._circuit_is_open():
+        sourcing = method == "GET" and path == "/search" and expected_entity == STORE_SOURCING_ENTITY
+        circuit = self._sourcing_circuit if sourcing else self._circuit
+        if circuit.status(self.circuit_cooldown_seconds)[0]:
             return self._error("store_circuit_open", attempt_count=0)
 
         deadline = time.monotonic() + self.timeout
@@ -1063,6 +1130,9 @@ class StoreApiClient:
                 "Authorization": f"Bearer {token}",
                 "User-Agent": "AutostopManager/0.1",
             }
+            headers.update(
+                {"X-Store-Export-Retention": "1"} if response_contract in {"digest", "bootstrap_snapshot"} else {}
+            )
             if json_body is not None:
                 data = json.dumps(json_body, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
                 headers["Content-Type"] = "application/json"
@@ -1088,6 +1158,7 @@ class StoreApiClient:
                     deadline=deadline,
                     maximum=self.max_response_bytes,
                     error_maximum=self.max_response_bytes,
+                    sourcing=sourcing,
                 ) as response:
                     raw = response.read(self.max_response_bytes + 1)
                 if len(raw) > self.max_response_bytes:
@@ -1104,7 +1175,7 @@ class StoreApiClient:
                     expected_operation=expected_operation,
                 )
                 _validate_action_binding(payload, response_contract=response_contract, request_body=json_body)
-                self._record_success()
+                circuit.record_success()
                 redacted = _redact_payload(payload, allow_quote_pii=quote_access)
                 meta = redacted.setdefault("meta", {})
                 if isinstance(meta, dict):
@@ -1125,27 +1196,20 @@ class StoreApiClient:
                     exc.close()
                     last_error = "store_redirect_rejected"
                     break
-                if 400 <= status_code < 500:
-                    self._record_success()
-                    parsed = self._decode_http_error(
-                        exc,
-                        expected_item_limit=expected_item_limit,
-                        expected_change_limit=expected_change_limit,
-                        attempt_count=attempt,
-                        response_contract=response_contract,
-                        expected_entity=expected_entity,
-                        expected_detail=expected_detail,
-                        expected_operation=expected_operation,
-                    )
-                    return parsed or self._error(
-                        last_error,
-                        attempt_count=attempt,
-                        status="conflict" if status_code == 409 else "blocked",
-                        request_dispatched=True,
-                        outcome_uncertain=False,
-                        http_status=status_code,
-                    )
-                exc.close()
+                rejection = self._terminal_http_rejection(
+                    exc,
+                    expected_item_limit=expected_item_limit,
+                    expected_change_limit=expected_change_limit,
+                    attempt_count=attempt,
+                    response_contract=response_contract,
+                    expected_entity=expected_entity,
+                    expected_detail=expected_detail,
+                    expected_operation=expected_operation,
+                    sourcing=sourcing,
+                )
+                if rejection is not None:
+                    circuit.record_success()
+                    return rejection
             except URLError as exc:
                 dispatch_error = _pre_dispatch_error(exc)
                 if dispatch_error:
@@ -1168,7 +1232,7 @@ class StoreApiClient:
                 last_error = "store_response_schema_invalid"
                 break
 
-        self._record_failure()
+        circuit.record_failure(self.failure_threshold)
         return self._error(
             last_error,
             attempt_count=attempt_count,
@@ -1177,7 +1241,7 @@ class StoreApiClient:
             http_status=http_status,
         )
 
-    def _decode_http_error(
+    def _terminal_http_rejection(
         self,
         error: HTTPError,
         *,
@@ -1188,12 +1252,29 @@ class StoreApiClient:
         expected_entity: str | None,
         expected_detail: str | None,
         expected_operation: str | None,
+        sourcing: bool,
     ) -> dict[str, Any] | None:
+        status_code = int(error.code)
+        client_rejection = 400 <= status_code < 500
+        if not client_rejection and not (sourcing and status_code == 503):
+            error.close()
+            return None
+        fallback = (
+            self._error(
+                f"store_http_{status_code}",
+                attempt_count=attempt_count,
+                status="conflict" if status_code == 409 else "blocked",
+                request_dispatched=True,
+                http_status=status_code,
+            )
+            if client_rejection
+            else None
+        )
         try:
             with error:
                 raw = error.read(self.max_response_bytes + 1)
             if len(raw) > self.max_response_bytes:
-                return None
+                return fallback
             payload = json.loads(raw.decode("utf-8"))
             self._validate_envelope(
                 payload,
@@ -1205,6 +1286,14 @@ class StoreApiClient:
                 expected_operation=expected_operation,
             )
         except (OSError, HTTPException, RecursionError, TypeError, ValueError):
+            return fallback
+        # Store uses 503 for a disabled suppliers feature as well as genuine
+        # outages. Only the typed rejection of this lookup is terminal.
+        if not client_rejection and (
+            payload["ok"]
+            or payload["status"] != "blocked"
+            or payload["summary"].get("error_code") != "AGENT_FEATURE_DISABLED"
+        ):
             return None
         if payload["ok"]:
             return self._error(
@@ -1212,7 +1301,7 @@ class StoreApiClient:
                 attempt_count=attempt_count,
                 request_dispatched=True,
                 outcome_uncertain=response_contract == "action",
-                http_status=int(error.code),
+                http_status=status_code,
             )
         redacted = _redact_payload(payload)
         meta = redacted.setdefault("meta", {})
@@ -1221,7 +1310,7 @@ class StoreApiClient:
                 {
                     "source": "autostop_store_api",
                     "attempt_count": attempt_count,
-                    "http_status": int(error.code),
+                    "http_status": status_code,
                     "request_dispatched": True,
                     "outcome_uncertain": False,
                 }
@@ -1305,27 +1394,6 @@ class StoreApiClient:
         if len(normalized) > MAX_CURSOR_CHARS:
             raise ValueError("cursor is too large")
         return normalized
-
-    def _circuit_is_open(self) -> bool:
-        with self._lock:
-            if self._circuit_opened_at is None:
-                return False
-            if time.monotonic() - self._circuit_opened_at < self.circuit_cooldown_seconds:
-                return True
-            self._circuit_opened_at = None
-            self._failure_count = 0
-            return False
-
-    def _record_success(self) -> None:
-        with self._lock:
-            self._failure_count = 0
-            self._circuit_opened_at = None
-
-    def _record_failure(self) -> None:
-        with self._lock:
-            self._failure_count += 1
-            if self._failure_count >= self.failure_threshold:
-                self._circuit_opened_at = time.monotonic()
 
     def _error(
         self,
@@ -1421,6 +1489,14 @@ def _validate_quote_vin_photo(photo: Any, *, path: str) -> None:
 
 
 def _validate_entity_scalar_types(item: dict[str, Any], *, path: str) -> None:
+    if "price_retail" in item:
+        price = item["price_retail"]
+        if type(price) not in (int, float) or price < 0 or (isinstance(price, float) and not math.isfinite(price)):
+            raise ValueError(f"{path}.price_retail must be a finite nonnegative amount")
+    if _ARMTEK_TERMS_FIELDS.intersection(item):
+        _validate_armtek_terms(item, path=path)
+    if _SUPPLIER_RECEIVING_FIELDS.intersection(item):
+        _validate_supplier_receiving_terms(item, path=path)
     if "has_estimate_draft" in item and not isinstance(item["has_estimate_draft"], bool):
         raise ValueError(f"{path}.has_estimate_draft must be boolean")
     if "payment_status" in item and item["payment_status"] not in ("PAYMENT_REQUIRED", "PAID"):
@@ -1666,6 +1742,8 @@ def _validate_digest_summary(summary: dict[str, Any]) -> None:
     if "marketplace_errors" in summary:
         errors = summary["marketplace_errors"]
         _require_allowed_keys(errors, _MARKETPLACE_ERRORS_FIELDS, path="summary.marketplace_errors")
+        if "retention" in errors:
+            _validate_export_retention(errors["retention"], path="summary.marketplace_errors.retention")
         if "latest" in errors:
             for index, item in enumerate(
                 _require_object_list(errors["latest"], path="summary.marketplace_errors.latest")
@@ -1675,6 +1753,19 @@ def _validate_digest_summary(summary: dict[str, Any]) -> None:
                     _MARKETPLACE_ERROR_ITEM_FIELDS,
                     path=f"summary.marketplace_errors.latest[{index}]",
                 )
+
+
+def _validate_export_retention(retention: Any, *, path: str) -> None:
+    _require_allowed_keys(retention, _MARKETPLACE_EXPORT_RETENTION_FIELDS, path=path)
+    hours = retention.get("full_history_hours")
+    if (
+        not isinstance(retention.get("enabled"), bool)
+        or not isinstance(hours, int)
+        or isinstance(hours, bool)
+        or hours <= 0
+        or retention.get("counts_scope") != "retained_records"
+    ):
+        raise ValueError(f"invalid Store retention metadata at {path}")
 
 
 def _validate_runtime_summary(summary: dict[str, Any]) -> None:
@@ -1717,6 +1808,8 @@ def _validate_bootstrap_snapshot(summary: dict[str, Any]) -> None:
         if "export_errors" in marketplaces:
             report = marketplaces["export_errors"]
             _require_allowed_keys(report, _BOOTSTRAP_ERROR_REPORT_FIELDS, path="summary.marketplaces.export_errors")
+            if "retention" in report:
+                _validate_export_retention(report["retention"], path="summary.marketplaces.export_errors.retention")
             if "counts" in report:
                 _require_allowed_keys(
                     report["counts"],
@@ -1804,6 +1897,76 @@ def _validate_action_payload(payload: dict[str, Any], operation: str) -> None:
         _require_allowed_keys(effect, allowed, path=f"meta.effects[{index}]")
 
 
+def _validate_armtek_terms(item: dict[str, Any], *, path: str) -> None:
+    if item.get("provider") != "armtek":
+        raise ValueError(f"{path} delivery terms require provider=armtek")
+    for field in _ARMTEK_DELIVERY_DATE_FIELDS:
+        value = item.get(field)
+        if value is None:
+            continue
+        if not isinstance(value, str) or len(value) > 35 or "T" not in value:
+            raise ValueError(f"{path}.{field} must be an ISO datetime or null")
+        if datetime.fromisoformat(value).utcoffset() is None:
+            raise ValueError(f"{path}.{field} must include a timezone")
+    probability = item.get("delivery_probability_percent")
+    if probability is not None and (
+        not isinstance(probability, str) or _ARMTEK_PERCENT_PATTERN.fullmatch(probability) is None
+    ):
+        raise ValueError(f"{path}.delivery_probability_percent is invalid")
+
+
+def _validate_supplier_receiving_terms(item: dict[str, Any], *, path: str) -> None:
+    if item.get("provider") not in {"rossko", "berg"}:
+        raise ValueError(f"{path} receiving terms require provider=rossko or provider=berg")
+    pickup_day = item.get("pickup_date")
+    if pickup_day is not None:
+        if not isinstance(pickup_day, str) or re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", pickup_day) is None:
+            raise ValueError(f"{path}.pickup_date must be an ISO date")
+        date.fromisoformat(pickup_day)
+    deadline = item.get("supplier_valid_until")
+    if deadline is not None:
+        if not isinstance(deadline, str) or _SUPPLIER_DEADLINE_PATTERN.fullmatch(deadline) is None:
+            raise ValueError(f"{path}.supplier_valid_until must be an ISO datetime with a timezone")
+        datetime.fromisoformat(deadline)
+    if "sourcing_proof" in item or "quote_delivery" in item:
+        proof = item.get("sourcing_proof")
+        delivery = item.get("quote_delivery")
+        if (
+            not isinstance(proof, str)
+            or len(proof) > 900
+            or not proof.startswith(f"{item['provider']}.")
+            or _SUPPLIER_PROOF_PATTERN.fullmatch(proof) is None
+            or not isinstance(delivery, str)
+            or not delivery.strip()
+            or len(delivery) > 100
+            or pickup_day is None
+            or item.get("price_basis") != "CONFIRMED_PURCHASE"
+        ):
+            raise ValueError(f"{path} has incomplete supplier quote evidence")
+
+
+def _validate_search_payload(payload: dict[str, Any], expected_entity: str | None) -> None:
+    summary = payload["summary"]
+    allowed_fields = _SEARCH_SUMMARY_FIELDS
+    if expected_entity == "store_sourcing_offer":
+        allowed_fields = allowed_fields | {"armtek_status"}
+    _require_allowed_keys(summary, allowed_fields, path="summary")
+    if summary.get("entity") not in (None, "", expected_entity):
+        raise ValueError("Store search response entity mismatch")
+    items = payload.get("items") or []
+    if "armtek_status" in summary:
+        armtek_status = summary["armtek_status"]
+        if not isinstance(armtek_status, str) or armtek_status not in _ARMTEK_SEARCH_STATUSES:
+            raise ValueError("Store search returned an invalid ARMTEK status")
+        has_armtek_offer = any(item.get("provider") == "armtek" for item in items)
+        if (armtek_status == "returned") != has_armtek_offer:
+            raise ValueError("Store ARMTEK status does not match the sourcing items")
+    for index, item in enumerate(items):
+        _validate_entity_projection(item, expected_entity=expected_entity, path=f"items[{index}]")
+    if payload.get("changes"):
+        raise ValueError("Store search cannot contain change payloads")
+
+
 def _validate_contract_payload(
     payload: dict[str, Any],
     *,
@@ -1815,7 +1978,14 @@ def _validate_contract_payload(
     if not payload["ok"]:
         _validate_error_payload(payload)
         return
-    if any(warning not in _WARNING_VALUES for warning in payload.get("warnings") or []):
+    allowed_warnings = _WARNING_VALUES
+    if (
+        response_contract == "entity"
+        and expected_entity == "store_quote_request"
+        and expected_detail in {"full", "full_with_vin_photo"}
+    ):
+        allowed_warnings |= {_ACTIVE_QUOTE_OFFERS_WARNING}
+    if any(warning not in allowed_warnings for warning in payload.get("warnings") or []):
         raise ValueError("Store response contains a non-allowlisted warning")
     if _SOURCING_WARNING_VALUES.intersection(payload.get("warnings") or []) and (
         response_contract != "search" or expected_entity != "store_sourcing_offer"
@@ -1844,17 +2014,7 @@ def _validate_contract_payload(
                 _validate_digest_projection(item, path=f"{collection_name}[{index}]")
         return
     if response_contract == "search":
-        _require_allowed_keys(payload["summary"], _SEARCH_SUMMARY_FIELDS, path="summary")
-        if payload["summary"].get("entity") not in (None, "", expected_entity):
-            raise ValueError("Store search response entity mismatch")
-        for index, item in enumerate(payload.get("items") or []):
-            _validate_entity_projection(
-                item,
-                expected_entity=expected_entity,
-                path=f"items[{index}]",
-            )
-        if payload.get("changes"):
-            raise ValueError("Store search cannot contain change payloads")
+        _validate_search_payload(payload, expected_entity)
         return
     if response_contract == "entity":
         _require_allowed_keys(payload["summary"], _ENTITY_CONTEXT_SUMMARY_FIELDS, path="summary")

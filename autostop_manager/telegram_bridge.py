@@ -27,7 +27,7 @@ from collections import deque
 from collections.abc import Awaitable, Callable
 from contextlib import closing, nullcontext, suppress
 from contextvars import ContextVar
-from dataclasses import dataclass, field as dataclass_field
+from dataclasses import dataclass, field as dataclass_field, replace
 from datetime import UTC, datetime
 from importlib.metadata import version
 from pathlib import Path
@@ -45,6 +45,8 @@ from autostop_manager.telegram_inbox import (
     InboxError,
     TelegramInbox,
     acquire_inbox_writer_lock,
+    checked_receipts,
+    receipt_fields,
     read_work_account_binding,
 )
 from autostop_manager.telegram_effects import (
@@ -315,6 +317,12 @@ class TelegramConfig:
     owner_config_path: Path | None = None
     account: str | None = None
     personal_group_reply_peer_ids: frozenset[int] = frozenset()
+    client_uid: int | None = None
+    receipt_inbox: TelegramInbox | None = None
+
+    @property
+    def receipts(self) -> Path | TelegramInbox:
+        return self.receipt_inbox or self.state_dir / "idempotency.json"
 
     @classmethod
     def load(
@@ -367,8 +375,20 @@ class TelegramConfig:
             raise BridgeError("api_id_invalid")
         if len(api_hash) != 32 or any(char not in "0123456789abcdefABCDEF" for char in api_hash):
             raise BridgeError("api_hash_invalid")
+        client_uid = None
+        if "TELEGRAM_CLIENT_UID" in values:
+            raw_uid = values["TELEGRAM_CLIENT_UID"]
+            if (
+                account != "work"
+                or not re.fullmatch(r"[1-9][0-9]{0,9}", raw_uid)
+                or int(raw_uid) >= 2**31
+                or int(raw_uid) == os.geteuid()
+            ):
+                raise BridgeError("client_uid_invalid")
+            client_uid = int(raw_uid)
         return cls(
             api_id=int(api_id_raw),
+            client_uid=client_uid,
             api_hash=api_hash,
             session_path=session_path,
             state_dir=state_dir,
@@ -915,7 +935,8 @@ class DurableInboundMonitor(InboundMonitor):
         anchor_id: int = 0,
         refresh_anchor: bool = False,
         final_recent: bool = False,
-    ) -> None:
+    ) -> dict[str, Any] | None:
+        reply_source = None
         versions = self.context_messages.setdefault(peer_id, {})
         job = self.inbox.read_job(job_id)
         identifiers = set(versions)
@@ -933,7 +954,12 @@ class DurableInboundMonitor(InboundMonitor):
             for message in rows:
                 if message is None:
                     continue
-                if getattr(message, "chat_id", None) != peer_id or getattr(message, "id", None) not in batch:
+                if (
+                    getattr(message, "chat_id", None) != peer_id
+                    or type(getattr(message, "id", None)) is not int
+                    or message.id not in batch
+                    or message.id in found
+                ):
                     raise BridgeError("inbound_target_mismatch")
                 found[message.id] = message
             missing = [identifier for identifier in batch if identifier not in found]
@@ -953,6 +979,7 @@ class DurableInboundMonitor(InboundMonitor):
                     ):
                         raise BridgeError("contract_reply_source_changed")
                     self.remember_context(message, invalidate=refresh_anchor)
+                    reply_source = _reply_source(message, anchor_id)
             self.observe_packet(list(found.values()), history_job=job)
         if final_recent:
             # Preserve the last-message guard after the exact-ID RPCs too:
@@ -964,6 +991,7 @@ class DurableInboundMonitor(InboundMonitor):
                 if not bool(getattr(message, "out", False)) and message.id != anchor_id:
                     self.record(message, source_kind=_incoming_sender_kind(message, entity))
             self.observe_packet(recent, history_job=job)
+        return reply_source
 
     def observe_self_message(
         self,
@@ -1958,7 +1986,7 @@ def _discard_private_download(path: Path, *, inbox_dir: Path) -> bool:
 
 
 def _discard_unreceipted_download(
-    path: Path, *, inbox_dir: Path, idempotency_path: Path, owned_inode: tuple[int, int]
+    path: Path, *, inbox_dir: Path, idempotency_path: Path | TelegramInbox, owned_inode: tuple[int, int]
 ) -> None:
     # Apply/download and discard share the mutation lock. Keep any committed
     # receipt's file, and preserve uncertain state if readback or cleanup fails.
@@ -2504,7 +2532,7 @@ def _ensure_private_key(path: Path) -> bytes:
     raise BridgeError("contract_key_unavailable")
 
 
-def _load_idempotency(path: Path) -> dict[str, dict[str, Any]]:
+def _read_receipt_file(path: Path) -> Any:
     try:
         descriptor = os.open(path, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW)
     except FileNotFoundError:
@@ -2522,14 +2550,51 @@ def _load_idempotency(path: Path) -> dict[str, dict[str, Any]]:
         # This private history grows with completed sends. A request-size cap
         # would eventually reject valid state written by _save_idempotency.
         with os.fdopen(descriptor, "rb", closefd=False) as stream:
-            payload = json.load(stream)
+            return json.load(stream, object_pairs_hook=receipt_fields)
+    except InboxError as exc:
+        raise BridgeError("idempotency_state_invalid") from exc
     except (OSError, UnicodeError, json.JSONDecodeError) as exc:
         raise BridgeError("idempotency_state_unreadable") from exc
     finally:
         os.close(descriptor)
-    if not isinstance(payload, dict):
+
+
+def _load_idempotency(path: Path | TelegramInbox) -> dict[str, dict[str, Any]]:
+    if isinstance(path, TelegramInbox):
+        return path.transport_receipts()
+    try:
+        return checked_receipts(_read_receipt_file(path))
+    except InboxError as exc:
+        raise BridgeError("idempotency_state_invalid") from exc
+
+
+def _receipt_rows(path: Path | TelegramInbox, key: str, message_id: int | None = None) -> dict[str, dict[str, Any]]:
+    if isinstance(path, TelegramInbox):
+        return path.transport_receipts(key=key, message_id=message_id)
+    return _load_idempotency(path)
+
+
+def _store_receipt(path: Path | TelegramInbox, ledger: dict[str, dict[str, Any]], key: str) -> None:
+    if isinstance(path, TelegramInbox):
+        path.save_transport_receipt(key, ledger[key])
+    else:
+        _save_idempotency(path, ledger)
+
+
+def _receipt_transaction(path: Path | TelegramInbox):
+    # Only synchronous local writes participate. Never hold this across Telegram I/O.
+    return path.work_startup(verify_only=False) if isinstance(path, TelegramInbox) else nullcontext()
+
+
+def _select_receipts(config: TelegramConfig, inbox: TelegramInbox) -> TelegramConfig:
+    store_id = inbox.receipt_store_id()
+    path = config.state_dir / "idempotency.json"
+    if store_id is None:
+        _load_idempotency(path)
+        return config
+    if _read_receipt_file(path) != ["transport_receipts_v1", store_id]:
         raise BridgeError("idempotency_state_invalid")
-    return {str(key): value for key, value in payload.items() if isinstance(value, dict)}
+    return replace(config, receipt_inbox=inbox)
 
 
 def _work_direct_rejection(entry: dict[str, Any]) -> str | None:
@@ -2570,7 +2635,11 @@ def _work_direct_accepted(entry: dict[str, Any]) -> bool:
 def _native_outgoing_origins(config: TelegramConfig, peer_id: int) -> tuple[set[int], bool]:
     """One coherent, transient native ledger index for an exact peer/packet."""
     try:
-        entries = _load_idempotency(config.state_dir / "idempotency.json")
+        entries = (
+            config.receipts.transport_receipts(peer_id=peer_id)
+            if isinstance(config.receipts, TelegramInbox)
+            else _load_idempotency(config.receipts)
+        )
         pending = False
         known: set[int] = set()
         fingerprint = None
@@ -2644,7 +2713,7 @@ def _require_direct_send_allowed(
         return
     # Existing intents are readback-only. They retain their exact body/target
     # checks below and never gain authority for a second transport write.
-    if key and key in _load_idempotency(config.state_dir / "idempotency.json"):
+    if key and key in _receipt_rows(config.receipts, key):
         return
     if bound_handoff is not None:
         stored = monitor.inbox.read_effect(str(bound_handoff.get("effect_key") or ""))
@@ -2695,7 +2764,7 @@ def _publish_synced_file(source: Path, destination: Path) -> None:
             os.close(source_directory_fd)
 
 
-def _save_idempotency(path: Path, payload: dict[str, dict[str, Any]]) -> None:
+def _save_idempotency(path: Path, payload: dict[str, dict[str, Any]] | list[str]) -> None:
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     temp_path = path.with_name(f".{path.name}.{secrets.token_hex(8)}.tmp")
     try:
@@ -2716,7 +2785,7 @@ def _save_idempotency(path: Path, payload: dict[str, dict[str, Any]]) -> None:
 
 
 def _persist_delivery(
-    path: Path,
+    path: Path | TelegramInbox,
     key: str,
     expected: dict[str, Any],
     *,
@@ -2727,7 +2796,7 @@ def _persist_delivery(
     accepted_unverified: bool = False,
 ) -> dict[str, dict[str, Any]]:
     """Merge one exact receipt into the latest ledger after a network await."""
-    latest = _load_idempotency(path)
+    latest = _receipt_rows(path, key, message_id)
     current = latest.get(key)
     fields = {name: value for name, value in expected.items() if name not in {"message_id", "readback_verified"}}
     if (
@@ -2772,7 +2841,7 @@ def _persist_delivery(
                 # Recovery after an interruption must use the same evidence.
                 current["message_id"] = message_id
                 current["operator_reviewed"] = True
-                _save_idempotency(path, latest)
+                _store_receipt(path, latest, key)
         # Keep the native hold until the context change is durable. A replay
         # after an interrupted journal write sees the same agent observation.
         direct_monitor.inbox.observe_outgoing(peer_id, message_id, native_origin="agent", changes_context=True)
@@ -2784,7 +2853,7 @@ def _persist_delivery(
         current["operation"] = WORK_DIRECT_ACCEPTED_OPERATION
     elif verified and _work_direct_accepted(current):
         current["operation"] = "send_text"
-    _save_idempotency(path, latest)
+    _store_receipt(path, latest, key)
     return latest
 
 
@@ -3026,10 +3095,20 @@ def _outgoing_group_text_matches(message: Any, *, peer_id: int, message_id: int)
 
 
 async def _load_reply_source(
-    client: Any, entity: Any, message_id: int, *, supergroup_peer_id: int | None = None
+    client: Any,
+    entity: Any,
+    message_id: int,
+    *,
+    supergroup_peer_id: int | None = None,
+    effect: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
     if message_id == 0:
         return None
+    if effect is not None and supergroup_peer_id is None:
+        source = effect["reply_source"]
+        if source is None or source["message_id"] != message_id:
+            raise BridgeError("reply_source_not_found")
+        return source
     message = await client.get_messages(entity, ids=message_id)
     if message is None or int(getattr(message, "id", 0) or 0) != message_id:
         raise BridgeError("reply_source_not_found")
@@ -3043,6 +3122,10 @@ async def _load_reply_source(
         or not isinstance(getattr(message, "message", None), str)
     ):
         raise BridgeError("reply_source_not_found")
+    return _reply_source(message, message_id)
+
+
+def _reply_source(message: Any, message_id: int) -> dict[str, Any]:
     raw_text = str(getattr(message, "message", None) or "")
     return {
         "message_id": message_id,
@@ -3058,13 +3141,25 @@ async def _load_reply_source(
     }
 
 
+def _media_outbox(config: TelegramConfig, request: dict[str, Any]) -> Path:
+    outbox = config.socket_path.parent / "outbox"
+    if config.client_uid is not None and request.get("job_id"):
+        # An isolated job cannot address another job's staged attachment,
+        # even when the caller knows the exact filename.
+        job_id = str(request["job_id"])
+        if not re.fullmatch(r"job-[0-9a-f]{32}", job_id):
+            raise BridgeError("job_control_permission_denied")
+        return outbox / job_id
+    return outbox
+
+
 async def _handle_send_photo(
     client: Any, config: TelegramConfig, request: dict[str, Any], *, inbound_monitor: InboundMonitor | None = None
 ) -> dict[str, Any]:
     peer, photo, caption, mode, idempotency_key = validate_photo_request(request)
     photo_path, photo_sha256, photo_bytes, photo_content = _load_validated_photo_file(
         photo,
-        outbox_dir=config.socket_path.parent / "outbox",
+        outbox_dir=_media_outbox(config, request),
     )
     entity, target = await _resolve_peer(client, peer)
     if target["kind"] != "private":
@@ -3072,7 +3167,7 @@ async def _handle_send_photo(
     effect, idempotency_key, reply_to = await _prepare_job_media(
         client, entity, inbound_monitor, request, target, caption, photo_sha256, mode, idempotency_key
     )
-    reply_source = await _load_reply_source(client, entity, reply_to)
+    reply_source = await _load_reply_source(client, entity, reply_to, effect=effect)
     reply_message_sha256 = reply_source["text_sha256"] if reply_source is not None else ""
     reply_source_media = reply_source["reply_source_media"] if reply_source is not None else None
     last_message_id = await _last_message_id(client, entity)
@@ -3117,8 +3212,8 @@ async def _handle_send_photo(
         reply_message_sha256=reply_message_sha256,
         reply_source_media=reply_source_media,
     )
-    idempotency_path = config.state_dir / "idempotency.json"
-    idempotency = _load_idempotency(idempotency_path)
+    idempotency_path = config.receipts
+    idempotency = _receipt_rows(idempotency_path, idempotency_key)
     previous = idempotency.get(idempotency_key)
     _require_job_effect_ledger(inbound_monitor, effect, previous)
     if previous is not None:
@@ -3142,10 +3237,9 @@ async def _handle_send_photo(
             raise BridgeError("conversation_changed_since_dry_run")
         _require_direct_send_allowed(config, inbound_monitor, request, target["id"], idempotency_key)
         await _revalidate_job_effect(client, entity, inbound_monitor, effect)
-        idempotency = _load_idempotency(idempotency_path)
+        idempotency = _receipt_rows(idempotency_path, idempotency_key)
         if idempotency_key in idempotency:
             raise BridgeError("idempotency_key_conflict")
-        _mark_job_effect_intent(inbound_monitor, effect)
         entry = {
             "operation": "send_photo",
             "message_id": 0,
@@ -3158,7 +3252,9 @@ async def _handle_send_photo(
             "readback_verified": False,
         }
         idempotency[idempotency_key] = entry
-        _save_idempotency(idempotency_path, idempotency)
+        with _receipt_transaction(idempotency_path):
+            _mark_job_effect_intent(inbound_monitor, effect)
+            _store_receipt(idempotency_path, idempotency, idempotency_key)
         upload = io.BytesIO(photo_content)
         upload.name = photo_path.name
         sent = await client.send_file(
@@ -3182,10 +3278,11 @@ async def _handle_send_photo(
         raise BridgeError("send_readback_failed")
     if _message_reply_to_id(readback) != reply_to:
         raise BridgeError("send_readback_failed")
-    idempotency = _persist_delivery(
-        idempotency_path, idempotency_key, idempotency[idempotency_key], message_id=message_id, verified=True
-    )
-    _record_job_send_receipt(inbound_monitor, effect, idempotency_key, message_id)
+    with _receipt_transaction(idempotency_path):
+        idempotency = _persist_delivery(
+            idempotency_path, idempotency_key, idempotency[idempotency_key], message_id=message_id, verified=True
+        )
+        _record_job_send_receipt(inbound_monitor, effect, idempotency_key, message_id)
     response = {
         "ok": True,
         "mode": "apply",
@@ -3234,7 +3331,7 @@ async def _handle_send_document(
     )
     document_path, document_sha256, document_bytes, document_content = _load_validated_document_file(
         document,
-        outbox_dir=config.socket_path.parent / "outbox",
+        outbox_dir=_media_outbox(config, request),
     )
     entity, target = await _resolve_peer(client, peer)
     group_reply = target["kind"] != "private" or peer.startswith("-")
@@ -3246,7 +3343,7 @@ async def _handle_send_document(
             client, entity, inbound_monitor, request, target, caption, document_sha256, mode, idempotency_key
         )
     reply_source = await _load_reply_source(
-        client, entity, reply_to, supergroup_peer_id=target["id"] if group_reply else None
+        client, entity, reply_to, effect=effect, supergroup_peer_id=target["id"] if group_reply else None
     )
     reply_message_sha256 = reply_source["text_sha256"] if reply_source is not None else ""
     reply_source_media = reply_source["reply_source_media"] if reply_source is not None else None
@@ -3298,8 +3395,8 @@ async def _handle_send_document(
         reply_message_sha256=reply_message_sha256,
         reply_source_media=reply_source_media,
     )
-    idempotency_path = config.state_dir / "idempotency.json"
-    idempotency = _load_idempotency(idempotency_path)
+    idempotency_path = config.receipts
+    idempotency = _receipt_rows(idempotency_path, idempotency_key)
     previous = idempotency.get(idempotency_key)
     _require_job_effect_ledger(inbound_monitor, effect, previous)
     if previous is not None:
@@ -3327,10 +3424,9 @@ async def _handle_send_document(
             _personal_group_document_reply(config, request, target, inbound_monitor)
         _require_direct_send_allowed(config, inbound_monitor, request, target["id"], idempotency_key)
         await _revalidate_job_effect(client, entity, inbound_monitor, effect)
-        idempotency = _load_idempotency(idempotency_path)
+        idempotency = _receipt_rows(idempotency_path, idempotency_key)
         if idempotency_key in idempotency:
             raise BridgeError("idempotency_key_conflict")
-        _mark_job_effect_intent(inbound_monitor, effect)
         entry = {
             "operation": "send_document",
             "message_id": 0,
@@ -3347,7 +3443,9 @@ async def _handle_send_document(
         # Persist the exact intent before the network call. If the process dies
         # after Telegram accepts the document, this key blocks a blind resend.
         idempotency[idempotency_key] = entry
-        _save_idempotency(idempotency_path, idempotency)
+        with _receipt_transaction(idempotency_path):
+            _mark_job_effect_intent(inbound_monitor, effect)
+            _store_receipt(idempotency_path, idempotency, idempotency_key)
         upload = io.BytesIO(document_content)
         upload.name = document_path.name
         sent = await client.send_file(
@@ -3380,10 +3478,11 @@ async def _handle_send_document(
     )
     if _message_reply_to_id(readback) != reply_to:
         raise BridgeError("send_document_readback_failed")
-    idempotency = _persist_delivery(
-        idempotency_path, idempotency_key, idempotency[idempotency_key], message_id=message_id, verified=True
-    )
-    _record_job_send_receipt(inbound_monitor, effect, idempotency_key, message_id)
+    with _receipt_transaction(idempotency_path):
+        idempotency = _persist_delivery(
+            idempotency_path, idempotency_key, idempotency[idempotency_key], message_id=message_id, verified=True
+        )
+        _record_job_send_receipt(inbound_monitor, effect, idempotency_key, message_id)
     response = {
         "ok": True,
         "mode": "apply",
@@ -3442,8 +3541,8 @@ async def _handle_send_voice(
     if not token:
         raise BridgeError("contract_required")
     contract = verify_voice_contract(token, contract_key, **bindings)
-    idempotency_path = config.state_dir / "idempotency.json"
-    idempotency = _load_idempotency(idempotency_path)
+    idempotency_path = config.receipts
+    idempotency = _receipt_rows(idempotency_path, idempotency_key)
     previous = idempotency.get(idempotency_key)
     intent = {field: value for field, value in bindings.items() if field != "caption"}
     intent.update(operation="send_voice", caption_sha256=hashlib.sha256(caption.encode("utf-8")).hexdigest())
@@ -3458,7 +3557,7 @@ async def _handle_send_voice(
         attribute = _voice_attribute(duration)
         entry = intent | {"message_id": 0, "readback_verified": False}
         idempotency[idempotency_key] = entry
-        _save_idempotency(idempotency_path, idempotency)
+        _store_receipt(idempotency_path, idempotency, idempotency_key)
         upload = io.BytesIO(content)
         upload.name = voice_path.name
         sent = await client.send_file(
@@ -3551,8 +3650,8 @@ async def _handle_download(
         message_id=message_id,
         media_fingerprint=metadata["fingerprint"],
     )
-    idempotency_path = config.state_dir / "idempotency.json"
-    idempotency = _load_idempotency(idempotency_path)
+    idempotency_path = config.receipts
+    idempotency = _receipt_rows(idempotency_path, idempotency_key)
     previous = idempotency.get(idempotency_key)
     if previous is not None:
         if (
@@ -3595,7 +3694,7 @@ async def _handle_download(
     _validate_download_content(content, mime_type=metadata["mime_type"], suffix=metadata["suffix"])
     # Another peer's lane may have committed this key during the download.
     # No await may occur between this check and saving the ledger entry.
-    idempotency = _load_idempotency(idempotency_path)
+    idempotency = _receipt_rows(idempotency_path, idempotency_key)
     if idempotency_key in idempotency:
         raise BridgeError("idempotency_key_conflict")
     saved_path, digest, owned_inode = _save_private_download(
@@ -3614,7 +3713,7 @@ async def _handle_download(
         "size_bytes": len(content),
     }
     try:
-        _save_idempotency(idempotency_path, idempotency)
+        _store_receipt(idempotency_path, idempotency, idempotency_key)
     except OSError:
         if owned_inode is not None:
             _discard_unreceipted_download(
@@ -3767,7 +3866,7 @@ async def _send_work_direct_text(client: Any, monitor: DurableInboundMonitor, re
 
 
 def _persist_work_direct_readback(
-    ledger_path: Path,
+    ledger_path: Path | TelegramInbox,
     key: str,
     record: dict[str, Any],
     monitor: DurableInboundMonitor,
@@ -3853,7 +3952,7 @@ async def _send_new_text(
     client: Any,
     entity: Any,
     text: str,
-    ledger_path: Path,
+    ledger_path: Path | TelegramInbox,
     key: str,
     entry: dict[str, Any],
     *,
@@ -3878,14 +3977,15 @@ async def _send_new_text(
             raise
         return int(sent.id)
     try:
-        return await _send_work_direct_text(client, direct_monitor, direct_request, ledger_path.parent)
+        directory = ledger_path.path.parent if isinstance(ledger_path, TelegramInbox) else ledger_path.parent
+        return await _send_work_direct_text(client, direct_monitor, direct_request, directory)
     except _WorkDirectSendRejected as exc:
-        latest = _load_idempotency(ledger_path)
+        latest = _receipt_rows(ledger_path, key)
         if latest.get(key) != entry:
             raise BridgeError("idempotency_key_conflict") from exc
         # Older bridges skip terminal rejections during rollback.
         latest[key] = entry | {"operation": WORK_DIRECT_REJECTED_OPERATION, "rejection_code": exc.code}
-        _save_idempotency(ledger_path, latest)
+        _store_receipt(ledger_path, latest, key)
         direct_monitor.reconcile_outgoing(entry["peer_id"])
         raise
 
@@ -3895,7 +3995,7 @@ async def _read_text_send_receipt(
     entity: Any,
     text: str,
     peer_id: int,
-    ledger_path: Path,
+    ledger_path: Path | TelegramInbox,
     key: str,
     record: dict[str, Any],
     *,
@@ -3916,8 +4016,9 @@ async def _read_text_send_receipt(
         or _message_reply_to_id(readback) != reply_to_message_id
     ):
         raise BridgeError("send_readback_failed")
-    stored = _persist_delivery(ledger_path, key, record, message_id=message_id, verified=True)
-    _record_job_send_receipt(inbound_monitor, job_effect, key, message_id)
+    with _receipt_transaction(ledger_path):
+        stored = _persist_delivery(ledger_path, key, record, message_id=message_id, verified=True)
+        _record_job_send_receipt(inbound_monitor, job_effect, key, message_id)
     return stored[key]
 
 
@@ -3965,7 +4066,7 @@ async def _handle_send_text_to_entity(
     if bound_effect is not None:
         job_effect = bound_effect
     reply_source = await _load_reply_source(
-        client, entity, reply_to_message_id, supergroup_peer_id=target["id"] if group_reply else None
+        client, entity, reply_to_message_id, effect=job_effect, supergroup_peer_id=target["id"] if group_reply else None
     )
     reply_message_sha256 = reply_source["text_sha256"] if reply_source is not None else ""
     reply_source_media = reply_source["reply_source_media"] if reply_source is not None else None
@@ -4023,8 +4124,8 @@ async def _handle_send_text_to_entity(
         reply_message_sha256=reply_message_sha256,
         reply_source_media=reply_source_media,
     )
-    idempotency_path = config.state_dir / "idempotency.json"
-    idempotency = _load_idempotency(idempotency_path)
+    idempotency_path = config.receipts
+    idempotency = _receipt_rows(idempotency_path, idempotency_key)
     previous = idempotency.get(idempotency_key)
     target_binding = dict(idempotency_target or {"peer_id": target["id"]})
     _require_job_effect_ledger(inbound_monitor, job_effect, previous)
@@ -4083,7 +4184,7 @@ async def _handle_send_text_to_entity(
         )
         # Exact readback can commit while context RPCs run. Preserve its latest
         # receipts and never replace a key that appeared during those awaits.
-        idempotency = _load_idempotency(idempotency_path)
+        idempotency = _receipt_rows(idempotency_path, idempotency_key)
         if idempotency_key in idempotency:
             raise BridgeError("idempotency_key_conflict")
         work_state_dir = (
@@ -4093,12 +4194,13 @@ async def _handle_send_text_to_entity(
             _require_work_text_cooldown(client, work_state_dir)
         _verify_contract_age(contract, None)
         direct_request = _prepare_work_direct_request(client, entity, text) if direct_monitor is not None else None
-        _mark_job_effect_intent(inbound_monitor, job_effect)
         if direct_request is not None:
             entry["after_message_id"] = last_message_id
         # A lost response must leave a durable intent that blocks blind retries.
         idempotency[idempotency_key] = entry
-        _save_idempotency(idempotency_path, idempotency)
+        with _receipt_transaction(idempotency_path):
+            _mark_job_effect_intent(inbound_monitor, job_effect)
+            _store_receipt(idempotency_path, idempotency, idempotency_key)
         result_context = timed_monitor.context_jobs.get(job_id) if timed_monitor is not None else None
         context_revision = result_context["revision"] if result_context is not None else None
         with timings.measure("new", "send") if timings is not None else nullcontext():
@@ -4266,8 +4368,8 @@ async def _handle_work_direct_readback(
             raise BridgeError("work_direct_message_id_invalid")
         if request.get("effects_reviewed") is not True:
             raise BridgeError("work_direct_manual_review_required")
-    ledger_path = config.state_dir / "idempotency.json"
-    record = _load_idempotency(ledger_path).get(key)
+    ledger_path = config.receipts
+    record = _receipt_rows(ledger_path, key).get(key)
     if record is None:
         return {"ok": True, "outcome": "not_found", "verified": False}
     if (
@@ -4466,7 +4568,7 @@ async def _bind_job_send(
             monitor.record(message, source_kind=_incoming_sender_kind(message, entity))
     _check_effect_authority()
     monitor.inbox.require_current_context(str(request.get("job_id") or ""))
-    await monitor.revalidate_context(
+    reply_source = await monitor.revalidate_context(
         client,
         entity,
         int(target["id"]),
@@ -4491,7 +4593,9 @@ async def _bind_job_send(
         raise BridgeError("context_snapshot_unavailable")
     if request.get("mode") != "apply":
         context["effects"].add(effect_key)
-    return {"effect_key": effect_key}
+    # Only this preparation may reuse the packet. Neither dry-run tokens nor
+    # the next operation supply this in-process value.
+    return {"effect_key": effect_key, "reply_source": reply_source}
 
 
 def _owner_peer_id(config: TelegramConfig, *, required: bool = False) -> int | None:
@@ -4529,7 +4633,7 @@ async def _handle_notify_owner(client: Any, config: TelegramConfig, request: dic
         request | {"peer": "owner", "idempotency_key": idempotency_key}
     )
     entity, target = await _resolve_owner_target(client, config)
-    previous = _load_idempotency(config.state_dir / "idempotency.json").get(idempotency_key)
+    previous = _receipt_rows(config.receipts, idempotency_key).get(idempotency_key)
     if previous is not None and (
         previous.get("operation") != "send_text"
         or previous.get("peer_id") != target["id"]
@@ -4571,7 +4675,7 @@ async def _handle_owner_notification(
         request, owner_peer_id=owner_peer_id
     )
     entity, target = await _resolve_owner_target(client, config)
-    previous = _load_idempotency(config.state_dir / "idempotency.json").get(idempotency_key)
+    previous = _receipt_rows(config.receipts, idempotency_key).get(idempotency_key)
     if previous is not None and not previous.get("message_id"):
         raise BridgeError("owner_notification_outcome_uncertain")
     response = await _handle_send_text_to_entity(
@@ -4629,7 +4733,7 @@ async def _handle_owner_notification_idempotency_readback(
     idempotency_key, expected_text_sha256 = validate_owner_notification_idempotency_readback_request(
         request, owner_peer_id=owner_peer_id
     )
-    idempotency = _load_idempotency(config.state_dir / "idempotency.json")
+    idempotency = _receipt_rows(config.receipts, idempotency_key)
     record = idempotency.get(idempotency_key)
     if record is None:
         return {
@@ -4666,9 +4770,7 @@ async def _handle_owner_notification_idempotency_readback(
             "expected_text_sha256": expected_text_sha256,
         },
     )
-    _persist_delivery(
-        config.state_dir / "idempotency.json", idempotency_key, record, message_id=message_id, verified=True
-    )
+    _persist_delivery(config.receipts, idempotency_key, record, message_id=message_id, verified=True)
     return readback | {"outcome": "verified", "found": True}
 
 
@@ -4716,10 +4818,13 @@ async def _load_inbound_monitor_messages(
 ) -> list[Any]:
     message_ids = [event.message_id for event in events]
     requested_ids: int | list[int] = message_ids[0] if len(message_ids) == 1 else message_ids
+    _check_effect_authority()
     try:
         result = await client.get_messages(entity, ids=requested_ids)
     except Exception as exc:  # avoid exposing live Telegram transport details.
+        _check_effect_authority()
         raise BridgeError("inbound_message_unavailable") from exc
+    _check_effect_authority()
     if not allow_missing or len(events) == 1:
         return _validate_inbound_monitor_messages(events, result)
 
@@ -4741,7 +4846,9 @@ async def _load_inbound_monitor_messages(
 async def _find_recent_inbound_dialog(client: Any, peer_id: int) -> Any:
     # Reuse the bounded scan for exact private peers. Never search by name or
     # depend on the scan populating Telethon's cache.
+    _check_effect_authority()
     async for dialog in client.iter_dialogs(limit=MAX_INBOUND_MONITOR_FALLBACK_DIALOGS):
+        _check_effect_authority()
         if getattr(dialog, "id", None) != peer_id or getattr(dialog, "is_user", None) is not True:
             continue
         entity = getattr(dialog, "entity", None)
@@ -5302,7 +5409,7 @@ async def _handle_operation(
     ):
         # A recorded unknown attempt keeps precedence over a newer pause/deadline.
         key = str(request.get("idempotency_key") or "")
-        previous = _load_idempotency(config.state_dir / "idempotency.json").get(key) if key else None
+        previous = _receipt_rows(config.receipts, key).get(key) if key else None
         try:
             snapshot = inbound_monitor.inbox.execution_authority(
                 job_id=str(request["job_id"]),
@@ -5338,6 +5445,84 @@ def _local_transport_ready(client: Any) -> bool:
         getattr(getattr(client, "_sender", None), "_transport_connected", None),
     )
     return all(check() for check in checks if callable(check))
+
+
+async def _history_page(
+    client: Any, entity: Any, peer_id: int, before: int | None, limit: int
+) -> tuple[list[Any], bool]:
+    arguments = {"limit": limit + 1}
+    if before is not None:
+        arguments["offset_id"] = before
+    page = list(await client.get_messages(entity, **arguments))
+    if any(
+        type(getattr(message, "id", None)) is not int
+        or message.id <= 0
+        or getattr(message, "chat_id", None) != peer_id
+        or (before is not None and message.id >= before)
+        for message in page
+    ) or len({message.id for message in page}) != len(page):
+        raise BridgeError("history_peer_invalid")
+    page.sort(key=lambda message: message.id, reverse=True)
+    return page[:limit], len(page) > limit
+
+
+def _update_history_digest(digest: Any, messages: list[Any]) -> None:
+    for message in messages:
+        identity = (message.id, str(message.date), DurableInboundMonitor.context_fingerprint(message))
+        digest.update(json.dumps(identity, separators=(",", ":")).encode())
+
+
+async def _recheck_history(
+    client: Any,
+    entity: Any,
+    monitor: DurableInboundMonitor,
+    job: dict[str, Any],
+    context: dict[str, Any],
+    authority: dict[str, Any],
+    request: dict[str, Any],
+) -> dict[str, Any]:
+    """Return no repeated bodies only after comparing the complete ordered history."""
+    receipt = request["history_receipt"]
+    if (
+        not context["complete"]
+        or not context["receipt"]
+        or not isinstance(receipt, str)
+        or not receipt.isascii()
+        or not hmac.compare_digest(receipt, context["receipt"])
+        or type(request.get("history_pages")) is not int
+        or request["history_pages"] != context["pages"]
+    ):
+        raise BridgeError("history_sequence_invalid")
+    digest = hashlib.sha256()
+    before = None
+    context["reading"] = True
+    context["complete"] = False
+    context["end_reached"] = False
+    try:
+        for _ in range(context["pages"]):
+            messages, more = await _history_page(client, entity, job["peer_id"], before, 100)
+            monitor.inbox.check_execution_authority(authority)
+            monitor.observe_packet(messages, history_job=job)
+            monitor.inbox.check_execution_authority(authority)
+            _update_history_digest(digest, messages)
+            if not more:
+                if digest.digest() == context["history_digest"].digest():
+                    context.update(complete=True, end_reached=True)
+                    return {
+                        "ok": True,
+                        "history_unchanged": True,
+                        "history_pages": context["pages"],
+                        "history_receipt": receipt,
+                        "messages": [],
+                        "has_more": False,
+                    }
+                break
+            before = messages[-1].id
+        monitor.inbox.invalidate_context(job["peer_id"])
+        monitor.changed()
+        raise InboxError("inbox_context_stale")
+    finally:
+        context["reading"] = False
 
 
 async def _dispatch_operation(  # noqa: C901 - bounded local RPC operation router
@@ -5519,8 +5704,18 @@ async def _dispatch_operation(  # noqa: C901 - bounded local RPC operation route
             context = inbound_monitor.context_jobs[job_id]
             if context["reading"]:
                 raise BridgeError("history_read_in_progress")
+            if before is None and request.get("history_receipt") is not None:
+                return await _recheck_history(client, entity, inbound_monitor, job, context, authority, request)
             if before is None:
-                context.update(started=True, complete=False, cursor=None, receipt=None, end_reached=False, pages=0)
+                context.update(
+                    started=True,
+                    complete=False,
+                    cursor=None,
+                    receipt=None,
+                    end_reached=False,
+                    pages=0,
+                    history_digest=hashlib.sha256(),
+                )
             elif (
                 not context["started"]
                 or context["complete"]
@@ -5535,33 +5730,20 @@ async def _dispatch_operation(  # noqa: C901 - bounded local RPC operation route
                 history_started = timings.timestamp()
         else:
             entity, target = await _resolve_peer(client, peer)
-        arguments = {"limit": limit + 1}
-        if before is not None:
-            arguments["offset_id"] = before
         if context is not None:
             context["reading"] = True
         try:
             with timings.measure("new", "history_page") if timings is not None else nullcontext():
-                page = list(await client.get_messages(entity, **arguments))
+                messages, has_more = await _history_page(client, entity, target["id"], before, limit)
         finally:
             if context is not None:
                 context["reading"] = False
-        if any(
-            type(getattr(message, "id", None)) is not int
-            or message.id <= 0
-            or getattr(message, "chat_id", None) != target["id"]
-            or (before is not None and message.id >= before)
-            for message in page
-        ) or len({message.id for message in page}) != len(page):
-            raise BridgeError("history_peer_invalid")
-        page.sort(key=lambda message: message.id, reverse=True)
-        has_more = len(page) > limit
-        messages = page[:limit]
         if isinstance(inbound_monitor, DurableInboundMonitor):
             inbound_monitor.observe_packet(messages, history_job=job if context is not None else None)
         if context is not None and authority is not None:
             assert isinstance(inbound_monitor, DurableInboundMonitor)
             inbound_monitor.inbox.check_execution_authority(authority)
+            _update_history_digest(context["history_digest"], messages)
             context["cursor"] = messages[-1].id if has_more and messages else None
             context["end_reached"] = not has_more
             context["receipt"] = secrets.token_urlsafe(24)
@@ -5687,9 +5869,8 @@ def _require_job_handoff_receipts(config: TelegramConfig, inbox: TelegramInbox, 
     ]
     if not handoffs:
         return  # The normal result contract reports a missing receipt.
-    ledger = _load_idempotency(config.state_dir / "idempotency.json")
     for effect in handoffs:
-        previous = ledger.get(effect["receipt_key"])
+        previous = _receipt_rows(config.receipts, effect["receipt_key"]).get(effect["receipt_key"])
         if (
             previous is None
             or previous.get("operation") != "send_owner_notification"
@@ -5999,8 +6180,8 @@ async def _handle_job_effect_readback(
         or (effect["verified"] and effect["receipt_key"] != expected_key)
     ):
         raise BridgeError("job_effect_binding_invalid")
-    ledger_path = config.state_dir / "idempotency.json"
-    ledger = _load_idempotency(ledger_path)
+    ledger_path = config.receipts
+    ledger = _receipt_rows(ledger_path, expected_key)
     entry = ledger.get(expected_key)
     if entry is None:
         raise BridgeError("job_effect_ledger_required")
@@ -6039,11 +6220,12 @@ async def _handle_job_effect_readback(
     if verified_text_result:
         # This receipt was already durable. Recheck its exact entry after the
         # Telegram await without rewriting the native or SQLite ledgers.
-        if _load_idempotency(ledger_path).get(expected_key) != entry:
+        if _receipt_rows(ledger_path, expected_key).get(expected_key) != entry:
             raise BridgeError("job_effect_ledger_conflict")
     else:
-        _persist_delivery(ledger_path, expected_key, entry, message_id=message_id, verified=True)
-        monitor.inbox.verify_effect(effect_key=expected_key, receipt_key=expected_key, message_id=message_id)
+        with _receipt_transaction(ledger_path):
+            _persist_delivery(ledger_path, expected_key, entry, message_id=message_id, verified=True)
+            monitor.inbox.verify_effect(effect_key=expected_key, receipt_key=expected_key, message_id=message_id)
         monitor.reconcile_outgoing(job["peer_id"])
         monitor.changed()
     return {
@@ -6229,6 +6411,7 @@ def _handle_owner_routing_control(
             | {
                 "health": inbox.health(),
                 "owner_pending": owner_pending,
+                "client_uid": config.client_uid,
                 "owner_routes_unfinished": len(inbox.owner_routes_unfinished(limit=100)),
                 "job_latency": monitor.job_latency.snapshot(),
             },
@@ -6594,18 +6777,7 @@ async def _serve_client_request(
         request = json.loads(raw)
         if not isinstance(request, dict):
             raise BridgeError("request_invalid")
-        if (
-            str(request.get("operation") or "").startswith("job_")
-            or request.get("operation") in {"owner_event_read", "owner_event_voice_stage"}
-            or request.get("operation") == "duty_set"
-            or request.get("operation") == "monitor_voice_cleanup"
-            or request.get("operation") == "monitor_reclassify"
-            or request.get("operation") == "send_readback"
-            or request.get("operation") == "release_activate"
-            or (request.get("operation") == "send" and request.get("work_direct") is True)
-            or request.get("job_id")
-        ):
-            _require_root_client(writer)
+        read_authority = _authorize_rpc(writer, config, request, inbound_monitor)
         if (
             isinstance(inbound_monitor, DurableInboundMonitor)
             and inbound_monitor.release_activation is not None
@@ -6632,7 +6804,12 @@ async def _serve_client_request(
             if budget <= 0:
                 raise InboxError("inbox_execution_deadline")
             async with asyncio.timeout(budget):
-                response = await _handle_operation(client, config, request, inbound_monitor=inbound_monitor)
+                token = _EFFECT_AUTHORITY.set(read_authority)
+                try:
+                    response = await _handle_operation(client, config, request, inbound_monitor=inbound_monitor)
+                    _check_effect_authority()
+                finally:
+                    _EFFECT_AUTHORITY.reset(token)
     except BridgeError as exc:
         response = {"ok": False, "error": exc.code}
     except InboxError as exc:
@@ -6656,12 +6833,91 @@ async def _serve_client_request(
         await _close_rpc_writer(writer)
 
 
-def _require_root_client(writer: asyncio.StreamWriter) -> None:
+def _authorize_rpc(
+    writer: asyncio.StreamWriter,
+    config: TelegramConfig,
+    request: dict[str, Any],
+    inbound_monitor: InboundMonitor | None,
+) -> EffectAuthority | None:
+    if config.client_uid is not None:
+        uid = _caller_uid(writer)
+        if uid == os.geteuid() and request.get("operation") in ("status", "monitor_status"):
+            return None
+        if uid != 0:
+            if uid != config.client_uid or not isinstance(inbound_monitor, DurableInboundMonitor):
+                raise BridgeError("job_control_permission_denied")
+            return _authorize_client_request(request, inbound_monitor)
+    elif (
+        str(request.get("operation") or "").startswith("job_")
+        or request.get("operation") in {"owner_event_read", "owner_event_voice_stage"}
+        or request.get("operation") == "duty_set"
+        or request.get("operation") == "monitor_voice_cleanup"
+        or request.get("operation") == "monitor_reclassify"
+        or request.get("operation") == "send_readback"
+        or request.get("operation") == "release_activate"
+        or (request.get("operation") == "send" and request.get("work_direct") is True)
+        or request.get("job_id")
+    ):
+        _require_root_client(writer)
+    return None
+
+
+def _authorize_client_request(request: dict[str, Any], monitor: DurableInboundMonitor) -> EffectAuthority | None:
+    """Require a live capability even for reads. Never infer it from an event."""
+    operation = request.get("operation")
+    event_commands = ("monitor_target", "monitor_read", "monitor_context")
+    if (
+        operation
+        not in (
+            *event_commands,
+            "job_read",
+            "job_refresh",
+            "job_result",
+            "job_complete_reply",
+            "job_history_confirm",
+            "job_handoff",
+            "job_effect_readback",
+            "read",
+            "send",
+            "send_document",
+            "send_photo",
+        )
+        or request.get("work_direct")
+        or not isinstance(request.get("lease"), str)
+        or not isinstance(request.get("job_id"), str)
+        or not monitor.inbox.has_execution_lease(request["job_id"], request["lease"])
+    ):
+        raise BridgeError("job_control_permission_denied")
+    job = monitor.inbox.read_job(request["job_id"])
+    if (
+        job["state"] not in (("running", "completed") if operation == "job_read" else ("running",))
+        or (operation in event_commands and request.get("event_id") not in job["event_ids"])
+        or (
+            operation in ("read", "send", "send_document", "send_photo")
+            and str(request.get("peer")) != str(job["peer_id"])
+        )
+    ):
+        raise BridgeError("job_control_permission_denied")
+    if operation in event_commands:
+        snapshot = monitor.inbox.execution_authority(
+            job_id=request["job_id"], lease=request["lease"], expected_revision=job["revision"]
+        )
+        if snapshot["manual_recovery"]:
+            raise BridgeError("job_control_permission_denied")
+        return EffectAuthority(monitor.inbox, tuple(snapshot.items()))
+    return None
+
+
+def _caller_uid(writer: asyncio.StreamWriter) -> int:
     connection = writer.get_extra_info("socket")
     if connection is None:
         raise BridgeError("job_control_permission_denied")
     _pid, uid, _gid = struct.unpack("3i", connection.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
-    if uid != 0:
+    return uid
+
+
+def _require_root_client(writer: asyncio.StreamWriter) -> None:
+    if _caller_uid(writer) != 0:
         raise BridgeError("job_control_permission_denied")
 
 
@@ -7167,6 +7423,7 @@ async def run_daemon(
     duty_at: str | None = None
     try:
         if inbox is not None:
+            config = _select_receipts(config, inbox)
             duty_at, release_preparation = _prepare_durable_daemon_duty(inbox, monitor_incoming, release_preparation)
             inbound_monitor = DurableInboundMonitor(inbox, enabled=monitor_incoming, config=config)
         else:
@@ -7228,7 +7485,7 @@ async def run_daemon(
         )
         socket_stat = config.socket_path.lstat()
         socket_identity = (socket_stat.st_dev, socket_stat.st_ino)
-        os.chmod(config.socket_path, 0o600)
+        os.chmod(config.socket_path, 0o600 if config.client_uid is None else 0o660)
         async with server:
             try:
                 tasks.append(asyncio.create_task(server.serve_forever()))
@@ -8150,6 +8407,10 @@ def build_parser() -> argparse.ArgumentParser:
     claim.add_argument("--worker-protocol", type=int, default=3)
     job_read = subparsers.add_parser("job-read")
     job_read.add_argument("--job-id", required=True)
+    job_read.add_argument("--lease", default=argparse.SUPPRESS)
+    for event_command in (monitor_read, monitor_target, monitor_context):
+        event_command.add_argument("--job-id")
+        event_command.add_argument("--lease")
     client_control = subparsers.add_parser("job-client-control")
     control_target = client_control.add_mutually_exclusive_group(required=True)
     control_target.add_argument("--peer-id", type=int)
@@ -8284,6 +8545,7 @@ def build_parser() -> argparse.ArgumentParser:
     read.add_argument("--lease", default="")
     read.add_argument("--revision", type=int)
     read.add_argument("--history-receipt")
+    read.add_argument("--history-pages", type=int)
     send = subparsers.add_parser("send")
     send_target = send.add_mutually_exclusive_group(required=True)
     send_target.add_argument("--peer")
@@ -8552,6 +8814,8 @@ def main(argv: list[str] | None = None) -> int:  # noqa: C901 - bounded CLI-to-R
                     request.update({"job_id": args.job_id, "lease": args.lease, "revision": args.revision})
                     if args.history_receipt:
                         request["history_receipt"] = args.history_receipt
+                        if args.history_pages is not None:
+                            request["history_pages"] = args.history_pages
             elif args.command == "send":
                 if args.phone is not None and not args.work_direct:
                     raise BridgeError("work_direct_required")
@@ -8664,6 +8928,8 @@ def main(argv: list[str] | None = None) -> int:  # noqa: C901 - bounded CLI-to-R
                     request.update({"job_id": args.job_id, "lease": args.lease, "revision": args.revision})
             elif args.command == "discard-download":
                 request.update({"operation": "discard_download", "path": str(args.file)})
+            if args.command in {"monitor-read", "monitor-target", "monitor-context"} and args.job_id:
+                request.update(job_id=args.job_id, lease=args.lease)
             if args.command in {"send-photo", "send-document"} and args.job_id:
                 request.update(
                     {

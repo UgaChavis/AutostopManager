@@ -6,6 +6,7 @@ import asyncio
 from collections.abc import Callable
 from contextvars import copy_context
 from functools import partial, wraps
+import inspect
 import math
 import os
 import threading
@@ -16,7 +17,7 @@ from uuid import uuid4
 from .agent_gateway import agent_envelope
 from .bounded_http_read import TrackedTransportAdmission
 from .listing_executor import BoundedListingExecutor, ListingExecutionError
-from .store_api import store_transport_admission
+from .store_api import STORE_SOURCING_ENTITY, store_transport_admission
 
 
 STORE_READ_TOOLS = frozenset(
@@ -38,6 +39,7 @@ STORE_STATEFUL_TOOLS = frozenset(
 STORE_BLOCKING_TOOLS = STORE_READ_TOOLS | STORE_STATEFUL_TOOLS
 
 _READ_EXECUTOR = BoundedListingExecutor(max_workers=2, max_waiting_calls=2, timeout_seconds=60)
+_SOURCING_EXECUTOR = BoundedListingExecutor(max_workers=1, max_waiting_calls=1, timeout_seconds=60)
 _STATEFUL_EXECUTOR = BoundedListingExecutor(max_workers=1, max_waiting_calls=2, timeout_seconds=90)
 _ERROR_CODES = {
     "provider_busy": "store_executor_busy",
@@ -58,8 +60,10 @@ class StoreWorkers:
         transport: TrackedTransportAdmission | None = None,
     ) -> None:
         self.reads = reads or BoundedListingExecutor(max_workers=2, max_waiting_calls=2, timeout_seconds=60)
+        self.sourcing = BoundedListingExecutor(max_workers=1, max_waiting_calls=1, timeout_seconds=60)
         self.stateful = stateful or BoundedListingExecutor(max_workers=1, max_waiting_calls=2, timeout_seconds=90)
         self.transport = transport or TrackedTransportAdmission(3)
+        self.sourcing_transport = TrackedTransportAdmission(1)
         self.instance_id = uuid4().hex
         self._draining = False
         self._lock = threading.Lock()
@@ -67,6 +71,7 @@ class StoreWorkers:
     def begin_drain(self) -> dict[str, Any]:
         with self._lock:
             self.reads.begin_drain()
+            self.sourcing.begin_drain()
             self.stateful.begin_drain()
             self._draining = True
         return self.status()
@@ -74,12 +79,15 @@ class StoreWorkers:
     def status(self) -> dict[str, Any]:
         with self._lock:
             reads, stateful = self.reads.pending_count, self.stateful.pending_count
+            sourcing = self.sourcing.pending_count
             # Accepted workflows still need transport admission for POST/readback.
-            # Once both adapter gates are closed and empty no new child can start.
+            # Close each transport after its adapter gates are closed and empty.
             if self._draining and reads == stateful == 0:
                 self.transport.begin_drain()
-            transport = self.transport.pending_count
-            drained = self._draining and reads == stateful == transport == 0
+            if self._draining and sourcing == 0:
+                self.sourcing_transport.begin_drain()
+            transport = self.transport.pending_count + self.sourcing_transport.pending_count
+            drained = self._draining and reads == sourcing == stateful == transport == 0
             return {
                 "format": "store_worker_lifecycle_v1",
                 "instance_id": self.instance_id,
@@ -87,7 +95,7 @@ class StoreWorkers:
                 "accepting": not self._draining,
                 "status": "drained" if drained else "draining" if self._draining else "accepting",
                 "drained": drained,
-                "pending": {"read": reads, "stateful": stateful, "transport": transport},
+                "pending": {"read": reads + sourcing, "stateful": stateful, "transport": transport},
             }
 
     async def drain(self, timeout_seconds: float) -> dict[str, Any]:
@@ -114,6 +122,7 @@ class StoreWorkers:
         if not self.begin_drain()["drained"]:
             raise RuntimeError("store_drain_incomplete")
         self.reads.close()
+        self.sourcing.close()
         self.stateful.close()
 
 
@@ -179,15 +188,23 @@ def offload_store(
     the function; an admitted workflow can finish its one write and readback.
     """
 
+    search_signature = inspect.signature(function) if tool_name == "store_search" else None
+
     @wraps(function)
     async def wrapped(*args: Any, **kwargs: Any) -> Any:
-        token = store_transport_admission.set(workers.transport) if workers is not None else None
+        entity = search_signature.bind(*args, **kwargs).arguments.get("entity") if search_signature else None
+        sourcing = isinstance(entity, str) and entity.strip().casefold() == STORE_SOURCING_ENTITY
+        token = None
+        if workers is not None:
+            token = store_transport_admission.set(workers.sourcing_transport if sourcing else workers.transport)
         try:
             context = copy_context()
         finally:
             if token is not None:
                 store_transport_admission.reset(token)
-        if workers is None:
+        if sourcing:
+            pool = _SOURCING_EXECUTOR if workers is None else workers.sourcing
+        elif workers is None:
             pool = _STATEFUL_EXECUTOR if tool_name in STORE_STATEFUL_TOOLS else _READ_EXECUTOR
         else:
             pool = workers.stateful if tool_name in STORE_STATEFUL_TOOLS else workers.reads

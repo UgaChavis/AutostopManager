@@ -20,9 +20,7 @@ from urllib.parse import quote, urlencode, urlsplit, urlunsplit, parse_qsl, urlj
 from urllib.request import Request
 from .bounded_http_read import urlopen as bounded_urlopen
 from .config import load_runtime_env
-from .parts_intent import normalize_part_intent
 from .partsapi_methods import PARTSAPI_SHOP_METHODS
-from .partsapi_category_index import search_partsapi_category_index
 from .j1_fetch import contains_sensitive, contains_unsafe_url
 
 
@@ -3136,84 +3134,6 @@ def extract_partsapi_article_criteria_rows(*, payload: Any) -> list[dict[str, An
     ]
 
 
-def _partsapi_parts_by_vin_records(payload: Any) -> list[dict[str, Any]]:
-    if isinstance(payload, list):
-        return [item for item in payload if isinstance(item, dict)]
-    if not isinstance(payload, dict):
-        return []
-    if isinstance(payload.get("parts"), str):
-        return [payload]
-    records: list[dict[str, Any]] = []
-    for key in ("result", "data", "items"):
-        nested = payload.get(key)
-        if isinstance(nested, list):
-            records.extend(item for item in nested if isinstance(item, dict))
-        elif isinstance(nested, dict):
-            records.extend(_partsapi_parts_by_vin_records(nested))
-    return records
-
-
-def extract_partsapi_parts_by_vin_candidates(
-    *, payload: Any, operation: str | None = "parts_by_vin"
-) -> list[dict[str, Any]]:
-    candidates = []
-    seen: set[tuple[str, str | None, str | None]] = set()
-    for item in _partsapi_parts_by_vin_records(payload):
-        raw_parts = str(item.get("parts") or "").strip()
-        if not raw_parts:
-            continue
-        tokens = [token.strip() for token in raw_parts.split("|") if token.strip()]
-        if not tokens:
-            continue
-
-        pairs: list[tuple[str | None, str]] = []
-        if len(tokens) == 1:
-            pairs.append((None, tokens[0]))
-        else:
-            for index in range(0, len(tokens) - 1, 2):
-                pairs.append((tokens[index], tokens[index + 1]))
-            if len(tokens) % 2:
-                pairs.append((None, tokens[-1]))
-
-        fitment_state = _vin_fitment_state(item.get("is_fit_for_this_vin"))
-        evidence = {
-            "group": item.get("group"),
-            "category_name": item.get("name"),
-            "shortname": item.get("shortname"),
-            # getPartsbyVIN is scoped by the query VIN, but a returned row
-            # without an explicit fitment flag still needs position/EPC
-            # confirmation.  Do not promote missing, false, or unknown data
-            # into a positive VIN-fitment assertion.
-            "vin_query_scoped": True,
-        }
-        if fitment_state is None:
-            evidence["fitment_status"] = "unconfirmed"
-        else:
-            evidence["is_fit_for_this_vin"] = fitment_state
-        evidence = {key: value for key, value in evidence.items() if value not in (None, "")}
-        for brand, part_number in pairs:
-            normalized_part_number = str(part_number or "").strip()
-            if not normalized_part_number:
-                continue
-            identity = (normalized_part_number, brand, item.get("shortname") or item.get("name"))
-            if identity in seen:
-                continue
-            seen.add(identity)
-            candidates.append(
-                {
-                    "provider": "partsapi_ru",
-                    "part_number": normalized_part_number,
-                    "brand": brand,
-                    "name": item.get("shortname") or item.get("name"),
-                    "source_operation": operation,
-                    "fitment_evidence": evidence,
-                    "confidence": _candidate_confidence({"is_fit_for_this_vin": fitment_state}, evidence),
-                    "raw_keys": sorted(str(key) for key in item),
-                }
-            )
-    return candidates
-
-
 _PARTSAPI_NUMBERED_CROSS_FIELDS = ("brand1", "number1", "brand2", "number2")
 
 
@@ -4017,76 +3937,4 @@ def partsapi_catalog_lookup(
             operation, vehicle_profiles if operation == "getCars" else article_candidates, outcome
         ),
         **us_semantics,
-    }
-
-
-def resolve_partsapi_category(
-    requested_part: str | None,
-    explicit_category: str | None = None,
-    *,
-    category_index_path: str | None = None,
-) -> dict[str, Any]:
-    part_profile = normalize_part_intent(requested_part)
-    raw_candidates = [
-        str(value).strip() for value in part_profile.get("partsapi_cat_candidates", []) if str(value).strip()
-    ]
-    numeric_candidates = [value for value in raw_candidates if value.isdigit()]
-    text_candidates = [value for value in raw_candidates if not value.isdigit()]
-    index_result = search_partsapi_category_index(
-        requested_part,
-        intent_id=(
-            str(part_profile.get("intent_id") or "")
-            if part_profile.get("recognized") and part_profile.get("intent_id") != "multiple_parts"
-            else None
-        ),
-        path=category_index_path,
-        limit=5,
-    )
-    index_numeric_candidates = [
-        str(row.get("cat_id") or "").strip()
-        for row in index_result.get("matches", [])
-        if str(row.get("cat_id") or "").strip().isdigit()
-    ]
-
-    curated_text_categories = {value.casefold(): value for value in text_candidates}
-    explicit = str(explicit_category or "").strip()
-    extra: dict[str, Any] = {}
-    category: str | None
-    if explicit:
-        category, source = curated_text_categories.get(explicit.casefold(), explicit), "explicit"
-    elif part_profile.get("intent_id") == "multiple_parts":
-        category, source = None, "none"
-    elif index_numeric_candidates:
-        category, source = index_numeric_candidates[0], "partsapi_category_index"
-        selected = index_result["matches"][0]
-        numeric_candidates = list(dict.fromkeys(numeric_candidates + index_numeric_candidates))
-        extra = {"selected_index_match": selected, "validation_required": bool(selected.get("validation_required"))}
-    elif numeric_candidates:
-        category, source = numeric_candidates[0], "parts_intent_numeric_candidate"
-    elif text_candidates:
-        category, source = text_candidates[0], "parts_intent_text_candidate"
-    else:
-        category, source = None, "none"
-    # These hints belonged to the removed getPartsbyVIN.cat method. The active
-    # getArticles.strId must come from the vehicle's getSearchTree response.
-    legacy_kind = "unresolved" if category is None else "numeric_id" if category.isdigit() else "text_candidate"
-    return {
-        "category": None,
-        "category_kind": "unresolved",
-        "category_mode": "legacy_inactive",
-        "category_queryable": False,
-        "category_unresolved": True,
-        "legacy_category_hint": category,
-        "legacy_category_kind": legacy_kind,
-        "source": source,
-        "numeric_candidates": numeric_candidates,
-        "index_numeric_candidates": index_numeric_candidates,
-        "text_candidates": text_candidates,
-        "part_intent": {
-            "recognized": bool(part_profile.get("recognized")),
-            "intent_id": part_profile.get("intent_id"),
-            "canonical_name_ru": part_profile.get("canonical_name_ru"),
-        },
-        "index_matches": index_result.get("matches", []),
-        **extra,
     }

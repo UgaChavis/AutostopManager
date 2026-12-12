@@ -294,7 +294,14 @@ def build_bundle(
             if t["classification"] == "active" and (t["primary_module"] == code or code in t["also_used_in"])
         ]
         modules.append(module)
+    # Export the remaining diagram instructions from the same sealed tree.
+    # The existing automotive entries stay authoritative for E and J modules.
+    instructions = {"A2": read_document(root, "AGENTS.md")}
+    for path in sorted((root / "docs/agent/modules").glob("*.md")):
+        if re.fullmatch(r"[A-Z][1-9][0-9]?", path.stem) and path.stem not in AUTOMOTIVE_MODULE_PARENTS:
+            instructions[path.stem] = read_document(root, path.relative_to(root).as_posix())
     bundle = {
+        "project_instructions": instructions,
         "schema_version": BUNDLE_VERSION,
         "source_revision": source_revision,
         "modules": modules,

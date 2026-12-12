@@ -60,6 +60,7 @@ class StoreBackupTests(unittest.TestCase):
         current = Path(result["backup"])
         self.assertEqual(list(self.root.iterdir()), [current])
         manifest = json.loads((current / "manifest.json").read_text())
+        self.assertEqual(manifest["helper_sha256"], backup.digest(Path(backup.__file__)))
         self.assertTrue(manifest["validation"]["source_stable_across_dump"])
         self.assertTrue(any("--file=/dev/null" in args for args in self.commands))
         self.assertFalse(any("-d" in args for args in self.commands))

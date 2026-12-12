@@ -549,7 +549,7 @@ def test_finite_failure_codes_without_routing_or_input_echo(
 
 
 def test_all_native_metadata_and_only_Drom_native_instrumentation(monkeypatch, inert_registration):
-    monkeypatch.setattr(mcp_tools, "instrument_manager_tools", lambda server: None)
+    monkeypatch.setattr(mcp_tools, "instrument_manager_tools", lambda server, include_tools=None: None)
     server = _native(monkeypatch, inert_registration, START, lambda **kwargs: {"ok": True}, all_tools=True)
     tools = server._tool_manager._tools
     signatures = {name: inspect.signature(tool.fn) for name, tool in tools.items()}

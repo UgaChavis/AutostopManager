@@ -3,17 +3,23 @@
 from __future__ import annotations
 
 import hashlib
+from collections.abc import Collection
 from typing import Any
 
 from mcp.types import ToolAnnotations
 
+from .mcp_contract import registration_tool
 from .action_contract import prepare_action_contract
 from .store_integration import StoreIntegration
 from .store_owner_api import StoreOwnerApiClient
 
 
-def register_store_owner_tools(server: Any, store_owner_client: StoreOwnerApiClient) -> None:
-    @server.tool(
+def register_store_owner_tools(
+    server: Any, store_owner_client: StoreOwnerApiClient, *, include_tools: Collection[str] | None = None
+) -> None:
+    tool = registration_tool(server, include_tools)
+
+    @tool(
         name="store_owner_capabilities",
         description=(
             "READ_ONLY RAW_CAPABILITY: List owner-scoped Store OpenAPI operations or describe one "
@@ -38,7 +44,7 @@ def register_store_owner_tools(server: Any, store_owner_client: StoreOwnerApiCli
             operation_id=operation_id,
         )
 
-    @server.tool(
+    @tool(
         name="store_owner_api",
         description=(
             "OWNER_SCOPED RAW_CAPABILITY: Invoke one typed Store operation. Writes require the exact "
@@ -268,8 +274,12 @@ def register_store_owner_tools(server: Any, store_owner_client: StoreOwnerApiCli
         return result
 
 
-def register_store_read_tools(server: Any, store_adapter: StoreIntegration) -> None:
-    @server.tool(
+def register_store_read_tools(
+    server: Any, store_adapter: StoreIntegration, *, include_tools: Collection[str] | None = None
+) -> None:
+    tool = registration_tool(server, include_tools)
+
+    @tool(
         name="store_search",
         description=(
             "INTERNAL_ONLY: Search an allowlisted Store entity with bounded pagination and redacted contacts."
@@ -284,7 +294,7 @@ def register_store_read_tools(server: Any, store_adapter: StoreIntegration) -> N
     ) -> dict[str, Any]:
         return store_adapter.search(entity=entity, query=query, filters=filters, cursor=cursor, limit=limit)
 
-    @server.tool(
+    @tool(
         name="store_entity_context",
         description=(
             "INTERNAL_ONLY: Read one exact Store entity. General reads are redacted; full quote data uses "

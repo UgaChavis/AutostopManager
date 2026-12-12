@@ -387,3 +387,26 @@ def test_outer_shutdown_shields_drain_from_anyio_cancellation(servers, monkeypat
         asyncio.run(run())
     finally:
         release.set()
+
+
+def test_wire_does_not_drop_an_unsupported_preview_flag(servers):
+    from mcp.server.fastmcp.exceptions import ToolError
+
+    server = servers()
+    calls = []
+
+    @server.tool()
+    def synthetic_write(mode: str = "apply") -> str:
+        calls.append(mode)
+        return mode
+
+    async def scenario():
+        for flag in ({"dry_run": True}, {"apply_mode": "dry_run"}):
+            with pytest.raises(ToolError, match="preview_not_supported"):
+                await server.call_tool("synthetic_write", flag)
+        assert calls == []
+        await server.call_tool("synthetic_write", {"mode": "dry_run"})
+        await server.call_tool("synthetic_write", {})
+        assert calls == ["dry_run", "apply"]
+
+    asyncio.run(scenario())

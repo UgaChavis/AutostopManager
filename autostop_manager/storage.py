@@ -183,13 +183,16 @@ _STORE_QUOTE_CONDUCTOR_HASH_KEYS = frozenset(
     }
 )
 _STORE_QUOTE_CONDUCTOR_COUNT_KEYS = frozenset({"offers", "entries", "coverage"})
-_STORE_QUOTE_CONDUCTOR_PHASES = frozenset(
+STORE_QUOTE_CONDUCTOR_PHASES = frozenset(
     {
         "new",
         "evidence_ready",
         "draft_saved",
         "published",
-        "waiting_payment",
+        "waiting_payment",  # Legacy checkpoints only.
+        "order_created",
+        "order_under_review",
+        "decline_published",
         "revision_needed",
         "handoff",
         "declined",
@@ -809,7 +812,7 @@ def _store_quote_conductor_checkpoint_forbidden(  # noqa: C901
     if checkpoint.get("operation") != STORE_QUOTE_CONDUCTOR_LEDGER_OPERATION:
         forbidden.append("operation")
     phase = str(checkpoint.get("phase") or "").strip()
-    if phase not in _STORE_QUOTE_CONDUCTOR_PHASES:
+    if phase not in STORE_QUOTE_CONDUCTOR_PHASES:
         forbidden.append("phase")
     if not _store_quote_conductor_hash(checkpoint.get("expected_revision_sha256")):
         forbidden.append("expected_revision_sha256")
@@ -841,7 +844,7 @@ def _store_quote_conductor_checkpoint_forbidden(  # noqa: C901
         else:
             if verification.get("route_version") != "store_quote_conductor_v1":
                 forbidden.append("verification.route_version")
-            if str(verification.get("outcome") or "") not in _STORE_QUOTE_CONDUCTOR_PHASES:
+            if str(verification.get("outcome") or "") not in STORE_QUOTE_CONDUCTOR_PHASES:
                 forbidden.append("verification.outcome")
             if not _store_quote_conductor_code(verification.get("failure_class")):
                 forbidden.append("verification.failure_class")
@@ -1415,6 +1418,78 @@ def _store_checkpoint_result(row: sqlite3.Row | None, stream: str) -> dict[str, 
     return {"ok": True, "exists": True, **item}
 
 
+# Checkpoint response fields map directly to the row, except for serialized refs.
+_STORE_CHECKPOINT_COLUMNS = (
+    *(
+        f"{key}_json" if key in _STORE_CHECKPOINT_REF_FIELDS else key
+        for key in _store_checkpoint_result(None, "")
+        if key not in {"ok", "exists"}
+    ),
+    "updated_at",
+)
+_STORE_CHECKPOINT_SELECT = (
+    f"SELECT {', '.join(f'store_checkpoints.{column}' for column in _STORE_CHECKPOINT_COLUMNS)} "
+    "FROM store_checkpoints WHERE stream = ? LIMIT 1"
+)
+_MISSING_STORE_CHECKPOINT_SCHEMA = frozenset(
+    (
+        "no such table: store_checkpoints",
+        *(f"no such column: store_checkpoints.{column}" for column in _STORE_CHECKPOINT_COLUMNS),
+    )
+)
+
+
+_SCHEMA_UPGRADE_COLUMNS = {
+    "manager_runs": {
+        "workflow_id": "TEXT NOT NULL DEFAULT ''",
+        "request_id": "TEXT NOT NULL DEFAULT ''",
+        "idempotency_key": "TEXT NOT NULL DEFAULT ''",
+        "correlation_id": "TEXT NOT NULL DEFAULT ''",
+        "actor": "TEXT NOT NULL DEFAULT 'codex-owner-agent'",
+        "scope_json": "TEXT NOT NULL DEFAULT '{}'",
+        "selected_ids_json": "TEXT NOT NULL DEFAULT '[]'",
+        "checkpoint_json": "TEXT NOT NULL DEFAULT '{}'",
+        "compensation_json": "TEXT NOT NULL DEFAULT '[]'",
+        "state_version": "INTEGER NOT NULL DEFAULT 1",
+    },
+    "store_checkpoints": {
+        "traversal_cursor": "TEXT",
+        "traversal_refs_json": "TEXT NOT NULL DEFAULT '[]'",
+        "traversal_baseline": "INTEGER NOT NULL DEFAULT 0",
+        "traversal_snapshot_at": "TEXT",
+        "pending_cursor": "TEXT",
+        "pending_request_cursor": "TEXT",
+        "pending_request_since": "TEXT",
+        "pending_refs_json": "TEXT NOT NULL DEFAULT '[]'",
+        "pending_page_refs_json": "TEXT NOT NULL DEFAULT '[]'",
+        "pending_baseline": "INTEGER NOT NULL DEFAULT 0",
+        "pending_page_has_more": "INTEGER NOT NULL DEFAULT 0",
+        "pending_page_limit": "INTEGER NOT NULL DEFAULT 25",
+        "pending_snapshot_at": "TEXT",
+        "pending_delivery_token": "TEXT",
+        "last_ack_cursor": "TEXT",
+        "last_ack_delivery_token": "TEXT",
+        "last_ack_snapshot_at": "TEXT",
+        "last_ack_was_final": "INTEGER NOT NULL DEFAULT 0",
+    },
+}
+
+
+_RUN_SCHEMA_OBJECTS = frozenset(
+    {
+        "manager_runs",
+        "manager_run_events",
+        "manager_run_external_steps",
+        "store_checkpoints",
+        "idx_manager_runs_status",
+        "idx_manager_run_events_run_id",
+        "idx_manager_run_external_steps_run_id",
+        "idx_store_checkpoints_status",
+        "idx_manager_runs_idempotency",
+    }
+)
+
+
 @dataclass(frozen=True)
 class StoreState:
     db_path: Path | None = None
@@ -1549,56 +1624,61 @@ class StoreState:
             )
 
     def _ensure_columns(self, conn: sqlite3.Connection) -> None:
-        desired = {
-            "manager_runs": {
-                "workflow_id": "TEXT NOT NULL DEFAULT ''",
-                "request_id": "TEXT NOT NULL DEFAULT ''",
-                "idempotency_key": "TEXT NOT NULL DEFAULT ''",
-                "correlation_id": "TEXT NOT NULL DEFAULT ''",
-                "actor": "TEXT NOT NULL DEFAULT 'codex-owner-agent'",
-                "scope_json": "TEXT NOT NULL DEFAULT '{}'",
-                "selected_ids_json": "TEXT NOT NULL DEFAULT '[]'",
-                "checkpoint_json": "TEXT NOT NULL DEFAULT '{}'",
-                "compensation_json": "TEXT NOT NULL DEFAULT '[]'",
-                "state_version": "INTEGER NOT NULL DEFAULT 1",
-            },
-            "store_checkpoints": {
-                "traversal_cursor": "TEXT",
-                "traversal_refs_json": "TEXT NOT NULL DEFAULT '[]'",
-                "traversal_baseline": "INTEGER NOT NULL DEFAULT 0",
-                "traversal_snapshot_at": "TEXT",
-                "pending_cursor": "TEXT",
-                "pending_request_cursor": "TEXT",
-                "pending_request_since": "TEXT",
-                "pending_refs_json": "TEXT NOT NULL DEFAULT '[]'",
-                "pending_page_refs_json": "TEXT NOT NULL DEFAULT '[]'",
-                "pending_baseline": "INTEGER NOT NULL DEFAULT 0",
-                "pending_page_has_more": "INTEGER NOT NULL DEFAULT 0",
-                "pending_page_limit": "INTEGER NOT NULL DEFAULT 25",
-                "pending_snapshot_at": "TEXT",
-                "pending_delivery_token": "TEXT",
-                "last_ack_cursor": "TEXT",
-                "last_ack_delivery_token": "TEXT",
-                "last_ack_snapshot_at": "TEXT",
-                "last_ack_was_final": "INTEGER NOT NULL DEFAULT 0",
-            },
-        }
-        for table, columns in desired.items():
+        for table, columns in _SCHEMA_UPGRADE_COLUMNS.items():
             existing = {row["name"] for row in conn.execute(f"PRAGMA table_info({table})").fetchall()}
             for column, definition in columns.items():
                 if column not in existing:
                     conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
 
+    @contextmanager
+    def _run_read_connection(self) -> Iterator[sqlite3.Connection]:
+        # A current schema can be read even while another connection is writing.
+        # Repair legacy databases outside the read snapshot before trying again.
+        for repair in (True, False):
+            with self.connect() as conn:
+                conn.execute("PRAGMA query_only = ON")
+                conn.execute("BEGIN")
+                objects = {row[0] for row in conn.execute("SELECT name FROM sqlite_schema")}
+                if _RUN_SCHEMA_OBJECTS <= objects and all(
+                    columns.keys() <= {row["name"] for row in conn.execute(f"PRAGMA table_info({table})")}
+                    for table, columns in _SCHEMA_UPGRADE_COLUMNS.items()
+                ):
+                    yield conn
+                    return
+            if repair:
+                self.initialize()
+        raise sqlite3.OperationalError("manager run schema is incomplete")
+
+    @contextmanager
+    def _store_checkpoint_row(
+        self, stream: str, *, write: bool = False
+    ) -> Iterator[tuple[sqlite3.Connection, sqlite3.Row | None]]:
+        # The explicit projection detects a legacy schema even for an empty stream.
+        # Repair only at SELECT, before yielding to the operation's write body.
+        for repair in (True, False):
+            with self.connect() as conn:
+                conn.execute("BEGIN IMMEDIATE" if write else "BEGIN")
+                try:
+                    row = conn.execute(_STORE_CHECKPOINT_SELECT, (stream,)).fetchone()
+                except sqlite3.OperationalError as error:
+                    if (
+                        not repair
+                        or error.sqlite_errorcode != sqlite3.SQLITE_ERROR
+                        or str(error) not in _MISSING_STORE_CHECKPOINT_SCHEMA
+                    ):
+                        raise
+                    conn.rollback()
+                else:
+                    yield conn, row
+                    return
+            self.initialize()
+
     def get_store_checkpoint(self, stream: str = "store_digest") -> dict[str, Any]:
-        self.initialize()
         normalized_stream = str(stream or "").strip().casefold()
         if normalized_stream not in STORE_CHECKPOINT_STREAMS:
             return {"ok": False, "error": "store_checkpoint_stream_invalid"}
-        with self.connect() as conn:
-            row = conn.execute(
-                "SELECT * FROM store_checkpoints WHERE stream = ? LIMIT 1", (normalized_stream,)
-            ).fetchone()
-        return _store_checkpoint_result(row, normalized_stream)
+        with self._store_checkpoint_row(normalized_stream) as (_, row):
+            return _store_checkpoint_result(row, normalized_stream)
 
     def read_store_checkpoint(self, stream: str = "store_digest") -> dict[str, Any]:
         """Read existing checkpoint state without initialization or schema migrations.
@@ -1632,14 +1712,7 @@ class StoreState:
             connection.execute("PRAGMA query_only = ON")
             connection.execute("BEGIN")
             columns = {row["name"] for row in connection.execute("PRAGMA table_info(store_checkpoints)")}
-            # The existing response fields define the columns required even when
-            # this stream has no row. Ref fields are serialized as *_json in SQL.
-            required_columns = {
-                f"{key}_json" if key in _STORE_CHECKPOINT_REF_FIELDS else key
-                for key in _store_checkpoint_result(None, normalized_stream)
-                if key not in {"ok", "exists"}
-            } | {"updated_at"}
-            if not required_columns.issubset(columns):
+            if not columns.issuperset(_STORE_CHECKPOINT_COLUMNS):
                 return unavailable("schema")
             row = connection.execute(
                 "SELECT * FROM store_checkpoints WHERE stream = ? LIMIT 1", (normalized_stream,)
@@ -1672,7 +1745,6 @@ class StoreState:
     ) -> dict[str, Any]:
         """Persist one unacknowledged page without advancing its delivered cursor."""
 
-        self.initialize()
         normalized_stream = str(stream or "").strip().casefold()
         normalized_cursor = str(next_cursor or "").strip()
         normalized_request_cursor = str(request_cursor or "").strip() or None
@@ -1704,12 +1776,7 @@ class StoreState:
         refs_json = json.dumps(normalized_refs, ensure_ascii=False, separators=(",", ":"))
         page_refs_json = json.dumps(normalized_page_refs, ensure_ascii=False, separators=(",", ":"))
         now = _now()
-        with self.connect() as conn:
-            conn.execute("BEGIN IMMEDIATE")
-            row = conn.execute(
-                "SELECT * FROM store_checkpoints WHERE stream = ? LIMIT 1",
-                (normalized_stream,),
-            ).fetchone()
+        with self._store_checkpoint_row(normalized_stream, write=True) as (conn, row):
             current_version = int(row["state_version"] or 0) if row else 0
             if int(expected_state_version) != current_version:
                 return {
@@ -1842,7 +1909,6 @@ class StoreState:
     ) -> dict[str, Any]:
         """Advance only the acknowledged in-flight traversal, never final high-water."""
 
-        self.initialize()
         normalized_stream = str(stream or "").strip().casefold()
         normalized_cursor = str(cursor or "").strip()
         normalized_token = str(delivery_token or "").strip()
@@ -1851,12 +1917,7 @@ class StoreState:
         if not normalized_cursor or re.fullmatch(r"[0-9a-f]{64}", normalized_token) is None:
             return {"ok": False, "error": "store_checkpoint_ack_fields_invalid"}
         now = _now()
-        with self.connect() as conn:
-            conn.execute("BEGIN IMMEDIATE")
-            row = conn.execute(
-                "SELECT * FROM store_checkpoints WHERE stream = ? LIMIT 1",
-                (normalized_stream,),
-            ).fetchone()
+        with self._store_checkpoint_row(normalized_stream, write=True) as (conn, row):
             current_version = int(row["state_version"] or 0) if row else 0
             if int(expected_state_version) != current_version:
                 return {
@@ -1929,7 +1990,6 @@ class StoreState:
     ) -> dict[str, Any]:
         """Atomically commit a fully consumed store cursor using compare-and-swap."""
 
-        self.initialize()
         normalized_stream = str(stream or "").strip().casefold()
         normalized_cursor = str(cursor or "").strip()
         normalized_success_at = str(last_success_at or "").strip()
@@ -1948,11 +2008,7 @@ class StoreState:
             return {"ok": False, "error": str(exc)}
         refs_json = json.dumps(normalized_refs, ensure_ascii=False, separators=(",", ":"))
         now = _now()
-        with self.connect() as conn:
-            conn.execute("BEGIN IMMEDIATE")
-            row = conn.execute(
-                "SELECT * FROM store_checkpoints WHERE stream = ? LIMIT 1", (normalized_stream,)
-            ).fetchone()
+        with self._store_checkpoint_row(normalized_stream, write=True) as (conn, row):
             current_version = int(row["state_version"] or 0) if row else 0
             if row:
                 same_candidate = (
@@ -2071,7 +2127,6 @@ class StoreState:
     ) -> dict[str, Any]:
         """Record degraded read state while preserving the last successful cursor."""
 
-        self.initialize()
         normalized_stream = str(stream or "").strip().casefold()
         normalized_error = re.sub(r"[^a-z0-9_]+", "_", str(error_code or "store_read_failed").casefold()).strip("_")[
             :120
@@ -2079,11 +2134,7 @@ class StoreState:
         if normalized_stream not in STORE_CHECKPOINT_STREAMS:
             return {"ok": False, "error": "store_checkpoint_stream_invalid"}
         now = _now()
-        with self.connect() as conn:
-            conn.execute("BEGIN IMMEDIATE")
-            row = conn.execute(
-                "SELECT * FROM store_checkpoints WHERE stream = ? LIMIT 1", (normalized_stream,)
-            ).fetchone()
+        with self._store_checkpoint_row(normalized_stream, write=True) as (conn, row):
             current_version = int(row["state_version"] or 0) if row else 0
             if expected_state_version is not None and int(expected_state_version) != current_version:
                 return {
@@ -2145,7 +2196,6 @@ class StoreState:
     ) -> dict[str, Any]:
         """Reset exactly one Store stream after a verified cursor epoch/restore failure."""
 
-        self.initialize()
         normalized_stream = str(stream or "").strip().casefold()
         if normalized_stream not in STORE_CHECKPOINT_STREAMS:
             return {"ok": False, "error": "store_checkpoint_stream_invalid"}
@@ -2162,12 +2212,7 @@ class StoreState:
             return {"ok": False, "error": "store_checkpoint_reset_reason_invalid"}
 
         now = _now()
-        with self.connect() as conn:
-            conn.execute("BEGIN IMMEDIATE")
-            row = conn.execute(
-                "SELECT * FROM store_checkpoints WHERE stream = ? LIMIT 1",
-                (normalized_stream,),
-            ).fetchone()
+        with self._store_checkpoint_row(normalized_stream, write=True) as (conn, row):
             current_version = int(row["state_version"] or 0) if row else 0
             if int(expected_state_version) != current_version:
                 return {
@@ -2239,10 +2284,9 @@ class StoreState:
     def list_active_manager_runs(self, *, limit: int = 100) -> dict[str, Any]:
         """Read every active run directly instead of sampling recent history."""
 
-        self.initialize()
         limit = max(1, min(int(limit), 500))
         placeholders = ",".join("?" for _ in ACTIVE_WORKFLOW_STATES)
-        with self.connect() as conn:
+        with self._run_read_connection() as conn:
             rows = conn.execute(
                 f"""
                 SELECT id, workflow_id, intent, status, checkpoint_json, state_version, updated_at
@@ -2329,7 +2373,7 @@ class StoreState:
             )
             legacy = (
                 normalized_status == "external_wait"
-                or phase not in _STORE_QUOTE_CONDUCTOR_PHASES
+                or phase not in STORE_QUOTE_CONDUCTOR_PHASES
                 or legacy_checkpoint
                 or external_steps > 0
             )
@@ -3310,7 +3354,6 @@ class StoreState:
         *,
         expected_state_version: int | None = None,
     ) -> dict[str, Any]:
-        self.initialize()
         run = self.get_manager_run(run_id, include_events=False, include_external_steps=True)
         if not run.get("ok"):
             return run
@@ -3389,10 +3432,8 @@ class StoreState:
         )
 
     def list_manager_runs(self, *, limit: int = 20, include_events: bool = False) -> dict[str, Any]:
-        self.initialize()
         limit = max(1, min(limit, 100))
-        with self.connect() as conn:
-            conn.execute("BEGIN")
+        with self._run_read_connection() as conn:
             rows = conn.execute(
                 "SELECT * FROM manager_runs ORDER BY started_at DESC LIMIT ?",
                 (limit,),
@@ -3423,9 +3464,7 @@ class StoreState:
         include_events: bool = True,
         include_external_steps: bool = True,
     ) -> dict[str, Any]:
-        self.initialize()
-        with self.connect() as conn:
-            conn.execute("BEGIN")
+        with self._run_read_connection() as conn:
             row = conn.execute("SELECT * FROM manager_runs WHERE id = ? LIMIT 1", (run_id,)).fetchone()
             if not row:
                 return {"ok": False, "error": "manager run not found", "run_id": run_id}

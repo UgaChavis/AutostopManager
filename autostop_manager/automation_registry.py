@@ -18,7 +18,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, Literal, cast
 from uuid import uuid4
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -527,14 +527,15 @@ class AutomationStore:
         return {str(row["name"]) for row in connection.execute(f"PRAGMA table_info({table})")}
 
     @staticmethod
-    def _schema_is_current(connection: sqlite3.Connection) -> bool:
+    def _read_hold_if_schema_current(connection: sqlite3.Connection) -> bool | None:
+        """Return the hold flag, or None when the registry needs schema repair."""
         from .role_coordination import SCHEMA_VERSION as ROLE_SCHEMA_VERSION
 
         objects = {
             row["name"] for row in connection.execute("SELECT name FROM sqlite_schema WHERE type IN ('table', 'index')")
         }
         if "manager_automation_schema" not in objects:
-            return False
+            return None
         version = connection.execute(
             "SELECT version FROM manager_automation_schema WHERE component = 'automation_center'"
         ).fetchone()
@@ -544,7 +545,7 @@ class AutomationStore:
             if version[0] > AUTOMATION_SCHEMA_VERSION:
                 raise AutomationError("automation_schema_newer_than_runtime")
         if "role_registry_schema" not in objects:
-            return False
+            return None
         role_version = connection.execute("SELECT version FROM role_registry_schema WHERE singleton=1").fetchone()
         if role_version is not None and (type(role_version[0]) is not int or role_version[0] > ROLE_SCHEMA_VERSION):
             raise AutomationError("role_schema_unsupported")
@@ -553,25 +554,38 @@ class AutomationStore:
             or version[0] != AUTOMATION_SCHEMA_VERSION
             or role_version is None
             or role_version[0] != ROLE_SCHEMA_VERSION
-        ):
-            return False
-        return (
-            _SCHEMA_OBJECTS <= objects
-            and all(
+            or not _SCHEMA_OBJECTS <= objects
+            or not all(
                 columns.keys() <= AutomationStore._column_names(connection, table)
                 for table, columns in _SCHEMA_UPGRADE_COLUMNS.items()
             )
-            and connection.execute("SELECT 1 FROM manager_automation_controller_runtime WHERE singleton=1").fetchone()
-            is not None
-        )
+        ):
+            return None
+        controller = connection.execute(
+            "SELECT hold_enabled FROM manager_automation_controller_runtime WHERE singleton = 1"
+        ).fetchone()
+        return bool(controller["hold_enabled"]) if controller is not None else None
 
     @contextmanager
     def _status_connection(self) -> Iterator[sqlite3.Connection]:
         # Keep repair outside the read transaction and retry with a fresh snapshot.
         for repair in (True, False):
             with self._connect_readonly() as connection:
-                if connection is not None and self._schema_is_current(connection):
+                if connection is not None and self._read_hold_if_schema_current(connection) is not None:
                     yield connection
+                    return
+            if repair:
+                self.initialize()
+        raise AutomationError("automation_schema_incomplete")
+
+    @contextmanager
+    def _scheduler_write_connection(self) -> Iterator[tuple[sqlite3.Connection, bool]]:
+        for repair in (True, False):
+            with self.connect() as connection:
+                connection.execute("BEGIN IMMEDIATE")
+                held = self._read_hold_if_schema_current(connection)
+                if held is not None:
+                    yield connection, held
                     return
             if repair:
                 self.initialize()
@@ -1192,6 +1206,52 @@ class AutomationStore:
             "archived_at": row["archived_at"],
         }
 
+    @staticmethod
+    def _lease_owner_hash(owner: str, lease_seconds: int) -> str:
+        if not 10 <= lease_seconds <= 600:
+            raise AutomationError("automation_lease_invalid")
+        return hashlib.sha256(owner.encode()).hexdigest()
+
+    def scheduler_idle(self) -> bool:
+        """Only extend waits if there are no deadlines, leases or enabled jobs."""
+        with self._connect_readonly() as connection:
+            if connection is None:
+                return False
+            busy = connection.execute(
+                """
+                SELECT EXISTS(
+                    SELECT 1 FROM manager_automations a
+                    LEFT JOIN manager_automation_runtime r ON r.job_id=a.job_id
+                    WHERE (a.archived_at IS NULL AND (a.desired_state='on' OR a.revision IS NOT r.applied_revision))
+                       OR r.lease_until IS NOT NULL OR r.next_run_at IS NOT NULL
+                ) OR EXISTS(
+                    SELECT 1 FROM manager_automation_runs WHERE status IN ('queued','running')
+                ) OR EXISTS(
+                    SELECT 1 FROM manager_automation_outbox WHERE status IN ('queued','sending','failed')
+                )
+                """
+            ).fetchone()
+            return not bool(busy[0])
+
+    def poll_next_work(
+        self, *, owner: str, lease_seconds: int = 60
+    ) -> tuple[Literal["reconcile", "outbox", "run"], dict[str, Any]] | None:
+        """Select at most one item in priority order and commit before dispatch."""
+        owner_hash = self._lease_owner_hash(owner, lease_seconds)
+        with self._scheduler_write_connection() as (connection, held):
+            if held:
+                return None
+            revision = self._reconcile_next_job(connection)
+            if revision is not None:
+                return "reconcile", revision
+            outbox = self._claim_outbox(connection, owner_hash=owner_hash, lease_seconds=lease_seconds)
+            if outbox is not None:
+                return "outbox", outbox
+            run = self._claim_next_run(connection, owner_hash=owner_hash, lease_seconds=lease_seconds)
+            if run is not None:
+                return "run", run
+            return None
+
     def reconcile_next_job(self) -> dict[str, Any] | None:
         """Apply one desired registry revision to scheduler runtime state.
 
@@ -1200,71 +1260,69 @@ class AutomationStore:
         this bounded reconciliation before it claims work.
         """
 
-        self.initialize()
+        with self._scheduler_write_connection() as (connection, held):
+            if held:
+                return None
+            return self._reconcile_next_job(connection)
+
+    def _reconcile_next_job(self, connection: sqlite3.Connection) -> dict[str, Any] | None:
         now_dt = utc_now()
         now = isoformat(now_dt)
-        with self.connect() as connection:
-            connection.execute("BEGIN IMMEDIATE")
-            controller = connection.execute(
-                "SELECT hold_enabled FROM manager_automation_controller_runtime WHERE singleton = 1"
-            ).fetchone()
-            if controller is not None and bool(controller["hold_enabled"]):
-                return None
-            row = connection.execute(
-                """
-                SELECT a.*, r.actual_state, r.lease_until, r.incident_id
-                FROM manager_automations a
-                JOIN manager_automation_runtime r ON r.job_id = a.job_id
-                WHERE a.archived_at IS NULL AND a.revision != r.applied_revision
-                ORDER BY a.updated_at, a.job_id LIMIT 1
-                """
-            ).fetchone()
-            if row is None:
-                return None
-            lease_until = parse_time(row["lease_until"])
-            if lease_until is not None and lease_until > now_dt:
-                if row["desired_state"] == "off":
-                    connection.execute(
-                        """
-                        UPDATE manager_automation_runtime
-                        SET actual_state = 'stopping', next_run_at = NULL, updated_at = ?
-                        WHERE job_id = ?
-                        """,
-                        (now, row["job_id"]),
-                    )
-                return {"applied": False, "job": self._job_status(connection, str(row["job_id"]))}
-
-            if row["desired_state"] == "on":
-                next_run = isoformat(
-                    next_scheduled_time(
-                        now_dt,
-                        delay_seconds=int(row["every_seconds"]),
-                        timezone=str(row["schedule_timezone"] or row["timezone"]),
-                        active_window=_decode_json(row["active_window_json"], "24/7"),
-                    )
-                )
-                actual_state = "error" if row["incident_id"] else "idle"
-            else:
-                next_run = None
-                actual_state = "disabled"
+        row = connection.execute(
+            """
+            SELECT a.*, r.actual_state, r.lease_until, r.incident_id
+            FROM manager_automations a
+            JOIN manager_automation_runtime r ON r.job_id = a.job_id
+            WHERE a.archived_at IS NULL AND a.revision != r.applied_revision
+            ORDER BY a.updated_at, a.job_id LIMIT 1
+            """
+        ).fetchone()
+        if row is None:
+            return None
+        lease_until = parse_time(row["lease_until"])
+        if lease_until is not None and lease_until > now_dt:
+            if row["desired_state"] == "off":
                 connection.execute(
                     """
-                    UPDATE manager_automation_runs
-                    SET status = 'cancelled', finished_at = ?, result_code = 'automation_disabled'
-                    WHERE job_id = ? AND status = 'queued'
+                    UPDATE manager_automation_runtime
+                    SET actual_state = 'stopping', next_run_at = NULL, updated_at = ?
+                    WHERE job_id = ?
                     """,
                     (now, row["job_id"]),
                 )
+            return {"applied": False, "job": self._job_status(connection, str(row["job_id"]))}
+
+        if row["desired_state"] == "on":
+            next_run = isoformat(
+                next_scheduled_time(
+                    now_dt,
+                    delay_seconds=int(row["every_seconds"]),
+                    timezone=str(row["schedule_timezone"] or row["timezone"]),
+                    active_window=_decode_json(row["active_window_json"], "24/7"),
+                )
+            )
+            actual_state = "error" if row["incident_id"] else "idle"
+        else:
+            next_run = None
+            actual_state = "disabled"
             connection.execute(
                 """
-                UPDATE manager_automation_runtime
-                SET actual_state = ?, next_run_at = ?,
-                    applied_revision = ?, applied_at = ?, updated_at = ?
-                WHERE job_id = ?
+                UPDATE manager_automation_runs
+                SET status = 'cancelled', finished_at = ?, result_code = 'automation_disabled'
+                WHERE job_id = ? AND status = 'queued'
                 """,
-                (actual_state, next_run, int(row["revision"]), now, now, row["job_id"]),
+                (now, row["job_id"]),
             )
-            return {"applied": True, "job": self._job_status(connection, str(row["job_id"]))}
+        connection.execute(
+            """
+            UPDATE manager_automation_runtime
+            SET actual_state = ?, next_run_at = ?,
+                applied_revision = ?, applied_at = ?, updated_at = ?
+            WHERE job_id = ?
+            """,
+            (actual_state, next_run, int(row["revision"]), now, now, row["job_id"]),
+        )
+        return {"applied": True, "job": self._job_status(connection, str(row["job_id"]))}
 
     def status(
         self,
@@ -1496,168 +1554,166 @@ class AutomationStore:
         raise AutomationError("automation_preview_operation_invalid")
 
     def claim_next_run(self, *, owner: str, lease_seconds: int = 60) -> dict[str, Any] | None:
-        if not 10 <= lease_seconds <= 600:
-            raise AutomationError("automation_lease_invalid")
-        owner_hash = hashlib.sha256(owner.encode()).hexdigest()
-        self.initialize()
-        with self.connect() as connection:
-            connection.execute("BEGIN IMMEDIATE")
-            now_dt = utc_now()
-            now = isoformat(now_dt)
-            lease_until = isoformat(now_dt + timedelta(seconds=lease_seconds))
-            controller = connection.execute(
-                "SELECT hold_enabled FROM manager_automation_controller_runtime WHERE singleton = 1"
-            ).fetchone()
-            if controller and bool(controller["hold_enabled"]):
+        owner_hash = self._lease_owner_hash(owner, lease_seconds)
+        with self._scheduler_write_connection() as (connection, held):
+            if held:
                 return None
-            expired = connection.execute(
-                """
-                SELECT r.job_id, r.fencing_token, r.incident_id, a.template_id
-                FROM manager_automation_runtime r
-                JOIN manager_automations a ON a.job_id = r.job_id
-                WHERE r.lease_until IS NOT NULL AND r.lease_until <= ?
-                """,
-                (now,),
-            ).fetchall()
-            for row in expired:
-                connection.execute(
-                    """
-                    UPDATE manager_automation_runs
-                    SET status = 'failed', finished_at = ?, result_code = 'automation_lease_expired'
-                    WHERE job_id = ? AND status = 'running' AND fencing_token = ?
-                    """,
-                    (now, row["job_id"], row["fencing_token"]),
-                )
-                incident_id = row["incident_id"]
-                if not incident_id:
-                    incident_id = f"inc_{uuid4().hex}"
-                    self._enqueue_incident_notification(
-                        connection,
-                        job_id=str(row["job_id"]),
-                        run_id=None,
-                        template_id=str(row["template_id"]),
-                        transition="error",
-                        incident_id=incident_id,
-                        error_code="automation_lease_expired",
-                        now=now,
-                    )
-                connection.execute(
-                    """
-                    UPDATE manager_automation_runtime
-                    SET actual_state = 'error', lease_owner_hash = NULL, lease_until = NULL,
-                        error_code = 'automation_lease_expired', incident_id = ?,
-                        incident_code = COALESCE(incident_code, 'automation_lease_expired'),
-                        updated_at = ?
-                    WHERE job_id = ? AND fencing_token = ?
-                    """,
-                    (incident_id, now, row["job_id"], row["fencing_token"]),
-                )
+            return self._claim_next_run(connection, owner_hash=owner_hash, lease_seconds=lease_seconds)
 
-            queued = connection.execute(
-                """
-                SELECT q.run_id, q.job_id, q.trigger_kind, a.template_id,
-                       a.every_seconds, a.revision
-                FROM manager_automation_runs q
-                JOIN manager_automations a ON a.job_id = q.job_id
-                JOIN manager_automation_runtime r ON r.job_id = q.job_id
-                WHERE q.status = 'queued' AND a.archived_at IS NULL
-                  AND a.desired_state = 'on'
-                  AND (r.lease_until IS NULL OR r.lease_until <= ?)
-                ORDER BY q.requested_at LIMIT 1
-                """,
-                (now,),
-            ).fetchone()
-            if queued is None:
-                due_rows = connection.execute(
-                    """
-                    SELECT a.job_id, a.template_id, a.every_seconds, a.revision,
-                           a.timezone, a.schedule_timezone, a.active_window_json
-                    FROM manager_automations a
-                    JOIN manager_automation_runtime r ON r.job_id = a.job_id
-                    WHERE a.desired_state = 'on' AND a.archived_at IS NULL
-                      AND r.applied_revision = a.revision
-                      AND r.next_run_at IS NOT NULL AND r.next_run_at <= ?
-                      AND (r.lease_until IS NULL OR r.lease_until <= ?)
-                    ORDER BY r.next_run_at LIMIT ?
-                    """,
-                    (now, now, MAX_JOBS),
-                ).fetchall()
-                due = None
-                for candidate in due_rows:
-                    timezone = str(candidate["schedule_timezone"] or candidate["timezone"])
-                    active_window = _decode_json(candidate["active_window_json"], "24/7")
-                    if is_in_active_window(now_dt, timezone=timezone, active_window=active_window):
-                        due = candidate
-                        break
-                    deferred_until = next_active_time(
-                        now_dt,
-                        timezone=timezone,
-                        active_window=active_window,
-                    )
-                    connection.execute(
-                        """
-                        UPDATE manager_automation_runtime
-                        SET next_run_at = ?, updated_at = ? WHERE job_id = ?
-                        """,
-                        (isoformat(deferred_until), now, candidate["job_id"]),
-                    )
-                if due is None:
-                    return None
-                run_id = f"run_{uuid4().hex}"
-                connection.execute(
-                    """
-                    INSERT INTO manager_automation_runs(
-                        run_id, job_id, trigger_kind, status, scheduled_for, requested_at
-                    ) VALUES(?, ?, 'schedule', 'queued', ?, ?)
-                    """,
-                    (run_id, due["job_id"], now, now),
-                )
-                queued = connection.execute(
-                    """
-                    SELECT ? AS run_id, ? AS job_id, 'schedule' AS trigger_kind,
-                           ? AS template_id, ? AS every_seconds, ? AS revision
-                    """,
-                    (
-                        run_id,
-                        due["job_id"],
-                        due["template_id"],
-                        due["every_seconds"],
-                        due["revision"],
-                    ),
-                ).fetchone()
-
-            runtime = connection.execute(
-                "SELECT fencing_token FROM manager_automation_runtime WHERE job_id = ?",
-                (queued["job_id"],),
-            ).fetchone()
-            fencing_token = int(runtime["fencing_token"]) + 1
-            connection.execute(
-                """
-                UPDATE manager_automation_runtime
-                SET actual_state = 'running', heartbeat_at = ?, lease_owner_hash = ?,
-                    lease_until = ?, fencing_token = ?, last_run_at = ?, error_code = NULL,
-                    updated_at = ?
-                WHERE job_id = ?
-                """,
-                (now, owner_hash, lease_until, fencing_token, now, now, queued["job_id"]),
-            )
+    def _claim_next_run(
+        self, connection: sqlite3.Connection, *, owner_hash: str, lease_seconds: int
+    ) -> dict[str, Any] | None:
+        now_dt = utc_now()
+        now = isoformat(now_dt)
+        lease_until = isoformat(now_dt + timedelta(seconds=lease_seconds))
+        expired = connection.execute(
+            """
+            SELECT r.job_id, r.fencing_token, r.incident_id, a.template_id
+            FROM manager_automation_runtime r
+            JOIN manager_automations a ON a.job_id = r.job_id
+            WHERE r.lease_until IS NOT NULL AND r.lease_until <= ?
+            """,
+            (now,),
+        ).fetchall()
+        for row in expired:
             connection.execute(
                 """
                 UPDATE manager_automation_runs
-                SET status = 'running', started_at = ?, lease_owner_hash = ?, fencing_token = ?, claimed_revision = ?
-                WHERE run_id = ? AND status = 'queued'
+                SET status = 'failed', finished_at = ?, result_code = 'automation_lease_expired'
+                WHERE job_id = ? AND status = 'running' AND fencing_token = ?
                 """,
-                (now, owner_hash, fencing_token, int(queued["revision"]), queued["run_id"]),
+                (now, row["job_id"], row["fencing_token"]),
             )
-            return {
-                "run_id": queued["run_id"],
-                "job_id": queued["job_id"],
-                "template_id": queued["template_id"],
-                "trigger_kind": queued["trigger_kind"],
-                "claimed_revision": int(queued["revision"]),
-                "fencing_token": fencing_token,
-                "lease_until": lease_until,
-            }
+            incident_id = row["incident_id"]
+            if not incident_id:
+                incident_id = f"inc_{uuid4().hex}"
+                self._enqueue_incident_notification(
+                    connection,
+                    job_id=str(row["job_id"]),
+                    run_id=None,
+                    template_id=str(row["template_id"]),
+                    transition="error",
+                    incident_id=incident_id,
+                    error_code="automation_lease_expired",
+                    now=now,
+                )
+            connection.execute(
+                """
+                UPDATE manager_automation_runtime
+                SET actual_state = 'error', lease_owner_hash = NULL, lease_until = NULL,
+                    error_code = 'automation_lease_expired', incident_id = ?,
+                    incident_code = COALESCE(incident_code, 'automation_lease_expired'),
+                    updated_at = ?
+                WHERE job_id = ? AND fencing_token = ?
+                """,
+                (incident_id, now, row["job_id"], row["fencing_token"]),
+            )
+
+        queued = connection.execute(
+            """
+            SELECT q.run_id, q.job_id, q.trigger_kind, a.template_id,
+                   a.every_seconds, a.revision
+            FROM manager_automation_runs q
+            JOIN manager_automations a ON a.job_id = q.job_id
+            JOIN manager_automation_runtime r ON r.job_id = q.job_id
+            WHERE q.status = 'queued' AND a.archived_at IS NULL
+              AND a.desired_state = 'on'
+              AND (r.lease_until IS NULL OR r.lease_until <= ?)
+            ORDER BY q.requested_at LIMIT 1
+            """,
+            (now,),
+        ).fetchone()
+        if queued is None:
+            due_rows = connection.execute(
+                """
+                SELECT a.job_id, a.template_id, a.every_seconds, a.revision,
+                       a.timezone, a.schedule_timezone, a.active_window_json
+                FROM manager_automations a
+                JOIN manager_automation_runtime r ON r.job_id = a.job_id
+                WHERE a.desired_state = 'on' AND a.archived_at IS NULL
+                  AND r.applied_revision = a.revision
+                  AND r.next_run_at IS NOT NULL AND r.next_run_at <= ?
+                  AND (r.lease_until IS NULL OR r.lease_until <= ?)
+                ORDER BY r.next_run_at LIMIT ?
+                """,
+                (now, now, MAX_JOBS),
+            ).fetchall()
+            due = None
+            for candidate in due_rows:
+                timezone = str(candidate["schedule_timezone"] or candidate["timezone"])
+                active_window = _decode_json(candidate["active_window_json"], "24/7")
+                if is_in_active_window(now_dt, timezone=timezone, active_window=active_window):
+                    due = candidate
+                    break
+                deferred_until = next_active_time(
+                    now_dt,
+                    timezone=timezone,
+                    active_window=active_window,
+                )
+                connection.execute(
+                    """
+                    UPDATE manager_automation_runtime
+                    SET next_run_at = ?, updated_at = ? WHERE job_id = ?
+                    """,
+                    (isoformat(deferred_until), now, candidate["job_id"]),
+                )
+            if due is None:
+                return None
+            run_id = f"run_{uuid4().hex}"
+            connection.execute(
+                """
+                INSERT INTO manager_automation_runs(
+                    run_id, job_id, trigger_kind, status, scheduled_for, requested_at
+                ) VALUES(?, ?, 'schedule', 'queued', ?, ?)
+                """,
+                (run_id, due["job_id"], now, now),
+            )
+            queued = connection.execute(
+                """
+                SELECT ? AS run_id, ? AS job_id, 'schedule' AS trigger_kind,
+                       ? AS template_id, ? AS every_seconds, ? AS revision
+                """,
+                (
+                    run_id,
+                    due["job_id"],
+                    due["template_id"],
+                    due["every_seconds"],
+                    due["revision"],
+                ),
+            ).fetchone()
+
+        runtime = connection.execute(
+            "SELECT fencing_token FROM manager_automation_runtime WHERE job_id = ?",
+            (queued["job_id"],),
+        ).fetchone()
+        fencing_token = int(runtime["fencing_token"]) + 1
+        connection.execute(
+            """
+            UPDATE manager_automation_runtime
+            SET actual_state = 'running', heartbeat_at = ?, lease_owner_hash = ?,
+                lease_until = ?, fencing_token = ?, last_run_at = ?, error_code = NULL,
+                updated_at = ?
+            WHERE job_id = ?
+            """,
+            (now, owner_hash, lease_until, fencing_token, now, now, queued["job_id"]),
+        )
+        connection.execute(
+            """
+            UPDATE manager_automation_runs
+            SET status = 'running', started_at = ?, lease_owner_hash = ?, fencing_token = ?, claimed_revision = ?
+            WHERE run_id = ? AND status = 'queued'
+            """,
+            (now, owner_hash, fencing_token, int(queued["revision"]), queued["run_id"]),
+        )
+        return {
+            "run_id": queued["run_id"],
+            "job_id": queued["job_id"],
+            "template_id": queued["template_id"],
+            "trigger_kind": queued["trigger_kind"],
+            "claimed_revision": int(queued["revision"]),
+            "fencing_token": fencing_token,
+            "lease_until": lease_until,
+        }
 
     def run_claim_is_current(
         self,
@@ -2028,90 +2084,88 @@ class AutomationStore:
     def claim_outbox(self, *, owner: str, lease_seconds: int = 60) -> dict[str, Any] | None:
         """Claim one due delivery intent with a monotonically increasing fence."""
 
-        if not 10 <= lease_seconds <= 600:
-            raise AutomationError("automation_lease_invalid")
-        owner_hash = hashlib.sha256(owner.encode()).hexdigest()
-        self.initialize()
-        with self.connect() as connection:
-            connection.execute("BEGIN IMMEDIATE")
-            now_dt = utc_now()
-            now = isoformat(now_dt)
-            lease_until = isoformat(now_dt + timedelta(seconds=lease_seconds))
-            controller = connection.execute(
-                "SELECT hold_enabled FROM manager_automation_controller_runtime WHERE singleton = 1"
-            ).fetchone()
-            if controller and bool(controller["hold_enabled"]):
+        owner_hash = self._lease_owner_hash(owner, lease_seconds)
+        with self._scheduler_write_connection() as (connection, held):
+            if held:
                 return None
-            row = connection.execute(
+            return self._claim_outbox(connection, owner_hash=owner_hash, lease_seconds=lease_seconds)
+
+    def _claim_outbox(
+        self, connection: sqlite3.Connection, *, owner_hash: str, lease_seconds: int
+    ) -> dict[str, Any] | None:
+        now_dt = utc_now()
+        now = isoformat(now_dt)
+        lease_until = isoformat(now_dt + timedelta(seconds=lease_seconds))
+        row = connection.execute(
+            """
+            SELECT o.outbox_id, o.job_id, o.run_id, o.kind, o.idempotency_key,
+                   o.payload_json, o.fencing_token, o.status AS prior_status,
+                   a.revision
+            FROM manager_automation_outbox o
+            JOIN manager_automations a ON a.job_id = o.job_id
+            WHERE (
+                o.status IN ('queued', 'failed') AND o.next_attempt_at <= ?
+                AND (o.lease_until IS NULL OR o.lease_until <= ?)
+                AND a.archived_at IS NULL
+                AND (a.desired_state = 'on' OR o.kind = 'notification_test')
+            ) OR (
+                o.status = 'sending' AND o.lease_until IS NOT NULL AND o.lease_until <= ?
+            )
+            ORDER BY CASE WHEN o.status = 'sending' THEN 0 ELSE 1 END,
+                     o.next_attempt_at, o.created_at LIMIT 1
+            """,
+            (now, now, now),
+        ).fetchone()
+        if row is None:
+            return None
+        fencing_token = int(row["fencing_token"]) + 1
+        recovery_only = row["prior_status"] == "sending"
+        if recovery_only:
+            changed = connection.execute(
                 """
-                SELECT o.outbox_id, o.job_id, o.run_id, o.kind, o.idempotency_key,
-                       o.payload_json, o.fencing_token, o.status AS prior_status,
-                       a.revision
-                FROM manager_automation_outbox o
-                JOIN manager_automations a ON a.job_id = o.job_id
-                WHERE (
-                    o.status IN ('queued', 'failed') AND o.next_attempt_at <= ?
-                    AND (o.lease_until IS NULL OR o.lease_until <= ?)
-                    AND a.archived_at IS NULL
-                    AND (a.desired_state = 'on' OR o.kind = 'notification_test')
-                ) OR (
-                    o.status = 'sending' AND o.lease_until IS NOT NULL AND o.lease_until <= ?
-                )
-                ORDER BY CASE WHEN o.status = 'sending' THEN 0 ELSE 1 END,
-                         o.next_attempt_at, o.created_at LIMIT 1
+                UPDATE manager_automation_outbox
+                SET lease_owner_hash = ?, lease_until = ?, fencing_token = ?, updated_at = ?
+                WHERE outbox_id = ? AND fencing_token = ? AND status = 'sending'
+                  AND lease_until IS NOT NULL AND lease_until <= ?
                 """,
-                (now, now, now),
-            ).fetchone()
-            if row is None:
-                return None
-            fencing_token = int(row["fencing_token"]) + 1
-            recovery_only = row["prior_status"] == "sending"
-            if recovery_only:
-                changed = connection.execute(
-                    """
-                    UPDATE manager_automation_outbox
-                    SET lease_owner_hash = ?, lease_until = ?, fencing_token = ?, updated_at = ?
-                    WHERE outbox_id = ? AND fencing_token = ? AND status = 'sending'
-                      AND lease_until IS NOT NULL AND lease_until <= ?
-                    """,
-                    (
-                        owner_hash,
-                        lease_until,
-                        fencing_token,
-                        now,
-                        row["outbox_id"],
-                        row["fencing_token"],
-                        now,
-                    ),
-                ).rowcount
-            else:
-                changed = connection.execute(
-                    """
-                    UPDATE manager_automation_outbox
-                    SET status = 'sending', attempts = attempts + 1,
-                        lease_owner_hash = ?, lease_until = ?, fencing_token = ?, updated_at = ?
-                    WHERE outbox_id = ? AND fencing_token = ?
-                      AND status IN ('queued', 'failed')
-                    """,
-                    (owner_hash, lease_until, fencing_token, now, row["outbox_id"], row["fencing_token"]),
-                ).rowcount
-            if not changed:
-                return None
-            payload = _decode_json(row["payload_json"], {})
-            if not isinstance(payload, dict):
-                payload = {}
-            return {
-                "outbox_id": row["outbox_id"],
-                "job_id": row["job_id"],
-                "run_id": row["run_id"],
-                "kind": row["kind"],
-                "idempotency_key": row["idempotency_key"],
-                "payload": payload,
-                "claimed_revision": int(row["revision"]),
-                "recovery_only": recovery_only,
-                "fencing_token": fencing_token,
-                "lease_until": lease_until,
-            }
+                (
+                    owner_hash,
+                    lease_until,
+                    fencing_token,
+                    now,
+                    row["outbox_id"],
+                    row["fencing_token"],
+                    now,
+                ),
+            ).rowcount
+        else:
+            changed = connection.execute(
+                """
+                UPDATE manager_automation_outbox
+                SET status = 'sending', attempts = attempts + 1,
+                    lease_owner_hash = ?, lease_until = ?, fencing_token = ?, updated_at = ?
+                WHERE outbox_id = ? AND fencing_token = ?
+                  AND status IN ('queued', 'failed')
+                """,
+                (owner_hash, lease_until, fencing_token, now, row["outbox_id"], row["fencing_token"]),
+            ).rowcount
+        if not changed:
+            return None
+        payload = _decode_json(row["payload_json"], {})
+        if not isinstance(payload, dict):
+            payload = {}
+        return {
+            "outbox_id": row["outbox_id"],
+            "job_id": row["job_id"],
+            "run_id": row["run_id"],
+            "kind": row["kind"],
+            "idempotency_key": row["idempotency_key"],
+            "payload": payload,
+            "claimed_revision": int(row["revision"]),
+            "recovery_only": recovery_only,
+            "fencing_token": fencing_token,
+            "lease_until": lease_until,
+        }
 
     def outbox_claim_is_current(
         self,

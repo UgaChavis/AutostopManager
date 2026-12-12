@@ -95,7 +95,7 @@ def case(tmp_path, monkeypatch):
 
 @dataclass
 class Work:
-    initialized: threading.Event = field(default_factory=threading.Event)
+    connection_ready: threading.Event = field(default_factory=threading.Event)
     resume: threading.Event = field(default_factory=threading.Event)
     begin: threading.Event = field(default_factory=threading.Event)
     done: threading.Event = field(default_factory=threading.Event)
@@ -108,14 +108,7 @@ class Work:
 @contextmanager
 def claim_worker(case, monkeypatch):
     work = Work()
-    initialize = registry.AutomationStore.initialize
     connect = registry.AutomationStore.connect
-
-    def after_real_initialize(self):
-        initialize(self)
-        if self is case.store:
-            work.initialized.set()
-            assert work.resume.wait(3), "claim preparation gate was not released"
 
     def trace(statement):
         work.statements.append(statement)
@@ -125,13 +118,14 @@ def claim_worker(case, monkeypatch):
     @contextmanager
     def traced_connect(self):
         with connect(self) as connection:
-            if self is not case.store:
+            if self is not case.store or threading.current_thread().name != "synthetic-claim-clock":
                 yield connection
                 return
             work.open_connections += 1
             try:
-                if work.initialized.is_set():
-                    connection.set_trace_callback(trace)
+                connection.set_trace_callback(trace)
+                work.connection_ready.set()
+                assert work.resume.wait(3), "claim preparation gate was not released"
                 yield connection
             finally:
                 work.open_connections -= 1
@@ -145,12 +139,11 @@ def claim_worker(case, monkeypatch):
             work.done.set()
 
     with monkeypatch.context() as patch:
-        patch.setattr(registry.AutomationStore, "initialize", after_real_initialize)
         patch.setattr(registry.AutomationStore, "connect", traced_connect)
         thread = threading.Thread(target=claim, name="synthetic-claim-clock", daemon=True)
         thread.start()
         try:
-            assert work.initialized.wait(3), "real initialize did not complete"
+            assert work.connection_ready.wait(3), "claim connection did not open"
             yield work
         finally:
             work.resume.set()

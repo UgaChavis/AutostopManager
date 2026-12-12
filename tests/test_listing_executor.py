@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import threading
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -90,22 +91,32 @@ def test_running_cancellation_retains_the_real_worker_slot():
         executor.close()
 
 
-def test_cancelled_queued_work_retains_admission_and_never_calls_adapter():
+def test_cancelled_queued_work_records_wait_retains_admission_and_never_calls_adapter(monkeypatch):
     executor = BoundedListingExecutor(max_workers=1, max_waiting_calls=1, timeout_seconds=5)
     release = threading.Event()
     calls: list[str] = []
+    waits: list[float] = []
+    now = 0.0
+    monkeypatch.setattr(listing_executor, "time", SimpleNamespace(monotonic=lambda: now))
 
     async def run():
+        nonlocal now
         entered = asyncio.Event()
         first = asyncio.create_task(
             executor.run(_blocked(asyncio.get_running_loop(), entered, release, calls, "first"))
         )
         await asyncio.wait_for(entered.wait(), timeout=5)
-        queued = asyncio.create_task(executor.run(lambda: _record(calls, "cancelled")))
+        token = listing_executor.record_queue_wait.set(waits.append)
+        try:
+            queued = asyncio.create_task(executor.run(lambda: _record(calls, "cancelled")))
+        finally:
+            listing_executor.record_queue_wait.reset(token)
         await _pending(executor, 2)
+        now = 0.375
         queued.cancel()
         with pytest.raises(asyncio.CancelledError):
             await queued
+        assert waits == [0.375]
         assert executor.pending_count == 2
         with pytest.raises(ListingExecutionError, match="provider_busy"):
             await executor.run(lambda: _record(calls, "extra"))
@@ -113,6 +124,7 @@ def test_cancelled_queued_work_retains_admission_and_never_calls_adapter():
         assert (await first)["ok"] is True
         await _pending(executor, 0)
         assert calls == ["first"]
+        assert waits == [0.375]
 
     try:
         asyncio.run(run())

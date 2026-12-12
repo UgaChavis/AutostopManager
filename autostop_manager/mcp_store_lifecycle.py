@@ -9,6 +9,7 @@ from typing import Any
 
 import anyio
 from mcp.server.fastmcp import FastMCP
+from mcp.server.fastmcp.exceptions import ToolError
 from starlette.applications import Starlette
 from starlette.requests import Request
 from starlette.responses import JSONResponse
@@ -69,6 +70,17 @@ class StoreFastMCP(FastMCP):
         self.custom_route("/internal/store-workers/drain", methods=["POST"], include_in_schema=False)(
             self._begin_worker_drain
         )
+
+    async def call_tool(self, name: str, arguments: dict[str, Any]) -> Any:
+        # FastMCP can silently drop undeclared arguments before dispatch.
+        tool = self._tool_manager.get_tool(name)
+        if tool is not None and arguments:
+            properties = tool.parameters.get("properties", {})
+            if any(k in arguments and k not in properties for k in ("dry_run", "apply_mode", "mode")):
+                raise ToolError("preview_not_supported")
+            if "dry_run" in arguments and not isinstance(arguments["dry_run"], bool):
+                raise ToolError("dry_run_must_be_boolean")
+        return await super().call_tool(name, arguments)
 
     async def _worker_status(self, request: Request) -> JSONResponse:
         if not _local_control_request(request):

@@ -577,7 +577,7 @@ def test_finite_failure_codes_without_routing_or_input_echo(
 
 
 def test_all_native_schemas_annotations_signatures_and_old_six_J1_sets_unchanged(monkeypatch, inert_registration):
-    monkeypatch.setattr(mcp_tools, "instrument_manager_tools", lambda server: None)
+    monkeypatch.setattr(mcp_tools, "instrument_manager_tools", lambda server, include_tools=None: None)
     server = _native(monkeypatch, inert_registration, START, lambda **kwargs: {"ok": True}, all_tools=True)
     tools = server._tool_manager._tools
     signatures = {name: inspect.signature(tool.fn) for name, tool in tools.items()}

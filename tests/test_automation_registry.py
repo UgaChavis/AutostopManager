@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import sqlite3
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -90,6 +91,150 @@ def test_schema_is_component_versioned_without_hijacking_sqlite_user_version(tmp
     assert version == automation_registry.AUTOMATION_SCHEMA_VERSION
     assert user_version == 2
     assert path.stat().st_mode & 0o777 == 0o600
+
+
+@pytest.mark.parametrize("combined", [False, True])
+def test_idle_scheduler_uses_work_transactions_without_running_schema_ddl(tmp_path: Path, monkeypatch, combined):
+    store = AutomationStore(tmp_path / "registry.sqlite3")
+    store.seed_defaults()
+    connect = sqlite3.connect
+    statements: list[str] = []
+    connections = 0
+
+    def trace_connect(*args, **kwargs):
+        nonlocal connections
+        connections += 1
+        connection = connect(*args, **kwargs)
+        connection.set_trace_callback(lambda sql: statements.append(sql.strip().upper()))
+        return connection
+
+    monkeypatch.setattr(sqlite3, "connect", trace_connect)
+    if combined:
+        assert store.poll_next_work(owner="worker") is None
+    else:
+        assert store.reconcile_next_job() is None
+        assert store.claim_outbox(owner="worker") is None
+        assert store.claim_next_run(owner="worker") is None
+
+    expected = 1 if combined else 3
+    assert connections == statements.count("BEGIN IMMEDIATE") == statements.count("COMMIT") == expected
+    assert sum("SELECT NAME FROM SQLITE_SCHEMA" in sql for sql in statements) == expected
+    assert (
+        sum(sql.startswith("SELECT ") and "FROM MANAGER_AUTOMATION_CONTROLLER_RUNTIME" in sql for sql in statements)
+        == expected
+    )
+    store.controller_heartbeat(owner="worker")
+    assert connections == expected + 1
+    assert not any(sql.startswith(("CREATE ", "ALTER ")) for sql in statements)
+
+
+def test_scheduler_poll_prioritizes_pending_revision_then_outbox_then_run(tmp_path: Path):
+    store = AutomationStore(tmp_path / "registry.sqlite3")
+    service = AutomationControlService(store)
+    job = enable_digest(service, create_digest(service))
+
+    def command(operation, key, **payload):
+        return request(
+            service,
+            operation,
+            {"job_id": job["job_id"], **payload},
+            idempotency_key=key,
+            expected_revision=job["revision"],
+        )
+
+    queued = command("run_now", "poll-priority-run")
+    notification = command("test_notification", "poll-priority-outbox")
+    job = command("set_schedule", "poll-priority-schedule", schedule={"every_minutes": 30})["job"]
+    kind, revision = store.poll_next_work(owner="worker")
+    assert kind == "reconcile" and revision["applied"] is True
+    kind, delivery = store.poll_next_work(owner="worker")
+    assert kind == "outbox" and delivery["outbox_id"] == notification["outbox_id"]
+    kind, run = store.poll_next_work(owner="worker")
+    assert kind == "run" and run["run_id"] == queued["run_id"]
+
+    # A leased run delays applying the next revision, even with a queued delivery.
+    notification = command("test_notification", "poll-priority-next-outbox")
+    command("set_schedule", "poll-priority-next-schedule", schedule={"every_minutes": 40})
+    kind, revision = store.poll_next_work(owner="other-worker")
+    assert kind == "reconcile" and revision["applied"] is False
+    with store.connect() as connection:
+        assert (
+            connection.execute(
+                "SELECT status FROM manager_automation_outbox WHERE outbox_id = ?", (notification["outbox_id"],)
+            ).fetchone()[0]
+            == "queued"
+        )
+
+
+def test_failed_poll_rolls_back_partial_claim_and_retries_with_first_fence(tmp_path: Path):
+    store = AutomationStore(tmp_path / "registry.sqlite3")
+    service = AutomationControlService(store)
+    job = enable_digest(service, create_digest(service))
+    queued = request(
+        service,
+        "run_now",
+        {"job_id": job["job_id"]},
+        idempotency_key="poll-rollback-run",
+        expected_revision=job["revision"],
+    )
+    with store.connect() as connection:
+        connection.execute("""
+            CREATE TRIGGER fail_claim BEFORE UPDATE OF status ON manager_automation_runs
+            WHEN NEW.status = 'running' BEGIN SELECT RAISE(ABORT, 'synthetic failure'); END
+        """)
+    with pytest.raises(sqlite3.IntegrityError, match="synthetic failure"):
+        store.poll_next_work(owner="worker")
+    with store.connect() as connection:
+        connection.execute("DROP TRIGGER fail_claim")
+    kind, run = store.poll_next_work(owner="worker")
+    assert kind == "run" and run["run_id"] == queued["run_id"] and run["fencing_token"] == 1
+
+
+@pytest.mark.parametrize("combined", [False, True])
+def test_scheduler_repairs_missing_schema_then_claims_once_across_workers(tmp_path: Path, combined):
+    store = AutomationStore(tmp_path / "registry.sqlite3")
+    assert store.reconcile_next_job() is None
+    service = AutomationControlService(store)
+    job = enable_digest(service, create_digest(service))
+    queued = request(
+        service,
+        "run_now",
+        {"job_id": job["job_id"]},
+        idempotency_key="claim-concurrent-scheduler",
+        expected_revision=job["revision"],
+    )
+    with store.connect() as connection:
+        connection.execute("DROP INDEX idx_manager_automation_runs_queue")
+        connection.execute("ALTER TABLE manager_automation_runs DROP COLUMN claimed_revision")
+
+    def claim(owner):
+        if combined:
+            work = store.poll_next_work(owner=owner)
+            if work is None:
+                return None
+            assert work[0] == "run"
+            return work[1]
+        return store.claim_next_run(owner=owner)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        claims = list(pool.map(claim, ("worker-a", "worker-b")))
+
+    (claimed,) = [entry for entry in claims if entry is not None]
+    assert claimed["run_id"] == queued["run_id"]
+    with store.connect() as connection:
+        assert store._read_hold_if_schema_current(connection) is False
+
+
+def test_scheduler_repairs_missing_controller_state_before_polling(tmp_path: Path):
+    store = AutomationStore(tmp_path / "registry.sqlite3")
+    store.seed_defaults()
+    with store.connect() as connection:
+        connection.execute("DELETE FROM manager_automation_controller_runtime")
+
+    assert store.poll_next_work(owner="worker") is None
+
+    with store.connect() as connection:
+        assert store._read_hold_if_schema_current(connection) is False
 
 
 @pytest.mark.parametrize("include_archived", [False, True])
@@ -797,6 +942,7 @@ def test_global_hold_is_cas_guarded_and_blocks_scheduler_claims(tmp_path: Path):
         "attempt_hash": "d" * 64,
         "revision": 1,
     }
+    assert store.poll_next_work(owner="worker-a") is None
     assert store.claim_next_run(owner="worker-a") is None
     with pytest.raises(AutomationError, match="automation_revision_conflict"):
         request(
@@ -1011,6 +1157,8 @@ def test_registry_storage_rejects_unsafe_paths_and_newer_schema(tmp_path: Path):
     newer_path.chmod(0o600)
     with pytest.raises(AutomationError, match="automation_schema_newer_than_runtime"):
         AutomationStore(newer_path).initialize()
+    with pytest.raises(AutomationError, match="automation_schema_newer_than_runtime"):
+        AutomationStore(newer_path).claim_outbox(owner="worker")
 
     valid = AutomationStore(tmp_path / "valid.sqlite3")
     assert valid.schema_version() == automation_registry.AUTOMATION_SCHEMA_VERSION

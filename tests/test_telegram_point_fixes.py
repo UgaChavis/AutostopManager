@@ -55,7 +55,7 @@ def test_non_anchor_changes_revoke_draft_without_update_callback(tmp_path, outgo
     asyncio.run(scenario())
 
 
-def test_final_revalidation_catches_change_during_anchor_read(tmp_path):
+def test_final_revalidation_catches_change_after_batched_anchor_read(tmp_path):
     async def scenario():
         config, monitor = _runtime(tmp_path)
         rows = [_message(100), _message(101), _message(102)]
@@ -68,7 +68,7 @@ def test_final_revalidation_catches_change_during_anchor_read(tmp_path):
 
             async def get_messages(self, entity, *, ids=None, limit=None):
                 result = await super().get_messages(entity, ids=ids, limit=limit)
-                if ids == 100 and self.edit_on_anchor:
+                if limit == 1 and self.edit_on_anchor:
                     self.messages[101].message = "changed after prepare"
                 return result
 
@@ -381,6 +381,28 @@ def test_history_reconciliation_uses_one_native_snapshot(tmp_path, monkeypatch):
             consumed, complete, blocked = await bridge._reconcile_peer_history(Client(rows), 42, 42, monitor, 100)
             assert consumed == 20 and complete and not blocked
             assert len(calls) == 1
+        finally:
+            monitor.inbox.close()
+
+    asyncio.run(scenario())
+
+
+def test_job_reply_uses_current_batch_and_keeps_final_check_and_readback(tmp_path):
+    async def scenario():
+        config, monitor = _runtime(tmp_path)
+        message = _message(100)
+        monitor.record(message)
+        job = _job(monitor)
+        client = HistoryClient([message])
+        try:
+            await _read_full_history_and_confirm(client, config, monitor, job)
+            client.calls.clear()
+            draft = await _send(client, config, monitor, job, kind="result", text="reply")
+            result = await _send(client, config, monitor, job, kind="result", text="reply", mode="apply", dry=draft)
+            ids = [call[1] for call in client.calls]
+            assert ids.count([100]) == 3
+            assert 100 not in ids
+            assert result["message_id"] in ids
         finally:
             monitor.inbox.close()
 

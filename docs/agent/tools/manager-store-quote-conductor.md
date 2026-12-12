@@ -27,5 +27,7 @@ Defaults: `{"consent_context_hash":"","correlation_id":"","coverage":null,"custo
 
 - Назначение и полномочия определяет профильный контур; automotive smoke не выполняет записи.
 - Наличие в общем native inventory не разрешает business action или чтение клиента.
+- Для ROSSKO и BERG передавай `sourcing_proof` и `quote_delivery` как `entries[].sourcingProof` и `entries[].delivery`. Для другого подтверждённого источника укажи `sourcingProof="other"`. Перед заменой черновика запиши свежие сведения через `operation=evidence` по [F4](../modules/F4.md).
+- Для отдельного dry_run и последующего apply используй разные idempotency_key по [F4](../modules/F4.md).
 
 Подробный контракт: [справочник](../references/manager-runtime.md).

@@ -111,6 +111,15 @@ def verify_backup(root, required):
     return digest(checksums)
 
 
+def available_kib(path=Path("/proc/meminfo")):
+    """A host-wide boundary sample, never an estimate of a process peak."""
+    try:
+        match = re.search(r"^MemAvailable:\s+([0-9]+) kB$", path.read_text(), re.MULTILINE)
+        return int(match[1]) if match else None
+    except (OSError, ValueError):
+        return None
+
+
 def docker_identity(container):
     output = subprocess.check_output(
         [
@@ -178,6 +187,8 @@ class JointRelease:
         # A root-authorized, checksummed host adapter owns the M2 operations.
         # Workflow inputs never select executable paths, arguments or environment.
         require(digest(self.host) == self.plan["host_sha256"], "host_driver_changed")
+        start = time.monotonic()
+        observation = {"action": action, "unix_start": time.time(), "available_kib_before": available_kib()}
         subprocess.run(
             ["/usr/bin/timeout", "--kill-after=5s", "580s", str(self.host), action, str(self.plan_path)],
             cwd=self.directory,
@@ -188,6 +199,10 @@ class JointRelease:
             pass_fds=(self.lock_fd,),
             check=True,
         )
+
+        # Persist on the existing state transition, without an extra write under hold.
+        observation.update(elapsed_ms=round(1000 * (time.monotonic() - start)), available_kib_after=available_kib())
+        self.receipt.setdefault("host_actions", []).append(observation)
 
     def identity(self, *, previous=False):
         prefix = "previous_" if previous else ""

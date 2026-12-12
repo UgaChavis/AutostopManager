@@ -348,3 +348,58 @@ def test_long_revalidation_allows_progress_renewal_and_scales_budget(tmp_path):
             monitor.inbox.close()
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("change", ["same", "edit", "delete", "human", "restart", "forged"])
+def test_confirmed_recheck_requires_an_identical_complete_history(tmp_path, change):
+    async def scenario():
+        config, monitor = _runtime(tmp_path)
+        try:
+            monitor.self_peer_id = 900
+            rows = [_message(i) for i in range(1, 252)]
+            monitor.record(rows[-1])
+            job = _job(monitor)
+            client = HistoryClient(rows)
+            page = await read_page(client, config, monitor, job)
+            while page["has_more"]:
+                page = await read_page(
+                    client, config, monitor, job, before=page["next_before_message_id"], receipt=page["history_receipt"]
+                )
+            await confirm(client, config, monitor, job, page["history_receipt"])
+            request = {
+                "operation": "read",
+                "job_id": job["job_id"],
+                "lease": job["lease"],
+                "peer": "42",
+                "revision": job["revision"],
+                "history_pages": 3,
+                "history_receipt": page["history_receipt"],
+            }
+            if change == "edit":
+                rows[0].message = "corrected old message"
+            elif change == "delete":
+                del client.messages[1]
+            elif change == "human":
+                client.messages[252] = _message(252, out=True)
+            elif change == "restart":
+                monitor.context_jobs.clear()
+            elif change == "forged":
+                request["history_receipt"] = "wrong"
+            client.calls.clear()
+            recheck = bridge._handle_operation(client, config, request, inbound_monitor=monitor)
+            if change == "same":
+                result = await recheck
+                assert result["messages"] == [] and result["history_unchanged"]
+                assert [call[-1] for call in client.calls if call[1] is None] == [0, 152, 52]
+                assert monitor.context_jobs[job["job_id"]]["complete"]
+            elif change in ("restart", "forged"):
+                with pytest.raises(bridge.BridgeError, match="history_sequence_invalid"):
+                    await recheck
+            else:
+                with pytest.raises(InboxError, match="inbox_context_stale"):
+                    await recheck
+                assert not monitor.context_jobs[job["job_id"]]["complete"]
+        finally:
+            monitor.inbox.close()
+
+    asyncio.run(scenario())

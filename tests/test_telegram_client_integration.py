@@ -150,9 +150,9 @@ def test_client_clarification_continuation_preserves_history_and_current_target(
                 prompt = next(
                     call["params"]["input"][0]["text"] for call in server.calls if call.get("method") == "turn/start"
                 )
-                assert str(bundle / "AGENTS.md") in prompt and str(bundle / "docs/agent/modules/B2.md") in prompt
+                assert str(bundle) in prompt and REVISION in prompt
                 assert "role=client" in prompt
-                assert "прочитай клиентский скилл из этого комплекта целиком" in prompt
+                assert "Только если комплект отсутствует или неполон" in prompt
                 assert (bundle / ".agents/skills/manage-autostop-client/SKILL.md").read_bytes() == (
                     source / ".agents/skills/manage-autostop-client/SKILL.md"
                 ).read_bytes()

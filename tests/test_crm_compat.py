@@ -180,3 +180,22 @@ def test_bootstrap_propagates_ledger_failure(crm, monkeypatch):
     result = server._tool_manager._tools["agent_bootstrap"].fn()
     assert not result["ok"] and result["status"] == "failed"
     assert result["warnings"] == ["synthetic_unavailable"]
+
+
+def test_crm_registration_never_replaces_the_shared_decorator_or_instruments_foreign_tools(tmp_path):
+    class SharedServer(FastMCP):
+        def __setattr__(self, name, value):
+            if name == "tool":
+                raise AssertionError("the server is shared")
+            super().__setattr__(name, value)
+
+    server = SharedServer("read-only-decorator")
+
+    @server.tool(name="crm_existing")
+    def existing():
+        return "unchanged"
+
+    previous = server._tool_manager.get_tool("crm_existing").fn
+    register_manager_memory_tools(server, store=StoreState(tmp_path / "state.sqlite3"), include_tools=CRM_DEPENDENCIES)
+    assert server._tool_manager.get_tool("crm_existing").fn is previous
+    assert set(server._tool_manager._tools) == CRM_DEPENDENCIES | {"crm_existing"}

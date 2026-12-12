@@ -4,6 +4,7 @@ import hashlib
 import json
 import re
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from typing import Any, ClassVar, Protocol
 
 from .action_contract import prepare_action_contract
@@ -13,6 +14,7 @@ from .storage import (
     STORE_QUOTE_CONDUCTOR_LEDGER_INTENT,
     STORE_QUOTE_CONDUCTOR_LEDGER_OPERATION,
     STORE_QUOTE_CONDUCTOR_LEDGER_WORKFLOW_ID,
+    STORE_QUOTE_CONDUCTOR_PHASES,
     StoreState,
 )
 from .store_owner_api import StoreOwnerApiClient
@@ -22,8 +24,9 @@ STORE_QUOTE_CONDUCTOR_FORMAT = "store_quote_conductor_v1"
 _HASH = re.compile(r"^[0-9a-f]{64}$")
 _IDENTIFIER = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{7,159}$")
 _WRITE_OPERATIONS = frozenset({"draft", "publish", "reopen", "order"})
-_OPERATIONS = frozenset(
+STORE_QUOTE_CONDUCTOR_OPERATIONS = frozenset(
     {
+        "price_preview",
         "start",
         "status",
         "evidence",
@@ -46,19 +49,14 @@ _EVIDENCE_FLAGS = frozenset(
     }
 )
 _EVIDENCE_LABEL = re.compile(r"^[a-z][a-z0-9_.:-]{0,79}$")
-_PHASES = frozenset(
+_STALE_EVIDENCE_ERRORS = frozenset(
     {
-        "new",
-        "evidence_ready",
-        "draft_saved",
-        "published",
-        "waiting_payment",
-        "revision_needed",
-        "handoff",
-        "declined",
-        "compensating",
+        "QUOTE_ESTIMATE_DELIVERY_EXPIRED",
+        "QUOTE_ESTIMATE_SOURCING_REQUIRED",
+        "QUOTE_ESTIMATE_SOURCING_CHANGED",
     }
 )
+_DELIVERY_TERM_ERRORS = _STALE_EVIDENCE_ERRORS | {"QUOTE_ESTIMATE_RELATIVE_DELIVERY_DATE"}
 
 
 @dataclass(frozen=True)
@@ -76,6 +74,9 @@ class QuoteEstimateSnapshot:
     published_snapshot_hash: str | None
     has_quote_offers: bool
     converted_order_ref_sha256: str | None
+    published_response_hash: str | None = None
+    order_under_review: bool = False
+    has_positions: bool = False
 
     def compact(self) -> dict[str, Any]:
         return {
@@ -319,6 +320,7 @@ class StoreQuoteOwnerApi:
             expected_revision=expected_revision,
             dry_run_proof=dry_run_proof,
             expected_plan_hash=str(summary.get("plan_hash") or "") or None,
+            _use_server_dry_run_revision=mode == "dry_run",
         )
 
     @staticmethod
@@ -366,15 +368,12 @@ class StoreQuoteConductor:
         mode: str = "apply",
     ) -> dict[str, Any]:
         normalized = str(operation or "").strip().casefold().replace("-", "_")
-        if normalized not in _OPERATIONS:
+        if normalized not in STORE_QUOTE_CONDUCTOR_OPERATIONS:
             return _error("store_quote_conductor_operation_invalid")
-        if normalized == "start":
-            return self._start(
-                quote_request_id=quote_request_id,
-                expected_revision=expected_revision,
-                idempotency_key=idempotency_key,
-                correlation_id=correlation_id,
-            )
+        if normalized == "price_preview":
+            if mode != "dry_run":
+                return _error("store_quote_price_preview_requires_dry_run")
+            return _price_preview(evidence)
         if normalized == "status":
             return self._status(run_id=run_id, quote_request_id=quote_request_id)
         if normalized in _WRITE_OPERATIONS:
@@ -393,8 +392,15 @@ class StoreQuoteConductor:
                 published_snapshot_hash=published_snapshot_hash,
                 mode=mode,
             )
-        if str(mode or "apply").strip().casefold() != "apply":
+        if str(mode or "").strip().casefold() != "apply":
             return _error("store_quote_conductor_ledger_operations_require_apply")
+        if normalized == "start":
+            return self._start(
+                quote_request_id=quote_request_id,
+                expected_revision=expected_revision,
+                idempotency_key=idempotency_key,
+                correlation_id=correlation_id,
+            )
         if normalized == "evidence":
             return self._record_evidence(
                 run_id=run_id,
@@ -509,7 +515,7 @@ class StoreQuoteConductor:
         if not executing.get("ok"):
             return _error(str(executing.get("error")), run=run)
         run = executing["run"]
-        if _phase(run) not in {"new", "revision_needed"}:
+        if _phase(run) not in {"new", "revision_needed", "evidence_ready", "draft_saved"}:
             return _error("store_quote_conductor_evidence_phase_invalid", run=run, status="conflict")
         assessment = assess_quote_evidence(evidence)
         if not assessment["ok"]:
@@ -519,6 +525,7 @@ class StoreQuoteConductor:
             phase="evidence_ready",
             technical={
                 "evidence_hash": str(assessment["evidence_hash"]),
+                "entries_hash": None,
                 "counts": {"offers": int(assessment["offer_count"])},
             },
         )
@@ -557,10 +564,12 @@ class StoreQuoteConductor:
         run = self._require_active_run(run_id, quote_request_id, expected_state_version)
         if not run.get("ok"):
             return _error(str(run.get("error")))
-        executing = self._ensure_executing(run)
-        if not executing.get("ok"):
-            return _error(str(executing.get("error")), run=run)
-        run = executing["run"]
+        preview = str(mode).strip().casefold() == "dry_run"
+        if not preview:
+            executing = self._ensure_executing(run)
+            if not executing.get("ok"):
+                return _error(str(executing.get("error")), run=run)
+            run = executing["run"]
         if _sha256(expected_revision) != _checkpoint_value(run, "expected_revision_sha256"):
             return _error("store_quote_conductor_expected_revision_stale", run=run, status="conflict")
         phase_error = _write_phase_error(operation, _phase(run))
@@ -584,8 +593,15 @@ class StoreQuoteConductor:
         if before.updated_at != expected_revision:
             return _error("store_quote_conductor_expected_revision_stale", run=run, status="conflict")
         conflict_reason = _snapshot_handoff_reason(before)
+        if conflict_reason and preview:
+            return _error(conflict_reason, run=run, status="conflict")
         if conflict_reason:
             return self._handoff_from_run(run, reason=conflict_reason)
+        if operation == "publish" and (
+            before.has_positions != bool(request["contract_changes"]["entries_count"])
+            or before.entries_hash != request["contract_changes"]["entries_sha256"]
+        ):
+            return _error("store_quote_conductor_draft_mismatch", run=run, status="conflict")
         action_name = _contract_action(operation)
         dry_contract = self._contract(
             action=action_name,
@@ -609,8 +625,8 @@ class StoreQuoteConductor:
         )
         proof = _dry_run_proof(dry_result)
         if proof is None:
-            return _error(_result_error_code(dry_result, "store_quote_conductor_dry_run_failed"), run=run)
-        if str(mode).strip().casefold() == "dry_run":
+            return self._failed_preflight(run, operation, dry_result, preview=preview)
+        if preview:
             return _envelope(
                 ok=True,
                 status="planned",
@@ -646,10 +662,31 @@ class StoreQuoteConductor:
         if not readback["ok"]:
             return self._compensating(run, operation=operation, error_code="store_quote_conductor_readback_failed")
         after: QuoteEstimateSnapshot = readback["snapshot"]
-        if not _write_readback_matches(operation, before, after, request):
-            return self._compensating(run, operation=operation, error_code="store_quote_conductor_readback_mismatch")
-        if not applied.get("ok") and not _apply_outcome_uncertain(applied):
-            return _error(_result_error_code(applied, "store_quote_conductor_apply_failed"), run=run)
+        failure = self._write_verification_failure(run, operation, request, applied, before, after)
+        if failure is not None:
+            return failure
+        return self._record_verified_write(run, operation, quote_request_id, after, request, apply_contract)
+
+    def _failed_preflight(
+        self, run: dict[str, Any], operation: str, dry_result: dict[str, Any], *, preview: bool
+    ) -> dict[str, Any]:
+        code = _http_delivery_term_rejection(dry_result) or _result_error_code(
+            dry_result, "store_quote_conductor_dry_run_failed"
+        )
+        if not preview and code in _DELIVERY_TERM_ERRORS:
+            return self._delivery_term_rejection(run, operation=operation, code=code)
+        stale_revision = code == "store_owner_expected_revision_stale" and dry_result.get("status") == "conflict"
+        return _error(code, run=run, status="conflict" if stale_revision else "blocked")
+
+    def _record_verified_write(
+        self,
+        run: dict[str, Any],
+        operation: str,
+        quote_request_id: str,
+        after: QuoteEstimateSnapshot,
+        request: dict[str, Any],
+        apply_contract: dict[str, Any],
+    ) -> dict[str, Any]:
         phase, technical = _post_write_state(operation, after, request)
         technical.update(
             {
@@ -657,18 +694,59 @@ class StoreQuoteConductor:
                 "request_fingerprint": _sha256(_canonical_json(request["contract_changes"])),
             }
         )
-        if phase == "waiting_payment":
-            technical["verification"] = _technical_review(run, outcome="waiting_payment")
+        if operation == "order":
+            technical["verification"] = _technical_review(run, outcome=phase)
         checkpoint = self._checkpoint(run, phase=phase, expected_revision=after.updated_at, technical=technical)
         if not checkpoint.get("ok"):
             return self._compensating(run, operation=operation, error_code="store_quote_conductor_checkpoint_failed")
         current = self._get_run(int(run["id"]), quote_request_id)
-        return _envelope(
-            ok=True,
-            status="executing",
-            run=current if current.get("ok") else run,
-            technical={"operation": operation, "readback_verified": True},
+        if not current.get("ok"):
+            return self._compensating(run, operation=operation, error_code="store_quote_conductor_checkpoint_failed")
+        result = (
+            self._complete_from_run(current, phase=phase)
+            if phase == "decline_published"
+            else _envelope(ok=True, status="executing", run=current)
         )
+        if result.get("ok"):
+            result["summary"].update(
+                operation=operation, readback_verified=True, revision_sha256=_sha256(after.updated_at)
+            )
+            result["verification"]["readback_verified"] = True
+        return result
+
+    def _write_verification_failure(
+        self,
+        run: dict[str, Any],
+        operation: str,
+        request: dict[str, Any],
+        applied: dict[str, Any],
+        before: QuoteEstimateSnapshot,
+        after: QuoteEstimateSnapshot,
+    ) -> dict[str, Any] | None:
+        apply_error = None
+        if not applied.get("ok"):
+            if not _apply_outcome_uncertain(applied):
+                apply_error = _result_error_code(applied, "store_quote_conductor_apply_failed")
+            rejection = _http_delivery_term_rejection(applied) or apply_error
+            if rejection is not None and rejection in _DELIVERY_TERM_ERRORS and after == before:
+                return self._delivery_term_rejection(run, operation=operation, code=rejection)
+        if not _write_readback_matches(operation, before, after, request):
+            return self._compensating(run, operation=operation, error_code="store_quote_conductor_readback_mismatch")
+        return _error(apply_error, run=run) if apply_error else None
+
+    def _delivery_term_rejection(self, run: dict[str, Any], *, operation: str, code: str) -> dict[str, Any]:
+        if operation == "draft" and code in _STALE_EVIDENCE_ERRORS:
+            checkpoint = self._checkpoint(
+                run,
+                phase="revision_needed",
+                technical={"evidence_hash": None, "entries_hash": None, "counts": None},
+            )
+            current = self._get_run(int(run["id"]), None)
+            if current.get("ok"):
+                run = current
+            if not checkpoint.get("ok"):
+                code = str(checkpoint.get("error") or "store_quote_conductor_checkpoint_failed")
+        return _error(code, run=run, status="conflict")
 
     def _invoke_write(
         self,
@@ -794,6 +872,8 @@ class StoreQuoteConductor:
         run = self._require_active_run(run_id, quote_request_id, expected_state_version)
         if not run.get("ok"):
             return _error(str(run.get("error")))
+        if _phase(run) not in {"new", "revision_needed", "evidence_ready", "draft_saved"}:
+            return _error("store_quote_conductor_decline_phase_invalid", run=run, status="conflict")
         return self._complete_from_run(run, phase="declined")
 
     def _complete_from_run(
@@ -973,7 +1053,7 @@ class StoreQuoteConductor:
             if expected_revision is not None
             else _checkpoint_value(run, "expected_revision_sha256")
         )
-        if phase not in _PHASES or _HASH.fullmatch(revision_sha256) is None:
+        if phase not in STORE_QUOTE_CONDUCTOR_PHASES or _HASH.fullmatch(revision_sha256) is None:
             return {"ok": False, "error": "store_quote_conductor_checkpoint_invalid"}
         checkpoint = {
             key: value
@@ -1024,6 +1104,8 @@ def assess_quote_evidence(evidence: dict[str, Any] | None) -> dict[str, Any]:
     """Validate a compact factual review without prescribing the recommendation."""
 
     value = _mapping(evidence)
+    if type(value.get("offer_count")) is int and value == {"offer_count": 0, "recommendation_basis": "no_offer"}:
+        return {"ok": True, "evidence_hash": _sha256(_canonical_json(value)), "offer_count": 0}
     allowed = set(_EVIDENCE_FLAGS) | {"offer_count", "handoff_reasons", "recommendation_basis"}
     if set(value).difference(allowed):
         return {"ok": False, "error_code": "store_quote_conductor_evidence_fields_invalid"}
@@ -1080,10 +1162,26 @@ def _write_request(
         if (
             entries is None
             or coverage is None
-            or not _valid_estimate_rows(entries)
+            or (entries != [] and not _valid_estimate_rows(entries))
             or not _valid_estimate_rows(coverage)
         ):
             return {"ok": False, "error_code": "store_quote_conductor_estimate_draft_invalid"}
+        no_offer = _mapping(saved.get("counts")).get("offers") == 0
+        if entries and not any(row.get("type") == "position" for row in entries):
+            return {"ok": False, "error_code": "store_quote_conductor_estimate_draft_invalid"}
+        if no_offer != (entries == []) or (
+            no_offer
+            and not all(
+                row.get("state") == "DECLINED"
+                and isinstance(row.get("clientReason"), str)
+                and row["clientReason"].strip()
+                and row.get("requestItemId")
+                for row in coverage
+            )
+        ):
+            return {"ok": False, "error_code": "store_quote_conductor_estimate_draft_invalid"}
+        if any(row.get("type") == "position" and not str(row.get("sourcingProof") or "").strip() for row in entries):
+            return {"ok": False, "error_code": "store_quote_conductor_sourcing_proof_required"}
         evidence_hash = str(saved.get("evidence_hash") or "")
         if _HASH.fullmatch(evidence_hash) is None:
             return {"ok": False, "error_code": "store_quote_conductor_evidence_required"}
@@ -1110,7 +1208,7 @@ def _write_request(
             "ok": True,
             "customer_response": customer_response,
             "contract_changes": {
-                "entries_count": int(_mapping(saved.get("counts")).get("entries") or 1),
+                "entries_count": int(_mapping(saved.get("counts")).get("entries", 1)),
                 "entries_sha256": entries_hash,
                 "customer_response_sha256": _sha256(customer_response),
                 "provenance": "AUTOSTOP_MANAGER",
@@ -1176,18 +1274,24 @@ def _snapshot_from_data(value: Any, *, quote_request_id: str) -> QuoteEstimateSn
     snapshot_hash = str(estimate_data.get("publishedSnapshotHash") or "").strip() or None
     if snapshot_hash is not None and _HASH.fullmatch(snapshot_hash) is None:
         raise ValueError("published snapshot hash")
+    response_hash = estimate_data.get("publishedResponseHash")
+    if response_hash is not None and (not isinstance(response_hash, str) or _HASH.fullmatch(response_hash) is None):
+        raise ValueError("published response hash")
     return QuoteEstimateSnapshot(
         updated_at=updated_at,
         status=status,
         provenance=provenance,
         entries_hash=_estimate_entries_contract_hash(entries),
         entries_count=len(entries),
+        has_positions=any(_mapping(row).get("type") == "position" for row in entries),
         coverage_hash=_estimate_coverage_contract_hash(coverage),
         coverage_count=len(coverage),
         warranty_present=_published_warranty_present(entries),
         published_snapshot_hash=snapshot_hash,
         has_quote_offers=bool(payload["hasQuoteOffers"]),
         converted_order_ref_sha256=_optional_ref_hash(payload.get("convertedOrderId")),
+        published_response_hash=response_hash,
+        order_under_review=payload.get("convertedOrderStatus") == "UNDER_REVIEW",
     )
 
 
@@ -1212,12 +1316,21 @@ def _write_readback_matches(
             and snapshot.coverage_hash == changes.get("coverage_sha256")
         )
     if operation == "publish":
+        changes = _mapping(request.get("contract_changes"))
+        # Store trims the published text. The request and its contract hash retain the original.
+        expected_response_hash = _sha256(request["customer_response"].strip())
         return (
             snapshot.provenance == "AUTOSTOP_MANAGER"
-            and snapshot.entries_hash == _mapping(request.get("contract_changes")).get("entries_sha256")
-            and snapshot.warranty_present
+            and snapshot.entries_hash == changes.get("entries_sha256")
+            and _valid_hash_match(snapshot.published_response_hash, expected_response_hash)
             and _HASH.fullmatch(str(snapshot.published_snapshot_hash or "")) is not None
-            and snapshot.status == "WAITING_FOR_APPROVAL"
+            and (
+                snapshot.status == "DECLINED"
+                and snapshot.coverage_count > 0
+                and snapshot.entries_hash == _estimate_entries_contract_hash([])
+                if changes.get("entries_count") == 0
+                else snapshot.warranty_present and snapshot.status == "WAITING_FOR_APPROVAL"
+            )
         )
     if operation == "reopen":
         return snapshot.published_snapshot_hash is None and snapshot.status == "WAITING_FOR_QUOTE"
@@ -1243,15 +1356,19 @@ def _post_write_state(
             },
         )
     if operation == "publish":
-        return "published", {"published_snapshot_hash": str(snapshot.published_snapshot_hash)}
+        return ("decline_published" if snapshot.status == "DECLINED" else "published"), {
+            "published_snapshot_hash": str(snapshot.published_snapshot_hash)
+        }
     if operation == "reopen":
         return "revision_needed", {"published_snapshot_hash": ""}
-    return "waiting_payment", {"quote_snapshot_hash": str(snapshot.published_snapshot_hash)}
+    return ("order_under_review" if snapshot.order_under_review else "order_created"), {
+        "quote_snapshot_hash": str(snapshot.published_snapshot_hash)
+    }
 
 
 def _write_phase_error(operation: str, phase: str) -> str | None:
     allowed = {
-        "draft": {"evidence_ready", "revision_needed", "draft_saved"},
+        "draft": {"evidence_ready"},
         "publish": {"draft_saved"},
         "reopen": {"published", "revision_needed"},
         "order": {"published"},
@@ -1300,20 +1417,19 @@ def _valid_estimate_rows(value: Any) -> bool:
 
 
 def _valid_customer_response(value: str) -> bool:
-    normalized = str(value or "").strip()
-    return 1 <= len(normalized) <= 2_000
+    return isinstance(value, str) and len(value) <= 500 and bool(value.strip())
 
 
 def _phase(run: dict[str, Any]) -> str:
     value = str(_mapping(run.get("checkpoint")).get("phase") or "new")
-    return value if value in _PHASES else "new"
+    return value if value in STORE_QUOTE_CONDUCTOR_PHASES else "new"
 
 
 def _checkpoint_value(run: dict[str, Any], key: str) -> str:
     return str(_mapping(run.get("checkpoint")).get(key) or "")
 
 
-def _valid_hash_match(value: str, expected: str) -> bool:
+def _valid_hash_match(value: str | None, expected: str) -> bool:
     return _HASH.fullmatch(str(value or "")) is not None and str(value) == str(expected)
 
 
@@ -1330,6 +1446,15 @@ def _dry_run_proof(result: dict[str, Any]) -> str | None:
 
 def _apply_outcome_uncertain(result: dict[str, Any]) -> bool:
     return _mapping(result.get("meta")).get("outcome_uncertain") is True
+
+
+def _http_delivery_term_rejection(result: dict[str, Any]) -> str | None:
+    error_code = _mapping(result.get("error")).get("code")
+    if error_code in ("store_owner_outcome_uncertain", "store_owner_http_rejected"):
+        code = _mapping(result.get("meta")).get("http_error_code")
+        if isinstance(code, str) and code in _DELIVERY_TERM_ERRORS:
+            return code
+    return None
 
 
 def _result_error_code(result: dict[str, Any], fallback: str) -> str:
@@ -1389,6 +1514,19 @@ def _estimate_entries_contract_hash(entries: Any) -> str:
                 "warranty": "",
                 "source": source,
             }
+            proof = raw.get("sourcingProof")
+            if proof is not None:
+                position["sourcingProof"] = proof
+            deadline = raw.get("deliveryValidUntil")
+            if deadline is not None and (proof is None or proof == "other"):
+                # Both the input and the Store's UTC readback bind the same instant.
+                try:
+                    parsed_deadline = datetime.fromisoformat(deadline)
+                    if parsed_deadline.utcoffset() is not None:
+                        deadline = parsed_deadline.astimezone(UTC).isoformat()
+                except (TypeError, ValueError, OverflowError):
+                    pass  # The Store validates request fields before accepting the draft.
+                position["deliveryValidUntil"] = deadline
             if source == "conversation_added":
                 position["conversationContextHash"] = str(raw.get("conversationContextHash") or "").strip().casefold()
             else:
@@ -1464,6 +1602,43 @@ def _owner_error(code: str) -> dict[str, Any]:
     }
 
 
+def _price_preview(evidence: dict[str, Any] | None) -> dict[str, Any]:
+    """F4 per unit in RUB. Return an exact ratio without picking a rounding rule."""
+    fields = ("purchase", "delivery", "expenses")
+    if not isinstance(evidence, dict) or set(evidence) != set(fields):
+        return _error("store_quote_price_inputs_required")
+    cost = 0
+    for key in fields:
+        value = evidence[key]
+        if not isinstance(value, (int, str)) or isinstance(value, bool):
+            return _error("store_quote_price_input_invalid")
+        if isinstance(value, int) and not 0 <= value < 10**10:
+            return _error("store_quote_price_input_invalid")
+        match = re.fullmatch(r"([0-9]{1,10})(?:[.]([0-9]{1,2}))?", str(value))
+        if not match:
+            return _error("store_quote_price_input_invalid")
+        amount = int(match[1]) * 100 + int((match[2] or "").ljust(2, "0"))
+        if key == "purchase" and amount == 0:
+            return _error("store_quote_price_input_invalid")
+        cost += amount
+    lower, remainder = divmod(cost * 10, 7)
+    return agent_envelope(
+        ok=True,
+        status="dry_run",
+        summary={
+            "currency": "RUB",
+            "unit_cost_kopecks": cost,
+            "margin_percent": 30,
+            "price_kopecks": lower if not remainder else None,
+            "lower_kopecks": lower,
+            "upper_kopecks": lower + bool(remainder),
+            "rounding_required": bool(remainder),
+        },
+        warnings=["rounding_required"] if remainder else [],
+        next_actions=[],
+    )
+
+
 def _error(
     code: str,
     *,
@@ -1505,17 +1680,21 @@ def _envelope(
         run_id=int(item["id"]) if type(item.get("id")) is int else None,
         summary=summary,
         warnings=warnings or [],
-        next_actions=_next_actions(checkpoint, status),
+        next_actions=_next_actions(checkpoint, status, summary.get("error_code")),
         meta={"conductor_format": STORE_QUOTE_CONDUCTOR_FORMAT},
     )
 
 
-def _next_actions(checkpoint: dict[str, Any], status: str) -> list[str]:
+def _next_actions(checkpoint: dict[str, Any], status: str, error_code: str | None = None) -> list[str]:
     phase = str(checkpoint.get("phase") or "")
     if status == "handoff" or phase == "handoff":
         return ["human_review_required"]
-    if phase == "waiting_payment":
-        return ["human_payment_confirmation_required"]
+    if error_code in _DELIVERY_TERM_ERRORS:
+        return ["reopen_estimate" if phase == "published" else "refresh_evidence_and_replace_estimate"]
+    if phase in {"waiting_payment", "order_created", "order_under_review"}:
+        return ["verify_exact_order_fulfillment_and_payment_status"]
+    if phase == "declined":
+        return ["local_closure_only_no_store_publication"]
     if phase == "revision_needed":
         return ["refresh_evidence_and_replace_estimate"]
     if phase == "evidence_ready":
