@@ -55,7 +55,9 @@ async def backpressured_subscription(monitor):
 
             writer.drain = drain
             connected.set_result(SimpleNamespace(task=asyncio.current_task(), reader=reader, writer=writer))
-            await bridge._serve_client(object(), object(), reader, writer, inbound_monitor=monitor)
+            await bridge._serve_client(
+                object(), SimpleNamespace(client_uid=None), reader, writer, inbound_monitor=monitor
+            )
 
         server = await asyncio.start_unix_server(handler, path=str(path))
         peer = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -144,7 +146,9 @@ def test_normal_subscription_frames_and_heartbeats_outlive_frame_budget(monkeypa
 
             async def handler(reader, writer):
                 connected.set_result(asyncio.current_task())
-                await bridge._serve_client(object(), object(), reader, writer, inbound_monitor=monitor)
+                await bridge._serve_client(
+                    object(), SimpleNamespace(client_uid=None), reader, writer, inbound_monitor=monitor
+                )
 
             server = await asyncio.start_unix_server(handler, path=str(path))
             writer = task = None

@@ -102,7 +102,9 @@ def test_normal_read_response_closes_once_without_abort(monkeypatch):
             return expected
 
         monkeypatch.setattr(bridge, "_handle_operation", operation)
-        await bridge._serve_client(object(), object(), request_reader({"operation": "read"}), writer)
+        await bridge._serve_client(
+            object(), SimpleNamespace(client_uid=None), request_reader({"operation": "read"}), writer
+        )
         assert json.loads(writer.output) == expected
         assert writer.closed and writer.close_calls == writer.wait_calls == 1
         assert writer.aborts == 0
@@ -123,7 +125,7 @@ def test_subscription_return_still_uses_outer_rpc_cleanup(monkeypatch, active_mo
         monkeypatch.setattr(bridge, "_serve_job_subscription", subscription)
         await bridge._serve_client(
             object(),
-            object(),
+            SimpleNamespace(client_uid=None),
             request_reader({"operation": "job_subscribe", "heartbeat": True}),
             writer,
             inbound_monitor=monitor,
@@ -142,7 +144,9 @@ def test_real_subscription_eof_releases_waiters_before_bounded_close(monkeypatch
         reader = request_reader({"operation": "job_subscribe", "heartbeat": True})
         reader.feed_eof()
         before = asyncio.all_tasks()
-        await asyncio.wait_for(bridge._serve_client(object(), object(), reader, writer, inbound_monitor=monitor), 1)
+        await asyncio.wait_for(
+            bridge._serve_client(object(), SimpleNamespace(client_uid=None), reader, writer, inbound_monitor=monitor), 1
+        )
         assert json.loads(writer.output) == {"ok": True, "generation": 17, "heartbeat": False}
         assert not monitor.subscribers
         assert writer.closed and writer.aborts == 1
@@ -180,7 +184,9 @@ def test_real_subscription_cancellation_releases_owned_waiters_and_propagates(
         reader = Reader()
         reader.feed_data(b'{"operation":"job_subscribe","heartbeat":true}\n')
         before = asyncio.all_tasks()
-        task = asyncio.create_task(bridge._serve_client(object(), object(), reader, writer, inbound_monitor=monitor))
+        task = asyncio.create_task(
+            bridge._serve_client(object(), SimpleNamespace(client_uid=None), reader, writer, inbound_monitor=monitor)
+        )
         try:
             await asyncio.wait_for(frame_sent.wait(), 1)
             assert monitor.subscribers and reader._waiter is not None
@@ -211,7 +217,7 @@ def test_external_cancellation_closes_writer_and_propagates(monkeypatch, phase):
             return {"ok": True}
 
         monkeypatch.setattr(bridge, "_handle_operation", operation)
-        task = asyncio.create_task(bridge._serve_client(object(), object(), reader, writer))
+        task = asyncio.create_task(bridge._serve_client(object(), SimpleNamespace(client_uid=None), reader, writer))
         try:
             if phase == "cleanup":
                 await asyncio.wait_for(writer.waiting.wait(), 1)
@@ -249,7 +255,7 @@ def test_cancelled_active_rpc_keeps_receipt_work_in_effect_lane(monkeypatch):
         task = asyncio.create_task(
             bridge._serve_client(
                 object(),
-                object(),
+                SimpleNamespace(client_uid=None),
                 request_reader({"operation": "send", "mode": "apply", "job_id": "synthetic-job"}),
                 writer,
             )
@@ -302,7 +308,7 @@ def test_backpressured_unix_response_releases_handler_without_peer_close(tmp_pat
 
             writer.write = write
             connected.set_result((asyncio.current_task(), writer, observed))
-            await bridge._serve_client(object(), object(), reader, writer)
+            await bridge._serve_client(object(), SimpleNamespace(client_uid=None), reader, writer)
 
         server = await asyncio.start_unix_server(handler, path=str(path))
         peer = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)

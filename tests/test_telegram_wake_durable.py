@@ -725,9 +725,17 @@ def test_selected_worker_config_is_atomic_pinned_and_keeps_owner_thread(
     monkeypatch.setattr(wake.WakeConfig, "load", classmethod(lambda cls, path=config_path: original_load(path)))
     calls = []
 
-    class FakeApp:
+    class FakeApp(wake.AppServer):
         def __init__(self, config):
-            self.config = config
+            super().__init__(config)
+            self.resumed_settings = {
+                "model": "existing-model",
+                "modelProvider": "synthetic",
+                "serviceTier": None,
+                "approvalPolicy": "never",
+                "approvalsReviewer": "user",
+                "sandbox": {"type": "readOnly", "networkAccess": False},
+            }
             self.resumed_model = "existing-model"
 
         async def connect(self):
@@ -802,6 +810,11 @@ def test_selected_worker_config_is_atomic_pinned_and_keeps_owner_thread(
                 "cwd": wake.PROJECT_DIR,
                 "ephemeral": False,
                 "model": "existing-model",
+                "modelProvider": "synthetic",
+                "serviceTier": None,
+                "approvalPolicy": "never",
+                "approvalsReviewer": "user",
+                "sandbox": "read-only",
                 "config": {"project_doc_max_bytes": 0, "skills.include_instructions": False},
             },
         ) in calls
