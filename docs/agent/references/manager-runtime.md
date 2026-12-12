@@ -286,6 +286,8 @@ CLI не создаёт старый E4 cache и не предоставляет
 | Скрипт | Вход и эффект |
 | --- | --- |
 | `scripts/doctor.sh` | Wrapper передаёт аргументы в `doctor`; обычный режим read-only, `--full` требует одноразовой среды. |
+| `scripts/migrate-work-telegram-receipts.py` | Перенос квитанций одной учётной записи. Только при остановленном мосте, паузе исполнения и отсутствии активных слотов. После резервирования укажи физический `--state-dir` и `--to sqlite`. Перед возвратом старой версии выполни `--to json` и сверь число записей. |
+| `scripts/prepare-recovery.py` | Офлайн-подготовка копий. `inventory` сверяет версии, `catalog` создаёт архив, `seal` шифрует комплект с проверкой отпечатка сертификата. Доставка, ротация и пробное восстановление выполняются отдельно. |
 | `scripts/release-gates.sh` | Локальные проверки с disposable данными, не deploy. |
 | `scripts/refresh-manager-runtime-workspace.py` | `plan --output PRIVATE_JSON` проверяет clean tracked workspace, sealed current и effective Python. `apply --plan PRIVATE_JSON --expected-old-head SHA --receipt-dir NEW_PRIVATE_DIR [--remove-legacy-venv]` заменяет только проверенные source entries aliases, сохраняя data/env/Git и обычные Git-control файлы; удаление старой physical venv требует отдельного флага. Службы не перезапускает, приложение не выпускает, локальную ops-ветку не публикует. После commit ошибка cleanup сохраняет исправные aliases и точный остаток staging в receipt. |
 | `scripts/check-e2-branch-coverage.py` | Читает coverage JSON; требует 82% ветвей исторического E2 gate для catalog_clients/vin_oem_resolver/benchmark, не меняет данные. |
