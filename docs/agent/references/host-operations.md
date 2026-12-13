@@ -52,3 +52,7 @@ Manager подтверждается `REVISION`, `MANIFEST.sha256` и cwd акт
 Хранятся текущие версии приложений и необходимые runtime, без обязательного previous-комплекта: [disk-maintenance.md](disk-maintenance.md). Технические логи — три дня; существующий daily logrotate hook ограничивает download caches и Docker build cache по 1 GiB. Данные CRM/Store, полезная незавершённая работа, инструменты и CI сохраняются. После выпуска сверяй actual paths/images и обновляй policy; старые backup roots не возвращай из legacy-шаблона.
 
 Порядок обновления ОС, выпуска приложений и восстановления — в [инструкции M2](m2-server-update.md).
+
+## Туннель Qwen на MNG1
+
+[Правила и диагностика Qwen](qwen-delegation.md) для доверенного чата владельца Manager.

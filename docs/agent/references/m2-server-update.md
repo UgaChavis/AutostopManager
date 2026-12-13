@@ -451,3 +451,7 @@ Manager — `scripts/release-gates.sh` с одноразовой БД; CRM — `
 затем `--full`, если этот scope и workflow разрешены.
 При failed backup/rollback, обязательном CI или неверном target SHA
 выпуск останавливается.
+
+## Выпуск и отключение Qwen
+
+[Правила и диагностика Qwen](qwen-delegation.md) для доверенного чата владельца Manager.
