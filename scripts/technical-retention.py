@@ -108,21 +108,22 @@ def python_runs_pip(arguments: list[str]) -> bool:
     index = 0
     while index < len(arguments):
         argument = arguments[index]
-        if argument == "-m":
-            return index + 1 < len(arguments) and arguments[index + 1] == "pip"
-        if argument.startswith("-m"):
-            return argument[2:] == "pip"
+        if not argument.startswith("-"):
+            return bool(PIP_ENTRY.fullmatch(Path(argument).name))
         if argument == "--":
             return index + 1 < len(arguments) and bool(PIP_ENTRY.fullmatch(Path(arguments[index + 1]).name))
-        if argument.startswith("-") and len(argument) > 1 and set(argument[1:]) <= set("bBdEiIOPqsSuvx"):
-            index += 1
-        elif argument in {"-W", "-X", "--check-hash-based-pycs"}:
+        # Python accepts clustered switches such as -IBm pip and -Bmpip.
+        option = argument[1:].lstrip("bBdEiIOPqsSuvx")
+        if option.startswith("m"):
+            module = option[1:] or (arguments[index + 1] if index + 1 < len(arguments) else None)
+            return module == "pip"
+        if option in {"W", "X"} or argument == "--check-hash-based-pycs":
             index += 2
-        elif argument.startswith(("-W", "-X")):
+        elif argument != "-" and (not option or option.startswith(("W", "X"))):
             index += 1
         else:
-            # -c, stdin, other scripts and unknown options stop operand parsing.
-            return not argument.startswith("-") and bool(PIP_ENTRY.fullmatch(Path(argument).name))
+            # -c, stdin and unknown options stop operand parsing.
+            return False
     return False
 
 
