@@ -232,11 +232,19 @@ class GuardedReader:
 
 
 def archive(
-    source: Path, destination: Path, *, crm: bool = False, exclude: set[str] | None = None, guard=lambda: None
+    source: Path,
+    destination: Path,
+    *,
+    crm: bool = False,
+    exclude: set[str] | None = None,
+    guard=lambda: None,
+    expected_hashes: dict[str, str] | None = None,
 ) -> dict[str, int]:
     files = entries(source, crm=crm, exclude=exclude)
     regular = {name: path for name, path in files.items() if not (crm and name in CRM_SQLITES)}
-    before = {name: digest(path, guard) for name, path in regular.items()}
+    before = expected_hashes
+    if before is None:
+        before = {name: digest(path, guard) for name, path in regular.items()}
     with tarfile.open(destination, "w:gz", compresslevel=1) as target:
         for name, path in sorted(regular.items()):
             guard()

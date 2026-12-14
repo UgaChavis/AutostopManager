@@ -264,3 +264,22 @@ def test_sqlite_receipt_must_match_both_indexes(snapshots, raw):
         db.commit()
     with pytest.raises(ValueError, match="inbox_receipt_store_invalid"):
         recovery.check_snapshots(snapshots)
+
+
+def test_catalog_rejects_changed_source_before_publication(tmp_path, monkeypatch):
+    source = tmp_path / "catalog"
+    vault = tmp_path / "vault"
+    source.mkdir()
+    vault.mkdir(mode=0o700)
+    article = source / "article"
+    article.write_bytes(b"original")
+    archive = recovery.backup.archive
+
+    def change_then_archive(*args, **kwargs):
+        article.write_bytes(b"modified")
+        return archive(*args, **kwargs)
+
+    monkeypatch.setattr(recovery.backup, "archive", change_then_archive)
+    with pytest.raises(recovery.backup.BackupError, match="backup_source_changed"):
+        recovery.catalog(source, vault)
+    assert not list(vault.iterdir())

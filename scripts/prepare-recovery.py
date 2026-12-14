@@ -44,8 +44,7 @@ def catalog(source, destination):
     if not reused:
         with tempfile.TemporaryDirectory(dir=destination) as stage:
             path = Path(stage) / "catalog.tar.gz"
-            backup.archive(source, path)
-            require(backup.archive_hashes(path) == hashes, "catalog_changed")
+            backup.archive(source, path, expected_hashes=hashes)
             backup.sync(path)
             os.link(path, output)
             backup.sync(destination)
