@@ -289,8 +289,6 @@ CLI не создаёт старый E4 cache и не предоставляет
 | `scripts/migrate-work-telegram-receipts.py` | Перенос квитанций одной учётной записи. Только при остановленном мосте, паузе исполнения и отсутствии активных слотов. После резервирования укажи физический `--state-dir` и `--to sqlite`. Перед возвратом старой версии выполни `--to json` и сверь число записей. |
 | `scripts/prepare-recovery.py` | Офлайн-подготовка копий. `inventory` сверяет версии, `catalog` создаёт архив, `seal` шифрует комплект с проверкой отпечатка сертификата. Доставка, ротация и пробное восстановление выполняются отдельно. |
 | `scripts/release-gates.sh` | Локальные проверки с disposable данными, не deploy. |
-| `scripts/qwen-worker` | Вход для доверенного чата владельца Manager. Команды run, status, history, stats, enable и disable описаны в [правилах делегирования](qwen-delegation.md). |
-| `scripts/qwen-worker.py` | Исполнитель CLI. Проверяет Strata, блокирует единственный слот, ведёт локальную статистику и сообщает Codex о необходимости продолжить работу самостоятельно. Запускается через scripts/qwen-worker. |
 | `scripts/refresh-manager-runtime-workspace.py` | `plan --output PRIVATE_JSON` проверяет clean tracked workspace, sealed current и effective Python. `apply --plan PRIVATE_JSON --expected-old-head SHA --receipt-dir NEW_PRIVATE_DIR [--remove-legacy-venv]` заменяет только проверенные source entries aliases, сохраняя data/env/Git и обычные Git-control файлы; удаление старой physical venv требует отдельного флага. Службы не перезапускает, приложение не выпускает, локальную ops-ветку не публикует. После commit ошибка cleanup сохраняет исправные aliases и точный остаток staging в receipt. |
 | `scripts/check-e2-branch-coverage.py` | Читает coverage JSON; требует 82% ветвей исторического E2 gate для catalog_clients/vin_oem_resolver/benchmark, не меняет данные. |
 | `scripts/check-automotive-catalog.py` | Disposable state: сверяет registry, exact native schemas, все 43 PartsAPI и MD references; providers не вызывает. |
@@ -374,7 +372,3 @@ UUID-поиск, история и последняя сводка находя�
 При неизвестном исходе сначала проверь или повтори исходные UUID, девять полей и token. Не меняй UUID или тело, чтобы обойти неизвестный результат. Точный повтор уже принятого UUID, включая его допустимые формы, проходит и с прежним token, не заменяя более новое состояние. Ранее принятая pending-запись восстанавливается независимо от token нового запроса.
 
 Защита действует для согласованно использующих token писателей. Старые вызовы без token сохраняют полную замену состояния; прямые редакторы вне блокировки также не защищены. Скрипт не объединяет текст автоматически и не повторяет устаревшее тело после конфликта.
-
-## Локальный исполнитель Qwen
-
-[Правила и диагностика Qwen](qwen-delegation.md) для доверенного чата владельца Manager.
