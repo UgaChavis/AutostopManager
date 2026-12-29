@@ -97,7 +97,7 @@ class _QuoteGateway:
     def replace_estimate_draft(self, **kwargs) -> dict:
         self.calls.append(("replace", deepcopy(kwargs)))
         if kwargs["mode"] == "apply":
-            self.revision = "revision-2"
+            self.revision = f"revision-{int(self.revision.removeprefix('revision-')) + 1}"
             self.status = "WAITING_FOR_QUOTE"
             self.estimate = {
                 # Mirror the owner API's canonical readback: browser-style
@@ -479,6 +479,48 @@ def test_replacing_a_saved_draft_requires_renewed_evidence(tmp_path):
 
     saved_again = conductor.execute(operation="draft", **scope, expected_state_version=version, **replacement)
     assert saved_again["summary"]["phase"] == "draft_saved", saved_again
+    assert gateway.revision != replacement["expected_revision"]
+
+
+@pytest.mark.parametrize("lost_reply", [False, True])
+def test_conductor_cannot_verify_replacement_from_the_existing_draft(tmp_path, monkeypatch, lost_reply):
+    conductor, gateway, store = _conductor(tmp_path)
+    gateway.replace_estimate_draft(mode="apply", entries=deepcopy(_ENTRIES), coverage=deepcopy(_COVERAGE))
+    ready = _evidence_ready(conductor)
+    gateway.calls.clear()
+    replace = gateway.replace_estimate_draft
+
+    def unchanged(**kwargs):
+        if kwargs["mode"] == "dry_run":
+            return replace(**kwargs)
+        gateway.calls.append(("replace", deepcopy(kwargs)))
+        if lost_reply:
+            return {"ok": False, "meta": {"outcome_uncertain": True, "readback_required": True}}
+        return {"ok": True}
+
+    monkeypatch.setattr(gateway, "replace_estimate_draft", unchanged)
+    request = {
+        "operation": "draft",
+        "quote_request_id": "quote-1",
+        "run_id": ready["run_id"],
+        "expected_state_version": ready["summary"]["state_version"],
+        "expected_revision": gateway.revision,
+        "idempotency_key": "draft-replace-unchanged",
+        "correlation_id": "quote-correlation-001",
+        "entries": deepcopy(_ENTRIES),
+        "coverage": deepcopy(_COVERAGE),
+    }
+    result = conductor.execute(**request)
+    assert result["ok"] is False
+    assert result["status"] == "compensating"
+    assert result["summary"]["error_code"] == "store_quote_conductor_readback_mismatch"
+    assert not result["verification"].get("readback_verified")
+    assert "publish_estimate" not in result["next_actions"]
+    current = store.get_manager_run(ready["run_id"])["item"]
+    assert current["checkpoint"]["phase"] == "compensating"
+    request["expected_state_version"] = current["state_version"]
+    assert conductor.execute(**request)["ok"] is False
+    assert [args["mode"] for name, args in gateway.calls if name == "replace"] == ["dry_run", "apply"]
 
 
 @pytest.mark.parametrize("failure_mode", ["dry_run", "apply"])

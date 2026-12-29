@@ -730,7 +730,9 @@ class StoreQuoteConductor:
             rejection = _http_delivery_term_rejection(applied) or apply_error
             if rejection is not None and rejection in _DELIVERY_TERM_ERRORS and after == before:
                 return self._delivery_term_rejection(run, operation=operation, code=rejection)
-        if not _write_readback_matches(operation, before, after, request):
+        # Store advances the draft revision even when all visible lines stay the same.
+        unchanged_draft = operation == "draft" and apply_error is None and before.updated_at == after.updated_at
+        if unchanged_draft or not _write_readback_matches(operation, before, after, request):
             return self._compensating(run, operation=operation, error_code="store_quote_conductor_readback_mismatch")
         return _error(apply_error, run=run) if apply_error else None
 
