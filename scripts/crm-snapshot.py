@@ -8,6 +8,7 @@ only after that verification. This program does not stop or start services.
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
 import hashlib
 import io
 import json
@@ -247,12 +248,47 @@ def _sqlite_copy(path: Path, metadata, wal_metadata, target: Path):
         dest = sqlite3.connect(target)
         try:
             source.backup(dest)
+            # Keep more index pages in memory while checking only the private copy.
+            dest.execute("PRAGMA cache_size=-24576")
             if dest.execute("PRAGMA integrity_check").fetchone() != ("ok",):
                 raise ValueError("sqlite integrity check failed")
             validate_change_feed_schema(dest)
         finally:
             dest.close()
             source.close()
+
+
+@contextmanager
+def _snapshot_archive(raw: BinaryIO):
+    # Keep gzip compatible with previous restores. Only fall back before any input is sent.
+    try:
+        compressor = subprocess.Popen(
+            ["/usr/bin/pigz", "-c", "-n", "-3", "-p", "2"],
+            stdin=subprocess.PIPE,
+            stdout=raw,
+            stderr=subprocess.DEVNULL,
+            env={},
+        )
+    except FileNotFoundError:
+        with tarfile.open(fileobj=raw, mode="w:gz", format=tarfile.PAX_FORMAT, compresslevel=3) as archive:
+            yield archive
+        return
+
+    with compressor:
+        try:
+            assert compressor.stdin is not None
+            with (
+                compressor.stdin as stream,
+                tarfile.open(
+                    fileobj=stream, mode="w|", format=tarfile.PAX_FORMAT, bufsize=256 * 1024, copybufsize=128 * 1024
+                ) as archive,
+            ):
+                yield archive
+            if compressor.wait(timeout=30) != 0 or os.fstat(raw.fileno()).st_size == 0:
+                raise OSError("CRM snapshot compression failed")
+        except BaseException:
+            compressor.kill()
+            raise
 
 
 def create_snapshot(root: Path, output: Path, revision: str, key: bytes, image: str, runtime_config: dict):  # noqa: C901
@@ -307,7 +343,7 @@ def create_snapshot(root: Path, output: Path, revision: str, key: bytes, image: 
     fd = os.open(output, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
     try:
         with os.fdopen(fd, "wb") as raw, tempfile.TemporaryDirectory(prefix=".crm-sqlite-", dir=parent) as scratch:
-            with tarfile.open(fileobj=raw, mode="w:gz", format=tarfile.PAX_FORMAT, compresslevel=3) as archive:
+            with _snapshot_archive(raw) as archive:
                 info = _info("crm", root.stat(), True)
                 archive.addfile(info)
                 _record(digest, info)

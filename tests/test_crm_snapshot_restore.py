@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import sqlite3
+import sys
 import tempfile
 import tarfile
 import unittest
@@ -61,7 +62,7 @@ class CrmSnapshotTest(unittest.TestCase):
             self.db.execute("INSERT OR REPLACE INTO metadata VALUES (?, ?)", ("schema_version", version))
         self.db.commit()
 
-    def test_real_archive_and_isolated_restore_with_key_and_wal(self):
+    def _check_archive_round_trip(self):
         path = self.stage / "snapshot.tar.gz"
         snapshot.create_snapshot(self.source, path, "a" * 40, self.key, "sha256:" + "c" * 64, self.runtime)
         self.assertEqual(path.stat().st_mode & 0o777, 0o600)
@@ -76,6 +77,77 @@ class CrmSnapshotTest(unittest.TestCase):
         self.assertFalse((destination / "crm" / "change_feed.sqlite3-wal").exists())
         with sqlite3.connect(destination / "crm" / "change_feed.sqlite3") as db:
             self.assertEqual(db.execute("SELECT value FROM sample").fetchone(), ("synthetic",))
+
+    def test_real_archive_and_isolated_restore_with_key_and_wal(self):
+        self._check_archive_round_trip()
+
+    def test_archive_restores_without_the_optional_compressor(self):
+        with mock.patch.object(snapshot.subprocess, "Popen", side_effect=FileNotFoundError) as launch:
+            self._check_archive_round_trip()
+        launch.assert_called_once()
+
+    def test_streaming_compression_round_trip_ignores_environment_options(self):
+        launch = snapshot.subprocess.Popen
+
+        def compress(command, **options):
+            self.assertEqual(command[0], "/usr/bin/pigz")
+            self.assertEqual(options["env"], {})
+            # Exercise a real pipe even on test hosts without pigz.
+            return launch(
+                [
+                    sys.executable,
+                    "-I",
+                    "-c",
+                    "import gzip,sys; sys.stdout.buffer.write(gzip.compress(sys.stdin.buffer.read()))",
+                ],
+                **options,
+            )
+
+        with mock.patch.object(snapshot.subprocess, "Popen", side_effect=compress) as process:
+            self._check_archive_round_trip()
+        process.assert_called_once()
+
+    def test_failed_or_empty_compression_never_publishes_or_retries(self):
+        launch = snapshot.subprocess.Popen
+        path = self.stage / "snapshot.tar.gz"
+
+        def fail(command, **options):
+            return launch([sys.executable, "-I", "-c", script], **options)
+
+        for end in ("print('partial'); sys.exit(2)", "sys.exit(0)"):
+            script = f"import sys; sys.stdin.buffer.read(); {end}"
+            with self.subTest(end=end), mock.patch.object(snapshot.subprocess, "Popen", side_effect=fail) as process:
+                with self.assertRaises(OSError):
+                    snapshot.create_snapshot(self.source, path, "a" * 40, self.key, "sha256:" + "c" * 64, self.runtime)
+                process.assert_called_once()
+                self.assertEqual(list(self.stage.iterdir()), [])
+
+    def test_compressor_timeout_reaps_process_and_discards_staging(self):
+        launch = snapshot.subprocess.Popen
+        children = []
+
+        def hang(command, **options):
+            script = "import sys,time; sys.stdin.buffer.read(); time.sleep(5)"
+            child = launch([sys.executable, "-I", "-c", script], **options)
+            children.append(child)
+            wait = child.wait
+
+            def expire(timeout=None):
+                if timeout is not None:
+                    raise snapshot.subprocess.TimeoutExpired(command, timeout)
+                return wait(timeout=3)
+
+            child.wait = expire
+            return child
+
+        with mock.patch.object(snapshot.subprocess, "Popen", side_effect=hang):
+            with self.assertRaises(snapshot.subprocess.TimeoutExpired):
+                snapshot.create_snapshot(
+                    self.source, self.stage / "copy.gz", "a" * 40, self.key, "sha256:" + "c" * 64, self.runtime
+                )
+        self.assertEqual(len(children), 1)
+        self.assertLess(children[0].returncode, 0)
+        self.assertEqual(list(self.stage.iterdir()), [])
 
     def test_snapshot_and_restore_preserve_supported_and_uninitialized_change_feed_versions(self):
         for version in (None, "1", "2", "3", "4"):
