@@ -51,6 +51,103 @@ def _index(root: Path, *entries: dict[str, object]) -> None:
     (root / "catalog_index.json").write_text(json.dumps({"entries": entries}), encoding="utf-8")
 
 
+def test_catalog_prefilter_skips_only_absent_literals(cache_root, monkeypatch):
+    entries = [_entry(cache_root, f"part_{i}", "Example\n") for i in range(7)]
+    entries[2]["text_extract_status"] = "partial_ocr"
+    entries[4] = _entry(cache_root, "part_4", "\f[PAGE 9]\r\nФильтр -ТЕСТ.[42] available\r\n")
+    entries[5] = _entry(cache_root, "part_5", "extra\t7\t-тест.[42]\n", format="xlsx", suffix=".tsv")
+    _index(cache_root, *entries)
+    run = subprocess.run
+    calls = []
+
+    def observe(command, **options):
+        calls.append(command)
+        assert 0 < options["timeout"] <= catalogs.MAX_SEARCH_SECONDS
+        return run(command, **options)
+
+    monkeypatch.setattr(catalogs.subprocess, "run", observe)
+    result = catalogs.search_offline_parts_catalogs("-тест.[42]")
+    assert [item["locator"] for item in result["results"]] == [{"page": 9}, {"sheet": "extra", "row": 7}]
+    assert result["scanned_catalogs"] == len(entries)
+    assert result["partially_extracted_catalog_ids"] == ["part_2"]
+    assert result["warnings"] == ["catalog_extraction_partial"]
+    assert len(calls) == 4
+    assert "--files-without-match" in calls[1]
+    assert all("--replace" in command for command in (calls[0], calls[2], calls[3]))
+
+
+@pytest.mark.parametrize("event", ["timeout", "error", "replacement"])
+def test_catalog_prefilter_keeps_original_checks_on_failure_or_file_replacement(cache_root, monkeypatch, event):
+    entries = [_entry(cache_root, f"part_{i}", "other\n") for i in range(4)]
+    _index(cache_root, *entries)
+    run = subprocess.run
+    probes = []
+
+    def change(command, **options):
+        result = run(command, **options)
+        if "--files-without-match" in command:
+            probes.append(command)
+            new_file = cache_root / "replacement"
+            new_file.write_text("MATCH\n", encoding="utf-8")
+            new_file.replace(cache_root / "text" / "part_3.txt")
+            if event == "timeout":
+                raise subprocess.TimeoutExpired("rg", timeout=1)
+            if event == "error":
+                result.returncode = 2
+        return result
+
+    monkeypatch.setattr(catalogs.subprocess, "run", change)
+    result = catalogs.search_offline_parts_catalogs("MATCH")
+    assert len(probes) == 1
+    assert [item["catalog_id"] for item in result["results"]] == ["part_3"]
+    assert not result["search_incomplete"]
+
+
+def test_catalog_prefilter_respects_selection_and_byte_limits(cache_root, monkeypatch):
+    entries = [_entry(cache_root, f"part_{i}", "other\n") for i in range(7)]
+    entries[2]["brand"] = "Excluded"
+    entries[4] = _entry(cache_root, "part_4", "x" * 200)
+    _index(cache_root, *entries)
+    monkeypatch.setattr(catalogs, "MAX_CATALOGS", 5)
+    monkeypatch.setattr(catalogs, "MAX_FILE_BYTES", 100)
+    monkeypatch.setattr(catalogs, "MAX_TOTAL_BYTES", 18)
+    run = subprocess.run
+    inspected = []
+
+    def observe(command, **options):
+        inspected.extend(Path(path).name for path in command[command.index("--") + 1 :])
+        return run(command, **options)
+
+    monkeypatch.setattr(catalogs.subprocess, "run", observe)
+    result = catalogs.search_offline_parts_catalogs("MATCH", brand="Example")
+    assert inspected == ["part_0.txt", "part_1.txt", "part_3.txt"]
+    assert result["warnings"] == ["catalog_size_limit", "catalog_count_limit"]
+    assert result["scanned_catalogs"] == 3 and result["scanned_bytes"] == 18
+    assert result["skipped_catalog_ids"] == ["part_4", "part_5", "part_6"]
+
+
+def test_catalog_prefilter_cannot_extend_search_deadline(cache_root, monkeypatch):
+    _index(cache_root, *[_entry(cache_root, f"part_{i}", "other\n") for i in range(4)])
+    now = 0.0
+    checked = []
+
+    def expire(command, **options):
+        nonlocal now
+        checked.append(command)
+        if "--files-without-match" in command:
+            now = catalogs.MAX_SEARCH_SECONDS
+            raise subprocess.TimeoutExpired("rg", timeout=options["timeout"])
+        return subprocess.CompletedProcess(command, 1, stdout="", stderr="")
+
+    monkeypatch.setattr(catalogs.time, "monotonic", lambda: now)
+    monkeypatch.setattr(catalogs.subprocess, "run", expire)
+    result = catalogs.search_offline_parts_catalogs("MATCH")
+    assert len(checked) == 2
+    assert result["warnings"] == ["search_timeout"]
+    assert result["scanned_catalogs"] == 1
+    assert result["skipped_catalog_ids"] == ["part_1", "part_2", "part_3"]
+
+
 @pytest.mark.parametrize("bom", ["", "\ufeff"], ids=["utf8-plain", "utf8-bom"])
 def test_pdf_search_excludes_page_markers_before_result_limit(cache_root: Path, bom: str) -> None:
     entry = _entry(

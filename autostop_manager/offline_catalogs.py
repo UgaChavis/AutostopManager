@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import stat
 import subprocess
 import time
 from pathlib import Path
@@ -24,6 +25,9 @@ MAX_TOTAL_BYTES = 4 * 1024**3
 MAX_SEARCH_SECONDS = 20.0
 MAX_EXCERPT_CHARS = 360
 _MAX_DEFERRED_PDF_LINE_CHARS = 4096
+_LITERAL_BATCH = 8
+# Keep CR out of excerpts and match the same case and line endings on both passes.
+_RG_OPTIONS = ("rg", "--no-config", "--no-messages", "--text", "--crlf", "--ignore-case")
 _CATALOG_ID = re.compile(r"[a-z0-9][a-z0-9_-]{0,79}\Z")
 _VIN = re.compile(r"(?<![A-Za-z0-9])[A-HJ-NPR-Za-hj-npr-z0-9]{17}(?![A-Za-z0-9])")
 _PAGE_MARKER = re.compile(r"\A\f\[PAGE[ \t]+(\d+)\][ \t]*\r?\n?\Z")
@@ -138,6 +142,71 @@ def _redact_bounded_context(value: str, start: int, end: int, limit: int, *, kee
     return label * (limit // len(label))
 
 
+def _catalog_file(root: Path, entry: dict[str, Any], budget: int) -> tuple[Path, os.stat_result] | str:
+    """Resolve a readable candidate within the remaining budget or return its warning."""
+    path = _safe_text_path(root, entry)
+    if path is None:
+        return "catalog_text_missing_or_invalid"
+    try:
+        info = path.stat()
+    except (FileNotFoundError, NotADirectoryError):
+        return "catalog_text_missing_or_invalid"
+    except OSError:
+        return "catalog_read_failed"
+    if not stat.S_ISREG(info.st_mode):
+        return "catalog_text_missing_or_invalid"
+    if info.st_size > min(MAX_FILE_BYTES, budget):
+        return "catalog_size_limit"
+    return path, info
+
+
+def _file_stamp(info: os.stat_result) -> tuple[int, ...]:
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+def _literal_misses(
+    root: Path, entries: list[dict[str, Any]], query: str, deadline: float, budget: int
+) -> dict[Path, tuple[int, ...]]:
+    """Skip context extraction only for unchanged files with no literal match."""
+    if len(entries) < 2:
+        return {}
+    files = {}
+    for entry in entries:
+        candidate = _catalog_file(root, entry, budget)
+        if isinstance(candidate, str):
+            continue
+        path, info = candidate
+        files[path] = _file_stamp(info)
+        budget -= info.st_size
+    remaining = deadline - time.monotonic()
+    if len(files) < 2 or remaining <= 0:
+        return {}
+    try:
+        probe = subprocess.run(
+            [
+                *_RG_OPTIONS,
+                "--fixed-strings",
+                "--files-without-match",
+                "--null",
+                "--threads=1",
+                "--max-depth=0",
+                "-e",
+                query,
+                "--",
+                *map(str, files),
+            ],
+            capture_output=True,
+            timeout=min(1.0, remaining),
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return {}
+    if probe.returncode:
+        return {}
+    absent = set(probe.stdout.split(b"\0")[:-1])
+    return {path: stamp for path, stamp in files.items() if os.fsencode(path) in absent}
+
+
 def _rg_matches(
     path: Path, query: str, limit: int, deadline: float, *, is_pdf: bool
 ) -> tuple[list[tuple[int, str]], str | None]:
@@ -183,14 +252,7 @@ def _rg_matches(
         expression = r"^(?-u:.)*?(" + left_halo + ")(" + window + ")(" + halo + ")"
         replacement = "${1}" + _RG_LEFT_HALO_SEPARATOR + "${2}" + _RG_HALO_SEPARATOR + "${3}"
     command = [
-        "rg",
-        "--no-config",
-        "--no-messages",
-        "--text",
-        # Keep CR from entering the replacement window and becoming an
-        # embedded newline during subprocess text decoding. LF stays valid.
-        "--crlf",
-        "--ignore-case",
+        *_RG_OPTIONS,
         "--line-number",
         "--no-filename",
         "--max-columns",
@@ -456,6 +518,7 @@ def search_offline_parts_catalogs(
     ]
     if catalog_id is not None and not selected:
         return {"ok": False, "error": "catalog_not_found", "results": []}
+    query = query.strip()
     deadline = time.monotonic() + MAX_SEARCH_SECONDS
     results: list[dict[str, Any]] = []
     skipped_catalog_ids: list[str] = []
@@ -464,47 +527,49 @@ def search_offline_parts_catalogs(
     scanned_catalogs = 0
     scanned_bytes = 0
     result_limit_reached = False
-    for position, entry in enumerate(selected[:MAX_CATALOGS]):
+    eligible = selected[:MAX_CATALOGS]
+    misses: dict[Path, tuple[int, ...]] = {}
+    for position, entry in enumerate(eligible):
         entry_id = str(entry["catalog_id"])
+        # Common queries can fill the result limit from the first file alone.
+        if position % _LITERAL_BATCH == 1:
+            misses = _literal_misses(
+                root, eligible[position : position + _LITERAL_BATCH], query, deadline, MAX_TOTAL_BYTES - scanned_bytes
+            )
         if time.monotonic() >= deadline:
             warnings.append("search_timeout")
             skipped_catalog_ids.extend(str(row["catalog_id"]) for row in selected[position:])
             break
-        path = _safe_text_path(root, entry)
-        if path is None or not path.is_file():
-            warnings.append("catalog_text_missing_or_invalid")
+        candidate = _catalog_file(root, entry, MAX_TOTAL_BYTES - scanned_bytes)
+        if isinstance(candidate, str):
+            warnings.append(candidate)
             skipped_catalog_ids.append(entry_id)
             continue
-        try:
-            size = path.stat().st_size
-        except OSError:
-            warnings.append("catalog_read_failed")
-            skipped_catalog_ids.append(entry_id)
-            continue
-        if size > MAX_FILE_BYTES or scanned_bytes + size > MAX_TOTAL_BYTES:
-            warnings.append("catalog_size_limit")
-            skipped_catalog_ids.append(entry_id)
-            continue
-        matches, search_error = _rg_matches(
-            path,
-            query.strip(),
-            limit - len(results),
-            deadline,
-            is_pdf=str(entry.get("format") or "").lower() == "pdf",
-        )
-        if search_error:
-            warnings.append(search_error)
-            skipped_catalog_ids.append(entry_id)
-            continue
+        path, info = candidate
+        matches: list[tuple[int, str]] = []
+        if misses.get(path) != _file_stamp(info):
+            matches, search_error = _rg_matches(
+                path,
+                query,
+                limit - len(results),
+                deadline,
+                is_pdf=str(entry.get("format") or "").lower() == "pdf",
+            )
+            if search_error:
+                warnings.append(search_error)
+                skipped_catalog_ids.append(entry_id)
+                continue
         scanned_catalogs += 1
-        scanned_bytes += size
+        scanned_bytes += info.st_size
         extraction_status = str(entry.get("text_extract_status") or "")
         extraction_incomplete = extraction_status.startswith("partial_") or extraction_status in {"failed", "error"}
         if extraction_incomplete or entry.get("empty_pages"):
             partially_extracted_catalog_ids.append(entry_id)
             warnings.append("catalog_extraction_partial")
+        if not matches:
+            continue
         try:
-            formatted, format_warnings = _format_matches(entry, path, matches, query.strip(), deadline)
+            formatted, format_warnings = _format_matches(entry, path, matches, query, deadline)
         except (OSError, TimeoutError):
             warnings.append("catalog_locator_unavailable")
             skipped_catalog_ids.append(entry_id)
