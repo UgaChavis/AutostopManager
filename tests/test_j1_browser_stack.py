@@ -276,7 +276,7 @@ def test_browser_compose_has_bounded_control_network_and_no_public_port() -> Non
     assert "172.31.250.3:18890" in compose
     assert "ports:" not in compose
     assert "j1_browser_egress" in compose
-    assert "init: true" in compose
+    assert compose.count("    init: true") == 2
     assert "pids_limit: 128" in compose
     assert "soft: 1024" in compose and "hard: 1024" in compose
     assert "autostop-j1-browser-renderer:${AUTOSTOP_J1_BROWSER_IMAGE_REVISION" in compose

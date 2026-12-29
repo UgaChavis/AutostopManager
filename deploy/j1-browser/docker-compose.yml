@@ -51,6 +51,8 @@ services:
     command:
       ["-m", "autostop_manager.j1_browser_proxy", "serve", "--host", "0.0.0.0", "--port", "18890", "--allowed-peer", "172.31.250.2/32"]
     user: "10001:10001"
+    # Forward SIGTERM to Python instead of running it as namespace PID 1.
+    init: true
     read_only: true
     tmpfs:
       - /tmp:rw,noexec,nosuid,size=32m
