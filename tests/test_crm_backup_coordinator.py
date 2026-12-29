@@ -119,6 +119,7 @@ def ctx(tmp_path, monkeypatch):
         path.chmod(0o600)
 
     monkeypatch.setattr(m, "snapshot_command", snapshot)
+    monkeypatch.setattr(m, "check_host_writers", lambda: None)
     monkeypatch.setattr(m, "host_writer_fence", lambda *_args, **_kwargs: nullcontext())
     monkeypatch.setattr(m, "run", lambda *_args, **_kwargs: "active")
     return root, data, status, fake, tmp_path / "deploy.lock"
@@ -319,6 +320,30 @@ def test_host_fence_releases_before_crm_restart(ctx, monkeypatch):
     monkeypatch.setattr(fake, "start", start)
     run(ctx)
     assert events == ["fenced", "released"]
+
+
+def test_existing_host_writer_blocks_backup_before_stopping_either_service(ctx, monkeypatch):
+    root, _, status, fake, _ = ctx
+    run(ctx)
+    pending = m.load_pending(root / "pending.json")
+    previous = (root / pending["file"]).read_bytes()
+    fake.actions.clear()
+    initial = fake.control(fake.crm()["id"])
+
+    def busy():
+        raise m.Uncertain("synthetic busy host writer")
+
+    monkeypatch.setattr(m, "check_host_writers", busy)
+    monkeypatch.setattr(m, "host_writer_fence", lambda _data: busy())
+    with pytest.raises(m.Uncertain, match="busy host writer"):
+        run(ctx)
+    assert not fake.actions and fake.control(fake.crm()["id"]) == initial
+    assert fake.crm()["state"] == "running" and fake.scheduler()["state"] == "active"
+    attempt = m.load(root / "attempt.json")
+    assert (attempt["phase"], attempt["copy"], attempt["restore"]) == ("complete", "failed", "not_needed")
+    assert "Копия: ошибка" in status.read_text()
+    assert m.load_pending(root / "pending.json") == pending
+    assert (root / pending["file"]).read_bytes() == previous
 
 
 def test_host_fence_failure_skips_copy_and_restores_services(ctx, monkeypatch):

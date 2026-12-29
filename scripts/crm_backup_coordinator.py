@@ -1322,6 +1322,9 @@ def backup(
             if old:
                 (root / (".staged-" + old["attempt"] + ".tar.gz")).unlink(missing_ok=True)
             check_space(root, data)
+            # A visible writer would already prevent the snapshot. Keep both
+            # services up in that case. The locked checks still cover races.
+            check_host_writers()
             crm = system.crm()
             scheduler = system.scheduler()
             if not HEX40.fullmatch(approved_revision) or crm["revision"] != approved_revision:
