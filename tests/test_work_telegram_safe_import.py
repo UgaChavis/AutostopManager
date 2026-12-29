@@ -120,6 +120,23 @@ def test_work_authorization_ignores_caller_package(tmp_path: Path, scenario: str
     assert result.returncode == (0 if authorized else 1), result.stderr
     assert marker.read_text(encoding="utf-8") == scenario
     assert not hostile_marker.exists()
+    assert not (release / "autostop_manager/__pycache__").exists()
+
+
+@pytest.mark.parametrize("name", ["export-work-telegram-inbox.py", "migrate-work-telegram-receipts.py"])
+def test_legacy_help_does_not_modify_release(tmp_path, name):
+    script = tmp_path / "scripts" / name
+    script.parent.mkdir()
+    script.write_bytes((ROOT / "scripts" / name).read_bytes())
+    package(
+        tmp_path,
+        "telegram_bridge",
+        "BridgeError = INBOUND_EVENT_ID_PATTERN = WORK_SOCKET_PATH = send_local_request = None\n",
+    )
+    package(tmp_path, "telegram_inbox", "InboxError = TelegramInbox = read_work_account_binding = None\n")
+    result = subprocess.run([sys.executable, "-I", str(script), "--help"], capture_output=True, timeout=10)
+    assert result.returncode == 0 and b"usage:" in result.stdout
+    assert not (tmp_path / "autostop_manager/__pycache__").exists()
 
 
 def test_work_voice_wrapper_ignores_caller_package(tmp_path: Path) -> None:

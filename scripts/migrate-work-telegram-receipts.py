@@ -9,6 +9,10 @@ from pathlib import Path
 import sqlite3
 import sys
 
+if __name__ == "__main__":
+    # The installed Work release must still match its manifest after this command.
+    sys.dont_write_bytecode = True
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from autostop_manager import telegram_bridge as bridge

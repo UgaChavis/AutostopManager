@@ -433,7 +433,7 @@ else
 fi
 
 work_bridge_status() {
-  sudo -u "${service_user}" env PYTHONSAFEPATH=1 PYTHONPATH="${current_link}" \
+  sudo -u "${service_user}" env PYTHONSAFEPATH=1 PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="${current_link}" \
     "$@" "${venv_root}/bin/python" -m autostop_manager.telegram_bridge --account work status
 }
 
@@ -636,7 +636,7 @@ start_candidate_work_bridge() {
       if work_bridge_prepared "${status}" && candidate_owns_work_bridge; then
         # A lost activation response cannot authorize a second write.
         work_activation_requested=1
-        /usr/bin/timeout --kill-after=1s 8s env PYTHONSAFEPATH=1 PYTHONPATH="${release_dir}" \
+        /usr/bin/timeout --kill-after=1s 8s env PYTHONSAFEPATH=1 PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="${release_dir}" \
           "${venv_root}/bin/python" -m autostop_manager.telegram_bridge --account work \
           release-activate --release-dir "${release_dir}" >/dev/null || true
         for _activation_attempt in $(seq 1 15); do

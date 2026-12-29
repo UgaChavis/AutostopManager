@@ -234,7 +234,13 @@ def test_installed_wake_unit_preserves_effective_venv_entry_point(tmp_path):
 
 
 def test_duty_status_uses_active_runtime_without_the_old_venv(runtime):
-    scripts, env, _, _ = runtime
+    scripts, env, _, tmp_path = runtime
+    env.pop("PYTHONDONTWRITEBYTECODE", None)
+    (tmp_path / "wake.json").write_text("{}")
+    package = scripts.parent / "autostop_manager"
+    package.mkdir()
+    (package / "__init__.py").write_text("")
+    (package / "telegram_wake.py").write_text('print(\'{"ok":true,"connected":true}\')\n')
     result = subprocess.run(
         ["bash", str(scripts / "set-work-telegram-duty.sh"), "--status"],
         env=env,
@@ -244,6 +250,8 @@ def test_duty_status_uses_active_runtime_without_the_old_venv(runtime):
     )
     assert result.returncode == 0, result.stderr
     assert json.loads(result.stdout)["transport_ready"] is True
+    assert json.loads(result.stdout)["wake_connected"] is True
+    assert not (package / "__pycache__").exists()
 
 
 @pytest.mark.parametrize("operation", ["--status", "--enable"])
@@ -286,6 +294,7 @@ def test_duty_bridge_import_ignores_unsafe_working_directory(runtime, operation)
     )
     assert result.returncode == 0, result.stderr
     assert not marker.exists()
+    assert not (package / "__pycache__").exists()
     if operation == "--status":
         assert json.loads(result.stdout)["transport_ready"] is True
 

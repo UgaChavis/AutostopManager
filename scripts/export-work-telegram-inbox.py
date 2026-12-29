@@ -12,6 +12,10 @@ import stat
 import sys
 from typing import Any
 
+if __name__ == "__main__":
+    # The installed Work release must still match its manifest after this command.
+    sys.dont_write_bytecode = True
+
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 

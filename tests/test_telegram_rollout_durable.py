@@ -131,6 +131,48 @@ def test_work_bridge_ready_uses_release_not_cwd_after_sudo_environment_reset(tmp
     )
     assert result.returncode == 0, result.stderr
     assert not marker.exists()
+    assert not (package / "__pycache__").exists()
+
+
+def test_release_activation_leaves_the_candidate_tree_unchanged(tmp_path):
+    source = (ROOT / "scripts/deploy_telegram_bridge.sh").read_text()
+    function = re.search(r"(?ms)^start_candidate_work_bridge\(\) \{\n.*?^\}", source)
+    assert function
+    package = tmp_path / "candidate/autostop_manager"
+    package.mkdir(parents=True)
+    (package / "__init__.py").write_text("")
+    (package / "telegram_bridge.py").write_text(
+        "import os, sys, pathlib\n"
+        "assert 'release-activate' in sys.argv\n"
+        "pathlib.Path(os.environ['ACTIVATED']).touch()\n"
+    )
+    venv = tmp_path / "venv"
+    (venv / "bin").mkdir(parents=True)
+    (venv / "bin/python").symlink_to(sys.executable)
+    marker = tmp_path / "activated"
+    shell = """
+systemctl() { return 0; }
+work_bridge_status() { echo ready; }
+candidate_work_bridge_ready() { test -f "$ACTIVATED"; }
+work_bridge_prepared() { return 0; }
+candidate_owns_work_bridge() { return 0; }
+sleep() { :; }
+"""
+    result = subprocess.run(
+        ["bash", "-c", shell + function[0] + "\nstart_candidate_work_bridge"],
+        env={
+            "PATH": os.environ["PATH"],
+            "ACTIVATED": str(marker),
+            "release_dir": str(package.parent),
+            "venv_root": str(venv),
+            "service_unit": "synthetic.service",
+        },
+        capture_output=True,
+        text=True,
+        timeout=12,
+    )
+    assert result.returncode == 0 and marker.exists(), result.stderr
+    assert not (package / "__pycache__").exists()
 
 
 def test_durable_enable_keeps_intake_when_execution_is_held(tmp_path):

@@ -36,7 +36,7 @@ esac
 
 python_safety_env=()
 if [[ "${account}" == "work" ]]; then
-  python_safety_env=(PYTHONSAFEPATH=1)
+  python_safety_env=(PYTHONSAFEPATH=1 PYTHONDONTWRITEBYTECODE=1)
   control_lock="/run/autostop-work-telegram-control.lock"
   exec 9>"${control_lock}"
   flock -x 9
