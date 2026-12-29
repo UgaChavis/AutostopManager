@@ -142,8 +142,25 @@ def restore_missing_state(root):
             return
 
 
-def publish_pointers(root, week):
+def week_stamp(path):
+    info = path.lstat()
+    return info.st_dev, info.st_ino, info.st_size, info.st_ctime_ns, info.st_mtime_ns
+
+
+def scan_history(root, record_id):
+    matches = []
+    scanned = {}
+    for path in week_paths(root):
+        stamp = week_stamp(path)
+        entries = records(path)
+        scanned[path] = stamp, bool(entries)
+        matches.extend(entry for entry in entries if str(UUID(entry["id"])) == record_id)
+    return matches, scanned
+
+
+def publish_pointers(root, week, *, scanned=None):
     path = ensure_week(root, week)
+    stamp = week_stamp(path)
     entries = records(path)
     commits = {entry["git_sha"] for entry in entries if entry["git_sha"]}
     release_records = sum(entry["release_required"] for entry in entries)
@@ -162,7 +179,17 @@ def publish_pointers(root, week):
     )
     paths = week_paths(root)
     history = "\n".join(f"- [{p.stem}]({p.name})" for p in paths)
-    completed = [p.stem for p in paths if records(p)]
+    # The UUID check already parsed the history under this lock. Reuse only
+    # the presence of records in unchanged weeks, never their contents.
+    known = dict(scanned or {})
+    known[path] = stamp, bool(entries)
+    completed = []
+    for other in paths:
+        previous, has_entries = known.get(other, (None, False))
+        if previous != week_stamp(other):
+            has_entries = bool(records(other))
+        if has_entries:
+            completed.append(other.stem)
     latest = completed[-1] if completed else week
     atomic_write(
         root / "journal/INDEX.md",
@@ -173,12 +200,12 @@ def publish_pointers(root, week):
     return {"week": week, "entries": len(entries), "commits": len(commits), "release_records": release_records}
 
 
-def recover(root):
+def recover(root, *, scanned=None):
     pending = root / ".pending-record.json"
     if pending.is_symlink():
         raise ValueError("journal_symlink")
     if not pending.exists():
-        return
+        return None
     payload = json.loads(pending.read_text(encoding="utf-8"))
     record = {key: value for key, value in payload.items() if key != "at"}
     validate(record)
@@ -198,8 +225,9 @@ def recover(root):
         )
         atomic_write(path, path.read_text(encoding="utf-8").rstrip() + "\n" + block)
     write_state(root, record["state"])
-    publish_pointers(root, week)
+    report = publish_pointers(root, week, scanned=scanned)
     pending.unlink()
+    return report
 
 
 def run(root=ROOT, record=None, at=None, *, expected_state_sha256=None):
@@ -222,12 +250,7 @@ def run(root=ROOT, record=None, at=None, *, expected_state_sha256=None):
         restore_missing_state(root)
         if record is not None:
             normalized = canonical_record(record)
-            existing = [
-                entry
-                for path in week_paths(root)
-                for entry in records(path)
-                if str(UUID(entry["id"])) == normalized["id"]
-            ]
+            existing, scanned = scan_history(root, normalized["id"])
             if existing:
                 if any(
                     canonical_record({k: v for k, v in entry.items() if k != "at"}) != normalized for entry in existing
@@ -238,7 +261,9 @@ def run(root=ROOT, record=None, at=None, *, expected_state_sha256=None):
                     check_state_precondition(root, expected_state_sha256)
                 payload = {**record, "at": at.astimezone(UTC).isoformat()}
                 atomic_write(root / ".pending-record.json", json.dumps(payload, ensure_ascii=False))
-                recover(root)
+                report = recover(root, scanned=scanned)
+                if report is not None:
+                    return report
         if not (root / "current-state.md").exists():
             write_state(root, "Нужна первая техническая проверка.")
         return publish_pointers(root, week)

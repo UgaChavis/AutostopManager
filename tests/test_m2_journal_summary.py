@@ -138,3 +138,97 @@ def test_summary_keeps_release_flags_as_history_after_completed_release(tmp_path
     assert "1 записей с отметкой о необходимости выпуска" in summary
     assert "требуют выпуска" not in summary
     assert completed["state"] in (tmp_path / "current-state.md").read_text()
+
+
+def test_one_append_reads_each_prior_week_once_and_publishes_one_summary(tmp_path, monkeypatch):
+    october = datetime(2026, 10, 1, tzinfo=UTC)
+    december = datetime(2026, 12, 1, tzinfo=UTC)
+    journal.run(tmp_path, synthetic_record(), october)
+    old = tmp_path / "journal/2026-W40.md"
+    old_data = old.read_bytes()
+    reads = []
+    writes = []
+    records = journal.records
+    atomic_write = journal.atomic_write
+
+    def count_read(path):
+        reads.append(path)
+        return records(path)
+
+    def count_write(path, data):
+        writes.append(path)
+        atomic_write(path, data)
+
+    monkeypatch.setattr(journal, "records", count_read)
+    monkeypatch.setattr(journal, "atomic_write", count_write)
+    new = {**synthetic_record(), "id": str(UUID(int=2)), "state": "updated"}
+    report = journal.run(tmp_path, new, december)
+    assert report == {"week": "2026-W49", "entries": 1, "commits": 0, "release_records": 0}
+    assert old.read_bytes() == old_data
+    assert reads.count(old) == 1
+    assert writes.count(tmp_path / "journal/INDEX.md") == 1
+    assert writes.count(tmp_path / "summaries/2026-W49.md") == 1
+    assert "2026-W49.md" in (tmp_path / "journal/INDEX.md").read_text()
+
+
+def test_unreadable_old_record_still_blocks_append_before_writes(tmp_path):
+    journal.run(tmp_path, synthetic_record(), datetime(2026, 10, 1, tzinfo=UTC))
+    old = tmp_path / "journal/2026-W40.md"
+    old.write_text(old.read_text() + "\n```m2-record\n{\n```\n")
+    before = (tmp_path / "current-state.md").read_bytes()
+    new = {**synthetic_record(), "id": str(UUID(int=2)), "state": "updated"}
+    with pytest.raises(json.JSONDecodeError):
+        journal.run(tmp_path, new, datetime(2026, 12, 1, tzinfo=UTC))
+    assert (tmp_path / "current-state.md").read_bytes() == before
+    assert not (tmp_path / ".pending-record.json").exists()
+    assert not journal.records(tmp_path / "journal/2026-W49.md")
+
+
+def test_failed_summary_publication_recovers_once_before_next_week(tmp_path, monkeypatch):
+    october = datetime(2026, 10, 1, tzinfo=UTC)
+    december = datetime(2026, 12, 1, tzinfo=UTC)
+    publish = journal.atomic_write
+
+    def fail_summary(path, text):
+        if path.parent.name == "summaries":
+            raise OSError("interrupted")
+        publish(path, text)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(journal, "atomic_write", fail_summary)
+        with pytest.raises(OSError, match="interrupted"):
+            journal.run(tmp_path, synthetic_record(), october)
+    assert (tmp_path / ".pending-record.json").is_file()
+    result = journal.run(tmp_path, None, december)
+    assert result == {"week": "2026-W49", "entries": 0, "commits": 0, "release_records": 0}
+    assert not (tmp_path / ".pending-record.json").exists()
+    assert len(journal.records(tmp_path / "journal/2026-W40.md")) == 1
+    assert "synthetic" in (tmp_path / "summaries/2026-W40.md").read_text()
+    assert "summaries/2026-W40.md" in (tmp_path / "journal/INDEX.md").read_text()
+
+
+@pytest.mark.parametrize("changed_week", ["2026-W40", "2026-W49"])
+def test_summary_publish_rechecks_replaced_week(tmp_path, monkeypatch, changed_week):
+    october = datetime(2026, 10, 1, tzinfo=UTC)
+    december = datetime(2026, 12, 1, tzinfo=UTC)
+    journal.run(tmp_path, synthetic_record(), october)
+    changed = tmp_path / "journal" / (changed_week + ".md")
+    original = tmp_path / "saved.md"
+    publish = journal.atomic_write
+
+    def swap_after_summary(path, data):
+        publish(path, data)
+        if path.parent.name == "summaries":
+            changed.replace(original)
+            changed.symlink_to(original)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(journal, "atomic_write", swap_after_summary)
+        with pytest.raises(ValueError, match="journal_symlink"):
+            journal.run(tmp_path, {**synthetic_record(), "id": str(UUID(int=2))}, december)
+    assert (tmp_path / ".pending-record.json").exists()
+    changed.unlink()
+    original.replace(changed)
+    assert journal.run(tmp_path, None, december)["entries"] == 1
+    assert not (tmp_path / ".pending-record.json").exists()
+    assert len(journal.records(tmp_path / "journal/2026-W40.md")) == 1
