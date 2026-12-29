@@ -9,6 +9,7 @@ from autostop_manager.instruction_inventory import (
     MAX_INSTRUCTION_BYTES,
     MAX_ISSUES,
     collect_instruction_inventory,
+    instruction_relative_name,
     require_instruction_inventory,
     read_instruction_bytes,
     retired_instruction,
@@ -58,6 +59,8 @@ def test_linked_retired_documents_are_rejected_without_reading(tmp_path: Path, t
 @pytest.mark.parametrize(
     "path,root,retired",
     [
+        (Path("/repo"), Path("/repo"), False),
+        (Path("/repo/docs/../live.md"), Path("/repo"), False),
         (Path("/repo/docs/current.md"), Path("/repo"), False),
         (Path("/repo/docs/drafts/../live.md"), Path("/repo"), True),
         (Path("/repo/docs/current-draft.md"), Path("/repo"), True),
@@ -77,6 +80,7 @@ def test_linked_retired_documents_are_rejected_without_reading(tmp_path: Path, t
     ],
 )
 def test_retired_classification_preserves_lexical_path_flavour(path, root, retired):
+    assert instruction_relative_name(path, root) == path.relative_to(root).as_posix()
     assert retired_instruction(path, root) is retired
 
 
@@ -92,6 +96,7 @@ def test_retired_classification_preserves_lexical_path_flavour(path, root, retir
     ],
 )
 def test_retired_classification_does_not_approve_outside_path_prefixes(path, root):
+    assert instruction_relative_name(path, root) is None
     with pytest.raises(ValueError):
         retired_instruction(path, root)
 

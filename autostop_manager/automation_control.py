@@ -40,7 +40,7 @@ from .diagnostics import (
     instruction_paths as instruction_paths,
     inventory_instruction_paths,
 )
-from .instruction_inventory import InstructionInventory
+from .instruction_inventory import InstructionInventory, instruction_relative_name
 
 
 AUTOMATION_CONTROL_PROTOCOL = "autostop.manager.automation-control.v1"
@@ -131,7 +131,7 @@ class AutomationControlService:
             path = root / relative_path
             try:
                 path = path.resolve()
-                if not path.is_relative_to(root):
+                if instruction_relative_name(path, root) is None:
                     raise OSError("instruction_outside_project")
                 digest = inventory.unavailable.get(path, "unavailable")
                 if path not in inventory.unavailable and path in inventory.contents:

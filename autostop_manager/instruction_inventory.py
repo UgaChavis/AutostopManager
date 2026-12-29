@@ -52,8 +52,7 @@ def read_instruction_bytes(path: Path) -> bytes:
     return content
 
 
-def retired_instruction(path: Path, root: Path) -> bool:
-    """Check lexical and resolved paths so an alias cannot reactivate an archive."""
+def _relative_parts(path: Path, root: Path) -> tuple[str, ...]:
     if (
         isinstance(path, PosixPath)
         and isinstance(root, PosixPath)
@@ -63,9 +62,21 @@ def retired_instruction(path: Path, root: Path) -> bool:
         # POSIX prefix comparison is equivalent to lexical relative_to, without
         # constructing deep parent paths for every repeated link. Other path
         # flavours and outside paths retain pathlib's semantics and errors.
-        parts = path.parts[len(root.parts) :]
-    else:
-        parts = path.relative_to(root).parts
+        return path.parts[len(root.parts) :]
+    return path.relative_to(root).parts
+
+
+def instruction_relative_name(path: Path, root: Path) -> str | None:
+    """Return a lexical POSIX label or None outside root. Still check the resolved target separately."""
+    try:
+        return "/".join(_relative_parts(path, root)) or "."
+    except ValueError:
+        return None
+
+
+def retired_instruction(path: Path, root: Path) -> bool:
+    """Check lexical and resolved paths so an alias cannot reactivate an archive."""
+    parts = _relative_parts(path, root)
     return (
         any(part in BLOCKED_PARTS for part in parts)
         or path.name.endswith("-draft.md")
@@ -99,7 +110,7 @@ def collect_instruction_inventory(
     issues: list[InventoryIssue] = []
 
     def label(path: Path) -> str:
-        return (path.relative_to(root).as_posix() if path.is_relative_to(root) else str(path))[:512]
+        return (instruction_relative_name(path, root) or str(path))[:512]
 
     def issue(code: str, source: str, path: Path) -> None:
         item = InventoryIssue(code, source[:512], label(path))
@@ -126,7 +137,7 @@ def collect_instruction_inventory(
         if candidate in visited:
             continue
         visited.add(candidate)
-        if not candidate.is_relative_to(root):
+        if instruction_relative_name(candidate, root) is None:
             issue("outside", source, candidate)
             continue
         if retired_instruction(candidate, root):
@@ -137,7 +148,8 @@ def collect_instruction_inventory(
             # Resolve the original path: collapsing '..' first changes symlink
             # traversal and can turn an outside target into an approved file.
             path = candidate.resolve()
-            if not path.is_relative_to(root):
+            relative_name = instruction_relative_name(path, root)
+            if relative_name is None:
                 issue("outside", source, candidate)
                 continue
             if retired_instruction(path, root):
@@ -165,7 +177,7 @@ def collect_instruction_inventory(
             unavailable[path] = "too_large" if too_large else "unavailable"
             issue("too_large" if too_large else "unreadable", source, candidate)
             continue
-        pending.extend(_linked_instructions(path, text, root, issue, references))
+        pending.extend(_linked_instructions(path, relative_name, text, root, issue, references))
     _validate_references(root, references, contents, unavailable, issue)
     return InstructionInventory(tuple(sorted(found)), tuple(issues), contents, unavailable)
 
@@ -180,7 +192,7 @@ def _validate_references(
     for candidate, source, reference in references:
         try:
             path = candidate.resolve()
-            if not candidate.is_relative_to(root) or not path.is_relative_to(root):
+            if instruction_relative_name(candidate, root) is None or instruction_relative_name(path, root) is None:
                 issue("outside", source, candidate)
                 continue
             if retired_instruction(candidate, root) or retired_instruction(path, root):
@@ -202,6 +214,7 @@ def _validate_references(
 
 def _linked_instructions(
     path: Path,
+    source: str,
     text: str,
     root: Path,
     issue: Callable[[str, str, Path], None],
@@ -210,7 +223,6 @@ def _linked_instructions(
     # Keep markdown-it out of Telegram's minimal, site-package-free import lane.
     from .markdown_links import visible_markdown_links
 
-    source = path.relative_to(root).as_posix()
     targets: list[tuple[Path, str]] = []
     for link in visible_markdown_links(text):
         try:
@@ -221,11 +233,11 @@ def _linked_instructions(
             continue
         if reference is None:
             continue
-        destination = reference.path
-        target = path.parent / destination if destination else path
+        destination = Path(reference.path)
+        target = path.parent / destination if reference.path else path
         # Absolute external entrypoints are validated by each consumer's
         # allowlist, but their content is never part of the project graph.
-        if Path(destination).is_absolute() and not target.is_relative_to(root):
+        if destination.is_absolute() and instruction_relative_name(target, root) is None:
             continue
         if reference.line is not None or reference.fragment:
             references.append((target, source, reference))

@@ -19,6 +19,7 @@ from .instruction_inventory import (
     InstructionInventory,
     InventoryIssue,
     collect_instruction_inventory,
+    instruction_relative_name,
     read_instruction_bytes,
     retired_instruction,
 )
@@ -136,9 +137,9 @@ def inventory_instruction_paths(root: Path, inventory: InstructionInventory) -> 
     root = root.resolve()
     names = set(TEXT_DOCUMENTS) | set(REFERENCE_DOCUMENTS)
     names.update(
-        path.relative_to(root).as_posix()
+        name
         for path in (*inventory.paths, *inventory.unavailable)
-        if path.suffix == ".md" and path.is_relative_to(root)
+        if path.suffix == ".md" and (name := instruction_relative_name(path, root)) is not None
     )
     return (*TEXT_DOCUMENTS, *sorted(names.difference(TEXT_DOCUMENTS)))
 
