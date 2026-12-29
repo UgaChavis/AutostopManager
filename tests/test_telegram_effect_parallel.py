@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import asyncio
+import gc
+import weakref
 from contextlib import suppress
 
 import pytest
@@ -102,6 +104,94 @@ def test_default_queue_has_no_eight_request_limit_and_cancelled_waiters_never_ru
             assert calls == list(range(1, 12))
         finally:
             release.set()
+            await executor.close()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("job_id", [None, "private"])
+def test_cancelled_before_first_invocation_does_not_start_an_effect(job_id):
+    async def scenario():
+        executor = EffectExecutor()
+        calls = []
+
+        async def operation():
+            calls.append("started")
+
+        try:
+            caller = asyncio.create_task(executor.submit(operation, timeout=5, job_id=job_id))
+            await asyncio.sleep(0)
+            assert executor.active and not calls
+            caller.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await caller
+            await executor.submit(lambda: asyncio.sleep(0), timeout=5, job_id=job_id)
+            assert not calls
+        finally:
+            await executor.close()
+
+    asyncio.run(scenario())
+
+
+def test_deadline_is_checked_on_invocation_after_a_loop_stall(monkeypatch):
+    async def scenario():
+        executor = EffectExecutor()
+        loop = asyncio.get_running_loop()
+        clock = loop.time
+        calls = []
+
+        async def operation():
+            calls.append("started")
+
+        def stall():
+            monkeypatch.setattr(loop, "time", lambda: clock() + 30)
+
+        try:
+            caller = asyncio.create_task(executor.submit(operation, timeout=5))
+            await asyncio.sleep(0)
+            # The consumer schedules the operation, then an unrelated callback delays it.
+            loop.call_soon(stall)
+            with pytest.raises(EffectQueueError, match="bridge_effect_timeout"):
+                await caller
+            assert not calls
+        finally:
+            await executor.close()
+
+    asyncio.run(scenario())
+
+
+def test_cancelled_queue_entries_release_their_request_before_the_deadline():
+    async def scenario():
+        executor = EffectExecutor()
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        async def busy():
+            entered.set()
+            await release.wait()
+
+        async def cancel_waiter():
+            async def waiting():
+                pytest.fail("a cancelled request was issued")
+
+            waiter = asyncio.create_task(executor.submit(waiting, timeout=60))
+            await asyncio.sleep(0)
+            assert executor.queued == 1
+            waiter.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await waiter
+            return weakref.ref(waiting)
+
+        first = asyncio.create_task(executor.submit(busy, timeout=10))
+        try:
+            await entered.wait()
+            requests = [await cancel_waiter() for _ in range(3)]
+            await asyncio.sleep(0)
+            gc.collect()
+            assert executor.queued == 0
+            assert all(request() is None for request in requests)
+        finally:
+            release.set()
+            await first
             await executor.close()
 
     asyncio.run(scenario())

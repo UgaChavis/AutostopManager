@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections import deque
+from collections import OrderedDict
 from collections.abc import Awaitable, Callable
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -103,7 +103,7 @@ class _EffectLane:
         self.capacity = capacity
         self.queue_seconds = queue_seconds
         self.cleanup_seconds = cleanup_seconds
-        self._pending: deque[_Pending] = deque()
+        self._pending: OrderedDict[asyncio.Future[Any], _Pending] = OrderedDict()
         self._worker: asyncio.Task[None] | None = None
         self._operation: asyncio.Task[Any] | None = None
         self.failed = asyncio.Event()
@@ -126,7 +126,7 @@ class _EffectLane:
 
     @property
     def queued(self) -> int:
-        return sum(not item.future.done() for item in self._pending)
+        return len(self._pending)
 
     @property
     def active(self) -> bool:
@@ -136,13 +136,12 @@ class _EffectLane:
 
     def has_job_work(self, job_id: str) -> bool:
         return (self.active and self.active_job_id == job_id) or any(
-            item.job_id == job_id and not item.future.done() for item in self._pending
+            item.job_id == job_id for item in self._pending.values()
         )
 
     async def submit(self, factory: Callable[[], Awaitable[Any]], *, timeout: float, job_id: str | None = None) -> Any:
         if self.closed or self.failed.is_set():
             raise EffectQueueError("bridge_effects_held")
-        self._pending = deque(item for item in self._pending if not item.future.done())
         if self.active and self.capacity is not None and len(self._pending) >= self.capacity:
             raise EffectQueueError("bridge_busy")
         loop = asyncio.get_running_loop()
@@ -153,19 +152,21 @@ class _EffectLane:
             self.active_job_id = job_id
             self._worker = asyncio.create_task(self._consume(item), name="telegram-effects")
         else:
-            self._pending.append(item)
+            self._pending[future] = item
             item.queued_until = loop.time() + min(self.queue_seconds or timeout, timeout)
             item.expiry = loop.call_at(item.queued_until, self._expire, item)
         try:
             return await asyncio.shield(future)
         except asyncio.CancelledError:
-            if not item.started:
-                future.cancel()
+            if not item.started and future.cancel():
+                if item.expiry is not None:
+                    item.expiry.cancel()
+                self._pending.pop(future, None)
             raise
 
-    @staticmethod
-    def _expire(item: _Pending) -> None:
+    def _expire(self, item: _Pending) -> None:
         if not item.started and not item.future.done():
+            self._pending.pop(item.future, None)
             item.future.set_exception(EffectQueueError("bridge_queue_timeout"))
 
     async def _consume(self, item: _Pending) -> None:
@@ -176,18 +177,17 @@ class _EffectLane:
                 if item.queued_until is not None and asyncio.get_running_loop().time() >= item.queued_until:
                     self._expire(item)
                 if not item.future.done():
-                    item.started = True
                     self.active_job_id = item.job_id
                     await self._execute(item)
                     self._signal_progress()
                 if self.closed or self.failed.is_set() or not self._pending:
                     return
-                item = self._pending.popleft()
+                _, item = self._pending.popitem(last=False)
         finally:
             if self._operation is None or self._operation.done():
                 self.active_job_id = None
             while self._pending:
-                waiting = self._pending.popleft()
+                _, waiting = self._pending.popitem(last=False)
                 if waiting.expiry is not None:
                     waiting.expiry.cancel()
                 if not waiting.future.done():
@@ -200,6 +200,13 @@ class _EffectLane:
             return
 
         async def invoke() -> Any:
+            # Scheduling the task yields to cancellations and other callbacks.
+            # Once the factory starts, a disconnected waiter must not interrupt it.
+            if item.future.done():
+                return None
+            if asyncio.get_running_loop().time() >= item.deadline:
+                raise EffectQueueError("bridge_effect_timeout")
+            item.started = True
             token = _EFFECT_DEADLINE.set(item.deadline)
             try:
                 return await item.factory()
@@ -313,7 +320,11 @@ class EffectExecutor:
         if self.closed or self.failed.is_set():
             raise EffectQueueError("bridge_effects_held")
         key = lane_key or (f"job:{job_id}" if job_id else None)
-        lane = self._service if key is None else self._lanes.setdefault(key, self._new_lane())
+        lane = self._service
+        if key is not None:
+            if key not in self._lanes:
+                self._lanes[key] = self._new_lane()
+            lane = self._lanes[key]
         try:
             return await lane.submit(factory, timeout=timeout, job_id=job_id)
         finally:
