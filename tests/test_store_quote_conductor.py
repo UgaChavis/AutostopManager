@@ -291,6 +291,123 @@ def test_conductor_rechecks_ledger_after_dry_run(tmp_path, monkeypatch, operatio
     assert gateway.converted_order_id is None
 
 
+@pytest.mark.parametrize("interleave", ["before_decline", "after_decline", "after_verify", "before_complete"])
+def test_decline_cannot_claim_a_concurrent_handoff(tmp_path, monkeypatch, interleave):
+    conductor, gateway, store = _conductor(tmp_path)
+    second, _, _ = _conductor(tmp_path, gateway)
+    ready = _evidence_ready(conductor)
+    scope = {"run_id": ready["run_id"], "quote_request_id": "quote-1"}
+    checkpoint = StoreState.checkpoint_store_quote_conductor_run
+    transition = StoreState.transition_store_quote_conductor_run
+    handed_off = None
+
+    def handoff(version):
+        nonlocal handed_off
+        assert second.execute(operation="handoff", **scope, expected_state_version=version)["ok"]
+        handed_off = store.get_manager_run(ready["run_id"])
+
+    def save(self, run_id, **kwargs):
+        if self is store and interleave == "before_decline":
+            handoff(kwargs["expected_state_version"])
+        result = checkpoint(self, run_id, **kwargs)
+        if self is store and interleave == "after_decline":
+            handoff(result["state_version"])
+        return result
+
+    def move(self, run_id, **kwargs):
+        if self is store and interleave == "before_complete" and kwargs["status"] == "completed":
+            handoff(kwargs["expected_state_version"])
+        result = transition(self, run_id, **kwargs)
+        if self is store and interleave == "after_verify" and kwargs["status"] == "verifying":
+            handoff(result["state_version"])
+        return result
+
+    monkeypatch.setattr(StoreState, "checkpoint_store_quote_conductor_run", save)
+    monkeypatch.setattr(StoreState, "transition_store_quote_conductor_run", move)
+    result = conductor.execute(operation="decline", **scope, expected_state_version=ready["summary"]["state_version"])
+    assert result["ok"] is False
+    assert result["format"] == "agent_envelope_v2"
+    assert result["status"] == "conflict"
+    assert result["warnings"] == ["workflow_state_conflict"]
+    assert store.get_manager_run(ready["run_id"]) == handed_off
+    assert handed_off["item"]["checkpoint"]["phase"] == "handoff"
+    assert all(name == "get" for name, _ in gateway.calls)
+
+
+def test_confirmed_publish_keeps_readback_but_reports_a_later_handoff(tmp_path, monkeypatch):
+    conductor, gateway, store = _conductor(tmp_path)
+    second, _, _ = _conductor(tmp_path, gateway)
+    saved = _draft_saved(conductor)
+    scope = {"quote_request_id": "quote-1", "run_id": saved["run_id"]}
+    checkpoint = StoreState.checkpoint_store_quote_conductor_run
+
+    def handoff_after_publish(self, run_id, **kwargs):
+        result = checkpoint(self, run_id, **kwargs)
+        if self is store and kwargs["checkpoint"]["phase"] == "published":
+            assert second.execute(operation="handoff", **scope, expected_state_version=result["state_version"])["ok"]
+        return result
+
+    monkeypatch.setattr(StoreState, "checkpoint_store_quote_conductor_run", handoff_after_publish)
+    result = conductor.execute(
+        operation="publish",
+        **scope,
+        expected_state_version=saved["summary"]["state_version"],
+        expected_revision=gateway.revision,
+        idempotency_key="quote-publish-handoff",
+        correlation_id="quote-correlation-001",
+        customer_response="client-visible response",
+    )
+    assert result["ok"] is False
+    assert result["status"] == "conflict"
+    assert result["summary"]["phase"] == "handoff"
+    assert result["verification"]["readback_verified"] is True
+    assert result["next_actions"] == ["human_review_required"]
+    assert [args["mode"] for name, args in gateway.calls if name == "submit"] == ["dry_run", "apply"]
+
+
+def test_unconfirmed_publish_cannot_suggest_retry_after_concurrent_evidence(tmp_path, monkeypatch):
+    conductor, gateway, store = _conductor(tmp_path)
+    second, _, _ = _conductor(tmp_path, gateway)
+    saved = _draft_saved(conductor)
+    scope = {"quote_request_id": "quote-1", "run_id": saved["run_id"]}
+    original = gateway.submit_estimate
+
+    def lost_reply(**kwargs):
+        if kwargs["mode"] == "dry_run":
+            return original(**kwargs)
+        assert second.execute(
+            operation="evidence",
+            **scope,
+            expected_state_version=saved["summary"]["state_version"],
+            evidence={**_EVIDENCE, "offer_count": 7},
+        )["ok"]
+        return {"ok": False, "meta": {"outcome_uncertain": True, "readback_required": True}}
+
+    monkeypatch.setattr(gateway, "submit_estimate", lost_reply)
+    result = conductor.execute(
+        operation="publish",
+        **scope,
+        expected_state_version=saved["summary"]["state_version"],
+        expected_revision=gateway.revision,
+        idempotency_key="quote-publish-uncertain",
+        correlation_id="quote-correlation-001",
+        customer_response="client-visible response",
+    )
+    assert result["ok"] is False
+    for reply in (result, conductor.execute(operation="status", **scope)):
+        assert reply["status"] == "compensating"
+        assert reply["next_actions"] == ["human_review_required"]
+    assert store.get_manager_run(saved["run_id"])["item"]["checkpoint"]["counts"]["offers"] == 7
+    blocked = conductor.execute(
+        operation="evidence",
+        **scope,
+        expected_state_version=result["summary"]["state_version"],
+        evidence=deepcopy(_EVIDENCE),
+    )
+    assert blocked["ok"] is False
+    assert blocked["next_actions"] == ["human_review_required"]
+
+
 def test_conductor_uses_separate_keys_for_preview_and_apply(tmp_path):
     conductor, gateway, _store = _conductor(tmp_path)
     drafted = _draft_saved(conductor)

@@ -700,7 +700,7 @@ class StoreQuoteConductor:
                 "request_fingerprint": _sha256(_canonical_json(request["contract_changes"])),
             }
         )
-        if operation == "order":
+        if operation == "order" or phase == "decline_published":
             technical["verification"] = _technical_review(run, outcome=phase)
         checkpoint = self._checkpoint(run, phase=phase, expected_revision=after.updated_at, technical=technical)
         if not checkpoint.get("ok"):
@@ -708,16 +708,15 @@ class StoreQuoteConductor:
         current = self._get_run(int(run["id"]), quote_request_id)
         if not current.get("ok"):
             return self._compensating(run, operation=operation, error_code="store_quote_conductor_checkpoint_failed")
-        result = (
-            self._complete_from_run(current, phase=phase)
-            if phase == "decline_published"
-            else _envelope(ok=True, status="executing", run=current)
-        )
-        if result.get("ok"):
-            result["summary"].update(
-                operation=operation, readback_verified=True, revision_sha256=_sha256(after.updated_at)
-            )
-            result["verification"]["readback_verified"] = True
+        if current["state_version"] != checkpoint["state_version"]:
+            result = _error("workflow_state_conflict", run=current, status="conflict")
+        elif phase == "decline_published":
+            result = self._complete_from_run(current, phase=phase)
+        else:
+            result = _envelope(ok=True, status="executing", run=current)
+        # Store was independently verified even if the local workflow changed later.
+        result["summary"].update(operation=operation, readback_verified=True, revision_sha256=_sha256(after.updated_at))
+        result["verification"]["readback_verified"] = True
         return result
 
     def _write_verification_failure(
@@ -855,20 +854,8 @@ class StoreQuoteConductor:
             },
         )
         if not checkpoint.get("ok"):
-            return _error(str(checkpoint.get("error") or "store_quote_conductor_handoff_failed"), run=run)
-        current = self._get_run(int(run["id"]), None)
-        if not current.get("ok"):
-            return _error(str(current.get("error")))
-        terminal = self._complete_from_run(current, phase="handoff", return_raw=True)
-        if not terminal.get("ok"):
-            return _error(str(terminal.get("error") or "store_quote_conductor_handoff_failed"), run=current)
-        final_run = self._get_run(int(current["id"]), None)
-        return _envelope(
-            ok=True,
-            status="handoff",
-            run=final_run if final_run.get("ok") else current,
-            technical={"error_code": reason},
-        )
+            return _completion_error(checkpoint)
+        return self._complete_from_run({**run, **checkpoint}, phase="handoff", reason=reason)
 
     def _decline(
         self,
@@ -889,28 +876,25 @@ class StoreQuoteConductor:
         run: dict[str, Any],
         *,
         phase: str,
-        return_raw: bool = False,
+        reason: str | None = None,
     ) -> dict[str, Any]:
         current = run
-        if str(current.get("status") or "") == "planned":
+        if current["status"] == "planned":
             executing = self._ensure_executing(current)
             if not executing.get("ok"):
-                return executing
+                return _completion_error(executing)
             current = executing["run"]
-        existing_review = _mapping(_mapping(current.get("checkpoint")).get("verification"))
-        review = (
-            existing_review
-            if phase == "handoff" and existing_review.get("route_version") == STORE_QUOTE_CONDUCTOR_FORMAT
-            else _technical_review(current, outcome=phase)
-        )
-        checkpoint = self._checkpoint(current, phase=phase, technical={"verification": review})
-        if not checkpoint.get("ok"):
-            return checkpoint
-        current_result = self._get_run(int(current["id"]), None)
-        if not current_result.get("ok"):
-            return current_result
-        current = current_result
-        if str(current["status"]) == "executing":
+        # Publication and handoff already saved their review with the phase.
+        if _phase(current) != phase:
+            checkpoint = self._checkpoint(
+                current, phase=phase, technical={"verification": _technical_review(current, outcome=phase)}
+            )
+            if not checkpoint.get("ok"):
+                return _completion_error(checkpoint)
+            current = {**current, **checkpoint}
+        # Only our receipts authorize the next transition. A concurrent handoff
+        # may have completed this run since the last write.
+        if current["status"] == "executing":
             verifying = self.store.transition_store_quote_conductor_run(
                 int(current["id"]),
                 status="verifying",
@@ -918,11 +902,8 @@ class StoreQuoteConductor:
                 expected_state_version=int(current["state_version"]),
             )
             if not verifying.get("ok"):
-                return verifying
-            current_result = self._get_run(int(current["id"]), None)
-            if not current_result.get("ok"):
-                return current_result
-            current = current_result
+                return _completion_error(verifying)
+            current = {**current, **verifying}
         completed = self.store.transition_store_quote_conductor_run(
             int(current["id"]),
             status="completed",
@@ -931,13 +912,14 @@ class StoreQuoteConductor:
             verification={"workflow_completed": True},
             expected_state_version=int(current["state_version"]),
         )
-        if return_raw:
-            return completed
+        if not completed.get("ok"):
+            return _completion_error(completed)
         final_run = self._get_run(int(current["id"]), None)
         return _envelope(
-            ok=bool(completed.get("ok")),
+            ok=True,
             status=phase,
-            run=final_run if final_run.get("ok") else current,
+            run=final_run if final_run.get("ok") else {**current, **completed},
+            technical={"error_code": reason} if reason else None,
         )
 
     def _compensating(self, run: dict[str, Any], *, operation: str, error_code: str) -> dict[str, Any]:
@@ -1648,6 +1630,11 @@ def _price_preview(evidence: dict[str, Any] | None) -> dict[str, Any]:
     )
 
 
+def _completion_error(receipt: dict[str, Any]) -> dict[str, Any]:
+    code = str(receipt.get("error") or "store_quote_conductor_completion_failed")
+    return _error(code, status="conflict" if code == "workflow_state_conflict" else "blocked")
+
+
 def _error(
     code: str,
     *,
@@ -1689,15 +1676,18 @@ def _envelope(
         run_id=int(item["id"]) if type(item.get("id")) is int else None,
         summary=summary,
         warnings=warnings or [],
-        next_actions=_next_actions(checkpoint, status, summary.get("error_code")),
+        next_actions=_next_actions(summary, status),
         meta={"conductor_format": STORE_QUOTE_CONDUCTOR_FORMAT},
     )
 
 
-def _next_actions(checkpoint: dict[str, Any], status: str, error_code: str | None = None) -> list[str]:
-    phase = str(checkpoint.get("phase") or "")
-    if status == "handoff" or phase == "handoff":
+def _next_actions(summary: dict[str, Any], status: str) -> list[str]:
+    phase = str(summary.get("phase") or "")
+    error_code = summary.get("error_code")
+    if phase == "handoff" or status == "handoff" or "compensating" in (status, phase, summary.get("workflow_status")):
         return ["human_review_required"]
+    if error_code == "workflow_state_conflict":
+        return []
     if error_code in _DELIVERY_TERM_ERRORS:
         return ["reopen_estimate" if phase == "published" else "refresh_evidence_and_replace_estimate"]
     if phase in {"waiting_payment", "order_created", "order_under_review"}:
