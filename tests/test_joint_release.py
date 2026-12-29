@@ -22,6 +22,8 @@ STORE_OLD = "5" * 40
 OLD_IMAGE = "sha256:" + "6" * 64
 NEW_IMAGE = "sha256:" + "7" * 64
 CRM_IMAGE = "sha256:" + "8" * 64
+NEXT_CRM = "9" * 40
+NEXT_CRM_IMAGE = "sha256:" + "a" * 64
 
 
 def backup(path, artifacts):
@@ -102,10 +104,10 @@ def lab(tmp_path, monkeypatch):
     def run(phase, path=None):
         return joint.execute(root, phase, ID, STORE, None if path is None else str(path))
 
-    def capture(*, verified=True):
+    def capture(*, verified=True, revision=CRM):
         runtime_state[0] = "exited"
         restore = {
-            "crm_revision": CRM,
+            "crm_revision": revision,
             "crm_restore_verified": True,
             "manager_restore_verified": verified,
             "scheduler_sqlite_verified": True,
@@ -125,6 +127,87 @@ def lab(tmp_path, monkeypatch):
             alias.symlink_to(paths[prefix + key])
 
     return directory, store_backup, gate_root / name, run, capture, set_runtime
+
+
+@pytest.fixture
+def replacing_crm(lab, monkeypatch):
+    path = lab[0] / "plan.json"
+    plan = joint.read_json(path)
+    plan.update(
+        previous_crm_revision=CRM, previous_crm_image=CRM_IMAGE, crm_revision=NEXT_CRM, crm_image=NEXT_CRM_IMAGE
+    )
+    joint.write_json(path, plan)
+    original = joint.docker_identity
+    current = [CRM_IMAGE, CRM]
+
+    def identity(name):
+        runtime = original(name)
+        return [*current, runtime[2]] if name == "autostopcrm" else runtime
+
+    monkeypatch.setattr(joint, "docker_identity", identity)
+    return current
+
+
+@pytest.mark.parametrize("rollback", [False, True])
+def test_crm_switch_checks_both_image_and_revision_before_opening(lab, replacing_crm, rollback):
+    directory, store, gate, run, capture, set_runtime = lab
+    run("begin")
+    capture()
+    replacing_crm[0] = NEXT_CRM_IMAGE
+    with pytest.raises(joint.ReleaseError, match="crm_writer_not_stopped"):
+        run("checkpoint", store)
+    replacing_crm[0] = CRM_IMAGE
+    run("checkpoint", store)
+    run("activate")
+    set_runtime()
+    for wrong in ([CRM_IMAGE, CRM], [CRM_IMAGE, NEXT_CRM], [NEXT_CRM_IMAGE, CRM]):
+        replacing_crm[:] = wrong
+        with pytest.raises(joint.ReleaseError, match="crm_identity_mismatch"):
+            run("accept", gate)
+    replacing_crm[:] = [NEXT_CRM_IMAGE, NEXT_CRM]
+    assert run("accept", gate) == "accepted"
+    if rollback:
+        run("rollback")
+        set_runtime(previous=True)
+        old_gate = gate.with_name(gate.name + "-rollback")
+        with pytest.raises(joint.ReleaseError, match="crm_identity_mismatch"):
+            run("rollback-open", old_gate)
+        assert not old_gate.exists()
+        replacing_crm[:] = [CRM_IMAGE, CRM]
+        assert run("rollback-open", old_gate) == "restored"
+    else:
+        gate.mkdir()
+        assert run("opened", gate) == "opened"
+    assert (directory / "trace").read_text().splitlines().count("snapshot") == 1
+
+
+def test_rejects_restore_receipt_for_target_instead_of_source(lab, replacing_crm):
+    _directory, store, _gate, run, capture, _set_runtime = lab
+    run("begin")
+    capture(revision=NEXT_CRM)
+    with pytest.raises(joint.ReleaseError, match="manager_restore_unverified"):
+        run("checkpoint", store)
+    with pytest.raises(joint.ReleaseError, match="phase_out_of_order"):
+        run("activate")
+
+
+@pytest.mark.parametrize(
+    "partial",
+    [
+        {"previous_crm_revision": CRM},
+        {"previous_crm_image": CRM_IMAGE},
+        {"previous_crm_revision": None, "previous_crm_image": CRM_IMAGE},
+        {"previous_crm_revision": CRM, "previous_crm_image": CRM_IMAGE[:-1]},
+    ],
+)
+def test_incomplete_previous_crm_blocks_hold(lab, partial):
+    directory, _store, _gate, run, _capture, _set_runtime = lab
+    path = directory / "plan.json"
+    joint.write_json(path, {**joint.read_json(path), **partial})
+    with pytest.raises(joint.ReleaseError, match="previous_crm"):
+        run("begin")
+    assert not (directory / "trace").exists()
+    assert not (directory.parent / "active.json").exists()
 
 
 def test_checkpoint_accept_and_open(lab):

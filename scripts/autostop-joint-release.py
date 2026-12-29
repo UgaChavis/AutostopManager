@@ -120,6 +120,18 @@ def available_kib(path=Path("/proc/meminfo")):
         return None
 
 
+def previous_crm(plan):
+    """The backup and rollback belong to the CRM running before the window."""
+    supplied = "previous_crm_revision" in plan
+    require(supplied == ("previous_crm_image" in plan), "previous_crm_pair_incomplete")
+    prefix = "previous_" if supplied else ""
+    revision = plan.get(prefix + "crm_revision")
+    image = plan.get(prefix + "crm_image")
+    require(isinstance(revision, str) and re.fullmatch(REVISION, revision), "previous_crm_revision_invalid")
+    require(isinstance(image, str) and re.fullmatch(rf"sha256:{DIGEST}", image), "previous_crm_image_invalid")
+    return revision, image
+
+
 def docker_identity(container):
     output = subprocess.check_output(
         [
@@ -154,6 +166,7 @@ class JointRelease:
             require(re.fullmatch(REVISION, self.plan[name]), "plan_revision_invalid")
         for name in ("store_image", "previous_store_image", "crm_image"):
             require(re.fullmatch(rf"sha256:{DIGEST}", self.plan[name]), "plan_image_invalid")
+        self.previous_crm_revision, self.previous_crm_image = previous_crm(self.plan)
         require(type(self.plan["expires_at"]) is int and self.plan["expires_at"] > 0, "plan_deadline_invalid")
         self.host = secure(directory / "host", private=False)
         require(digest(self.host) == self.plan["host_sha256"], "host_driver_changed")
@@ -215,7 +228,12 @@ class JointRelease:
             revision_file = secure(snapshot / "REVISION", private=False)
             require(revision_file.read_text(encoding="ascii").strip() == expected, "snapshot_revision_mismatch")
         require(
-            docker_identity("autostopcrm") == [self.plan["crm_image"], self.plan["crm_revision"], "running"],
+            docker_identity("autostopcrm")
+            == [
+                self.previous_crm_image if previous else self.plan["crm_image"],
+                self.previous_crm_revision if previous else self.plan["crm_revision"],
+                "running",
+            ],
             "crm_identity_mismatch",
         )
         require(
@@ -266,7 +284,7 @@ class JointRelease:
             "m2_current_state_verified",
         )
         require(
-            restore.get("crm_revision") == self.plan["crm_revision"]
+            restore.get("crm_revision") == self.previous_crm_revision
             and all(restore.get(key) is True for key in required_checks),
             "manager_restore_unverified",
         )
@@ -287,7 +305,7 @@ class JointRelease:
 
     def verify_stopped_writers(self):
         require(
-            docker_identity("autostopcrm") == [self.plan["crm_image"], self.plan["crm_revision"], "exited"],
+            docker_identity("autostopcrm") == [self.previous_crm_image, self.previous_crm_revision, "exited"],
             "crm_writer_not_stopped",
         )
         require(

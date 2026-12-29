@@ -1,8 +1,10 @@
 # Совместный выпуск Manager и Store
 
 Для общей приёмки нужен успешный `release-rehearsal` Manager и успешный
-`Prepare release` Store с опубликованным образом. CRM сохраняет свой текущий
-образ, при активации меняются его монтирования Manager и каталога инструментов.
+`Prepare release` Store с опубликованным образом. По умолчанию CRM сохраняет
+образ и меняет монтирования Manager и каталога инструментов. Для смены образа
+CRM в том же окне нужны согласование точной версии CRM в составе пакета,
+успешный CI этой версии и проверка переключения и отката в изоляции.
 В разработке достаточно изолированных данных и тестов. Регистрация транзакции
 на MNG1 и запуск `Deploy VPS` относятся к согласованному окну.
 
@@ -25,6 +27,15 @@
 размеры и время резервного копирования, восстановления и переключения.
 Сохрани штатный резерв времени Deploy VPS для отката.
 
+При смене CRM укажи целевые `crm_revision` и `crm_image`, а также оба
+исходных значения `previous_crm_revision` и `previous_crm_image`.
+Перед остановкой сверь исходную пару с работающим контейнером. Сохрани
+прежний образ и привязки до приёмки. Проверь обе версии с соответствующими
+Manager, Store и настройками планировщика. Версия в `isolated-restore.json`
+относится к моменту копирования. В отчёте `prepare-recovery.py inventory`
+сверь ожидаемую версию копии `expected_backup_crm_revision`, подтверждение
+`joint_restore_recorded` и итоговую версию `release_revisions.crm`.
+
 Установи `scripts/run-joint-release-host.py` как `host` в этом каталоге с mode
 0700. В закрытом `host-commands.json` укажи по одному непустому списку
 команд для каждого этапа ниже. Команда — массив argv с абсолютным путём
@@ -40,10 +51,10 @@
 | Этап | Что подтверждает успешный выход |
 | --- | --- |
 | `hold` | CRM ingress закрыт, CRM maintenance marker установлен. Manager Store drain, scheduler, J1, Bridge/Wake и их cgroups проверены по правилам M2. Очереди, незавершённые эффекты, исходный duty/hold и состояния служб сохранены. Все Manager/CRM writers остановлены. |
-| `snapshot` | После остановки Store создана одна закрытая копия Manager/CRM в `backup/`. В её `SHA256SUMS` входят `crm-data.tar.gz`, `manager-runtime.tar.gz`, `scheduler-registry.sqlite3` и `isolated-restore.json`. Проверка восстановления изолирована; receipt содержит точный `crm_revision` и true для `crm_restore_verified`, `manager_restore_verified`, `scheduler_sqlite_verified`, `work_sqlite_verified`, `m2_current_state_verified`. |
-| `activate` | Новые Manager и Work snapshots и Wake pin установлены с проверкой прежних привязок. CRM запущена на том же digest с новыми read-only монтированиями, сохраняя закрытый вход. Bridge и Wake готовы под паузой. Планировщик и внешние источники работы остаются удержаны. |
+| `snapshot` | После остановки Store создана одна закрытая копия Manager/CRM в `backup/`. В её `SHA256SUMS` входят `crm-data.tar.gz`, `manager-runtime.tar.gz`, `scheduler-registry.sqlite3` и `isolated-restore.json`. Проверка восстановления изолирована; receipt содержит исходный `crm_revision` и true для `crm_restore_verified`, `manager_restore_verified`, `scheduler_sqlite_verified`, `work_sqlite_verified`, `m2_current_state_verified`. |
+| `activate` | Новые Manager и Work snapshots и Wake pin установлены с проверкой прежних привязок. CRM запущена на целевых SHA и digest с новыми read-only монтированиями, сохраняя закрытый вход. Bridge и Wake готовы под паузой. Планировщик и внешние источники работы остаются удержаны. |
 | `accept` | Сверены процессы, CRM mounts, health/auth, private network и закрытая запись, Bridge/Wake и очереди. Текущая ревизия Alembic в базе Store совпадает с `head` из исходников выбранного Store SHA. Из закрытого контура `mcp-probe --store-release-check` проверяет полный MCP manifest и две Store операции чтения. |
-| `rollback` | Возвращены прежние Manager и Work привязки, прежний Wake pin и прежние CRM mounts. CRM запущена под тем же закрытым входом для проверки Store network. Данные рабочих очередей сохраняются. Store возвращает свою PostgreSQL и файлы своей процедурой. |
+| `rollback` | Возвращены прежние Manager и Work привязки, прежний Wake pin, исходный образ CRM и его монтирования. CRM запущена под тем же закрытым входом для проверки Store network. Данные рабочих очередей сохраняются. Store возвращает свою PostgreSQL и файлы своей процедурой. |
 | `check-rollback` | Подтверждены прежние SHA, CRM mounts, закрытая запись, здоровье Store и приватная авторизация. Для старого Store, который разрешает только анонимный smoke под маркером, допустима проверка protected endpoint с ожидаемым 401. |
 | `open` | Восстановлен только приём, удержанный этой транзакцией. Исходные состояния duty/hold, watchdog и таймеров сохраняются. |
 

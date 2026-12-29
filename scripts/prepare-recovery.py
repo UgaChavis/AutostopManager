@@ -104,8 +104,11 @@ def inventory(release, store_backup, generation, crm_package, store_helper):
         require(joint.verify_backup(directory, files) == receipt[kind + "_manifest_sha256"], "backup_pair_mismatch")
     restore = joint.read_json(release / "backup/isolated-restore.json")
     prefix = "previous_" if receipt["state"] == "restored" else ""
+    source_crm, _ = joint.previous_crm(plan)
     revisions = {
-        name: plan[("" if name == "crm" else prefix) + name + "_revision"] for name in ("manager", "crm", "store")
+        "manager": plan[prefix + "manager_revision"],
+        "crm": source_crm if prefix else plan["crm_revision"],
+        "store": plan[prefix + "store_revision"],
     }
     require(all(re.fullmatch(joint.REVISION, value) for value in revisions.values()), "revision_invalid")
     crm = sibling("verify-crm-backup-package")
@@ -121,7 +124,8 @@ def inventory(release, store_backup, generation, crm_package, store_helper):
     return {
         "release_revisions": revisions,
         "release_state": receipt["state"],
-        "joint_restore_recorded": restore.get("crm_revision") == revisions["crm"]
+        "expected_backup_crm_revision": source_crm,
+        "joint_restore_recorded": restore.get("crm_revision") == source_crm
         and all(
             restore.get(k) is True
             for k in (

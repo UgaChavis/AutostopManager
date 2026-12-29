@@ -164,7 +164,18 @@ def test_catalog_requires_identical_hashes_and_restorable_archive(tmp_path):
     assert output.read_bytes() == b"damaged"
 
 
-def test_inventory_distinguishes_versions_rehearsal_and_daily_copy(tmp_path, daily, monkeypatch):
+@pytest.mark.parametrize(
+    ("state", "replace_crm", "restored_revision"),
+    [
+        ("opened", False, "d"),
+        ("opened", True, "d"),
+        ("restored", True, "d"),
+        ("opened", True, "b"),
+    ],
+)
+def test_inventory_distinguishes_versions_rehearsal_and_daily_copy(
+    tmp_path, daily, monkeypatch, state, replace_crm, restored_revision
+):
     release = tmp_path / "joint"
     destination = tmp_path / "store"
     release.mkdir(mode=0o700)
@@ -187,6 +198,7 @@ def test_inventory_distinguishes_versions_rehearsal_and_daily_copy(tmp_path, dai
     )
     crm.git_read = crm.verify.__globals__["git_read"]
     monkeypatch.setattr(recovery, "sibling", lambda _: crm)
+    source = {"previous_crm_revision": "d" * 40, "previous_crm_image": "sha256:" + "1" * 64} if replace_crm else {}
     joint.write_json(
         release / "plan.json",
         {
@@ -194,7 +206,11 @@ def test_inventory_distinguishes_versions_rehearsal_and_daily_copy(tmp_path, dai
             "joint_release_id": release.name,
             "manager_revision": "c" * 40,
             "store_revision": "e" * 40,
-            "crm_revision": "d" * 40,
+            "previous_manager_revision": "a" * 40,
+            "previous_store_revision": "f" * 40,
+            "crm_revision": ("b" if replace_crm else "d") * 40,
+            "crm_image": "sha256:" + "2" * 64,
+            **source,
         },
     )
     for path, files in [(manager, joint.MANAGER_ARTIFACTS), (destination, joint.STORE_ARTIFACTS)]:
@@ -203,7 +219,7 @@ def test_inventory_distinguishes_versions_rehearsal_and_daily_copy(tmp_path, dai
             joint.write_json(
                 path / name,
                 {
-                    "crm_revision": "d" * 40,
+                    "crm_revision": restored_revision * 40,
                     **dict.fromkeys(
                         (
                             "manager_restore_verified",
@@ -221,7 +237,7 @@ def test_inventory_distinguishes_versions_rehearsal_and_daily_copy(tmp_path, dai
         release / "receipt.json",
         {
             "format": "autostop.joint-release.receipt.v1",
-            "state": "opened",
+            "state": state,
             "plan_sha256": joint.digest(release / "plan.json"),
             "store_backup": str(destination),
             "manager_manifest_sha256": joint.digest(manager / "SHA256SUMS"),
@@ -229,7 +245,10 @@ def test_inventory_distinguishes_versions_rehearsal_and_daily_copy(tmp_path, dai
         },
     )
     result = recovery.inventory(release, destination, daily, package, helper)
-    assert result["joint_restore_recorded"] and result["store_daily_restored"] is None
+    assert result["joint_restore_recorded"] is (restored_revision == "d")
+    assert result["store_daily_restored"] is None
+    assert result["release_revisions"]["crm"] == ("b" if replace_crm and state == "opened" else "d") * 40
+    assert result["expected_backup_crm_revision"] == "d" * 40
     assert result["crm_package_matches_release"] and not result["store_helper_matches_release"]
     assert result["store_daily_helper_sha256"] is None and result["store_helper_sha256"] == joint.digest(helper)
     (destination / "database.dump").write_bytes(b"modified")
