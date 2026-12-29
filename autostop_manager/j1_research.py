@@ -2367,19 +2367,34 @@ def _prune(conn: sqlite3.Connection) -> None:
             break
 
 
-def _worker_needs_write(*, check_legacy_urls: bool) -> bool:
+def _queue_needs_write(conn: sqlite3.Connection, *, check_legacy_urls: bool) -> bool:
+    if not check_legacy_urls:
+        return conn.execute("SELECT 1 FROM jobs WHERE status='queued' LIMIT 1").fetchone() is not None
+    # A queued job yields NULL first; otherwise inspect only the next
+    # migration batch. A permanently invalid legacy URL needs no write.
+    rows = conn.execute(
+        f"""SELECT NULL AS url WHERE EXISTS (SELECT 1 FROM jobs WHERE status='queued')
+            UNION ALL SELECT url FROM ({_PENDING_CANONICAL_URLS})"""
+    )
+    return any(row["url"] is None or _canonical_url(row["url"]) for row in rows)
+
+
+def _worker_needs_write(*, check_legacy_urls: bool, poll_until: float | None = None) -> bool:
+    """Reuse an idle reader until work arrives or the next housekeeping pass."""
     try:
+        path = _db_path()
+        opened = path.stat()
         with _db(readonly=True) as conn:
-            if not check_legacy_urls:
-                return conn.execute("SELECT 1 FROM jobs WHERE status='queued' LIMIT 1").fetchone() is not None
-            # A queued job yields NULL first; otherwise inspect only the next
-            # migration batch. A permanently invalid legacy URL needs no write.
-            rows = conn.execute(
-                f"""SELECT NULL AS url WHERE EXISTS (SELECT 1 FROM jobs WHERE status='queued')
-                    UNION ALL SELECT url FROM ({_PENDING_CANONICAL_URLS})"""
-            )
-            return any(row["url"] is None or _canonical_url(row["url"]) for row in rows)
-    except sqlite3.OperationalError:
+            # Finish each SELECT before sleeping so no WAL snapshot stays pinned.
+            while not _queue_needs_write(conn, check_legacy_urls=check_legacy_urls):
+                if poll_until is None:
+                    return False
+                time.sleep(2)
+                if _STOP or time.monotonic() >= poll_until or not os.path.samestat(opened, path.stat()):
+                    return False
+                check_legacy_urls = False
+            return True
+    except (FileNotFoundError, sqlite3.OperationalError):
         # A missing or old cache must still go through normal initialization.
         return True
 
@@ -3093,14 +3108,17 @@ def _run_locked_worker(*, once: bool) -> None:
             prune_vin()
             last_maintenance = time.monotonic()
         prune_due = time.monotonic() - last_prune > 3600
-        job_id = None
         # Legacy backfill can share the maintenance cadence. Poll new jobs every tick.
-        if prune_due or _worker_needs_write(check_legacy_urls=maintenance_due):
-            with _db() as conn:
-                if prune_due:
-                    _prune(conn)
-                    last_prune = time.monotonic()
-                job_id = _claim_job(conn)
+        poll_until = None if once else min(last_maintenance + 60, last_prune + 3600)
+        if not prune_due and not _worker_needs_write(check_legacy_urls=maintenance_due, poll_until=poll_until):
+            if once:
+                return
+            continue
+        with _db() as conn:
+            if prune_due:
+                _prune(conn)
+                last_prune = time.monotonic()
+            job_id = _claim_job(conn)
         if job_id:
             try:
                 _work_job(job_id)
@@ -3126,9 +3144,7 @@ def _run_locked_worker(*, once: bool) -> None:
                             (_WORKER_FAILED, job_id),
                         )
                     conn.commit()
-        elif once:
-            return
-        else:
+        elif not once:
             time.sleep(2)
         if once:
             return

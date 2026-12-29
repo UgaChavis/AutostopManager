@@ -86,6 +86,84 @@ def test_idle_worker_reads_without_write_transaction_then_claims_new_job(monkeyp
     assert j1.research_status(job_id)["status"] == "completed"
 
 
+def test_idle_worker_shares_reader_without_pinning_snapshot(monkeypatch):
+    clock = 100.0
+    readers = []
+    connect = sqlite3.connect
+    claimed = []
+
+    def traced_connect(database, *args, **kwargs):
+        conn = connect(database, *args, **kwargs)
+        if "mode=ro" in str(database):
+            readers.append(conn)
+        return conn
+
+    def next_tick(delay):
+        nonlocal clock
+        assert delay == 2 and clock <= 110.0
+        clock += delay
+        if clock == 112.0:
+            assert len(readers) == 1
+            writer = connect(j1._db_path(), timeout=0)
+            try:
+                writer.execute(
+                    """INSERT INTO jobs(id,objective,max_pages,status,created_at,updated_at)
+                       VALUES ('next','synthetic',1,'queued','2000','2000')"""
+                )
+                writer.commit()
+                assert writer.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone() == (0, 0, 0)
+            finally:
+                writer.close()
+
+    def work(job_id):
+        claimed.append((job_id, clock))
+        j1._on_stop(signal.SIGTERM, None)
+
+    monkeypatch.setattr(sqlite3, "connect", traced_connect)
+    monkeypatch.setattr(j1.time, "monotonic", lambda: clock)
+    monkeypatch.setattr(j1.time, "sleep", next_tick)
+    monkeypatch.setattr(j1, "_work_job", work)
+    j1.run_worker()
+    assert claimed == [("next", 112.0)]
+    for reader in readers:
+        with pytest.raises(sqlite3.ProgrammingError):
+            reader.execute("SELECT 1")
+
+
+def test_idle_worker_reopens_a_replaced_queue(monkeypatch, tmp_path):
+    replacement = tmp_path / "replacement.sqlite3"
+    with j1._db() as conn:
+        target = sqlite3.connect(replacement)
+        try:
+            conn.backup(target)
+            target.execute(
+                """INSERT INTO jobs(id,objective,max_pages,status,created_at,updated_at)
+                   VALUES ('new','synthetic',1,'queued','2000','2000')"""
+            )
+            target.commit()
+        finally:
+            target.close()
+
+    ticks = []
+    claimed = []
+
+    def next_tick(delay):
+        assert not ticks
+        ticks.append(delay)
+        replacement.replace(j1._db_path())
+
+    def work(job_id):
+        claimed.append(job_id)
+        j1._on_stop(signal.SIGTERM, None)
+
+    monkeypatch.setattr(j1.time, "monotonic", lambda: 100.0)
+    monkeypatch.setattr(j1.time, "sleep", next_tick)
+    monkeypatch.setattr(j1, "_work_job", work)
+    j1.run_worker()
+    assert ticks == [2]
+    assert claimed == ["new"]
+
+
 def test_idle_worker_recognizes_missing_database_and_pending_url_backfill():
     assert j1._worker_needs_write(check_legacy_urls=False)
     with j1._db() as conn, conn:
