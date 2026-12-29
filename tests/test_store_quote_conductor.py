@@ -239,6 +239,58 @@ def _published(conductor: StoreQuoteConductor) -> dict:
     return result
 
 
+@pytest.mark.parametrize(
+    ("operation", "prepare", "method", "intervening"),
+    [
+        ("draft", _evidence_ready, "replace_estimate_draft", "evidence"),
+        ("publish", _draft_saved, "submit_estimate", "decline"),
+        ("publish", _draft_saved, "submit_estimate", "evidence"),
+        ("reopen", _published, "reopen_estimate", "handoff"),
+        ("order", _published, "confirm_estimate_order_from_telegram", "handoff"),
+    ],
+)
+def test_conductor_rechecks_ledger_after_dry_run(tmp_path, monkeypatch, operation, prepare, method, intervening):
+    conductor, gateway, store = _conductor(tmp_path)
+    second, _, _ = _conductor(tmp_path, gateway)
+    ready = prepare(conductor)
+    scope = {
+        "run_id": ready["run_id"],
+        "quote_request_id": "quote-1",
+        "expected_state_version": ready["summary"]["state_version"],
+    }
+    original = getattr(gateway, method)
+    calls = []
+    updated = None
+
+    def intervened(**kwargs):
+        nonlocal updated
+        calls.append(kwargs["mode"])
+        result = original(**kwargs)
+        if kwargs["mode"] == "dry_run":
+            assert second.execute(operation=intervening, **scope, evidence=deepcopy(_EVIDENCE))["ok"]
+            updated = store.get_manager_run(ready["run_id"])
+        return result
+
+    monkeypatch.setattr(gateway, method, intervened)
+    result = conductor.execute(
+        operation=operation,
+        **scope,
+        expected_revision=gateway.revision,
+        idempotency_key="quote-review-001",
+        correlation_id="quote-correlation-001",
+        entries=deepcopy(_ENTRIES),
+        coverage=deepcopy(_COVERAGE),
+        customer_response="client-visible response",
+        published_snapshot_hash=_SNAPSHOT_HASH,
+        consent_context_hash=_CONSENT_HASH,
+    )
+    assert calls == ["dry_run"]
+    assert result["ok"] is False
+    assert result["status"] == "conflict"
+    assert store.get_manager_run(ready["run_id"]) == updated
+    assert gateway.converted_order_id is None
+
+
 def test_conductor_uses_separate_keys_for_preview_and_apply(tmp_path):
     conductor, gateway, _store = _conductor(tmp_path)
     drafted = _draft_saved(conductor)
@@ -853,6 +905,45 @@ def test_conductor_replayed_start_rejects_changed_scope(tmp_path, monkeypatch, c
     assert replay["ok"] is False
     assert replay["warnings"] == ["idempotency_key_conflict"]
     assert store.get_manager_run(current["run_id"]) == before
+    assert all(name == "get" for name, _ in gateway.calls)
+
+
+@pytest.mark.parametrize("operation", ["draft", "evidence", "decline"])
+def test_resuming_planned_run_does_not_adopt_concurrent_evidence(tmp_path, monkeypatch, operation):
+    conductor, gateway, store = _conductor(tmp_path)
+    second, _, _ = _conductor(tmp_path, gateway)
+    started = _start(conductor)
+    scope = {"run_id": started["run_id"], "quote_request_id": "quote-1"}
+    transition = StoreState.transition_store_quote_conductor_run
+    updated = None
+
+    def resume(self, run_id, **kwargs):
+        nonlocal updated
+        result = transition(self, run_id, **kwargs)
+        if kwargs["status"] == "executing":
+            assert second.execute(
+                operation="evidence",
+                **scope,
+                expected_state_version=result["state_version"],
+                evidence={**_EVIDENCE, "offer_count": 7},
+            )["ok"]
+            updated = store.get_manager_run(run_id)
+        return result
+
+    monkeypatch.setattr(StoreState, "transition_store_quote_conductor_run", resume)
+    result = conductor.execute(
+        operation=operation,
+        **scope,
+        expected_state_version=started["summary"]["state_version"],
+        expected_revision=gateway.revision,
+        idempotency_key="quote-resume-001",
+        correlation_id="quote-correlation-001",
+        evidence=deepcopy(_EVIDENCE),
+        entries=deepcopy(_ENTRIES),
+        coverage=deepcopy(_COVERAGE),
+    )
+    assert result["ok"] is False
+    assert store.get_manager_run(started["run_id"]) == updated
     assert all(name == "get" for name, _ in gateway.calls)
 
 

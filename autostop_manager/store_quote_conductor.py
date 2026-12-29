@@ -593,10 +593,12 @@ class StoreQuoteConductor:
         if before.updated_at != expected_revision:
             return _error("store_quote_conductor_expected_revision_stale", run=run, status="conflict")
         conflict_reason = _snapshot_handoff_reason(before)
-        if conflict_reason and preview:
-            return _error(conflict_reason, run=run, status="conflict")
         if conflict_reason:
-            return self._handoff_from_run(run, reason=conflict_reason)
+            return (
+                _error(conflict_reason, run=run, status="conflict")
+                if preview
+                else self._handoff_from_run(run, reason=conflict_reason)
+            )
         if operation == "publish" and (
             before.has_positions != bool(request["contract_changes"]["entries_count"])
             or before.entries_hash != request["contract_changes"]["entries_sha256"]
@@ -648,6 +650,10 @@ class StoreQuoteConductor:
         )
         if not apply_contract.get("ok"):
             return _error("store_quote_conductor_action_contract_blocked", run=run)
+        # A handoff or new evidence during the Store dry run changes only the Manager ledger.
+        current = self._require_active_run(run_id, quote_request_id, int(run["state_version"]))
+        if not current.get("ok"):
+            return _error(str(current["error"]), status="conflict")
         applied = self._invoke_write(
             operation=operation,
             quote_request_id=quote_request_id,
@@ -1039,8 +1045,9 @@ class StoreQuoteConductor:
             return {"ok": False, "error": "store_quote_conductor_not_resumable"}
         if not transitioned.get("ok"):
             return {"ok": False, "error": str(transitioned.get("error") or "store_quote_conductor_resume_failed")}
-        current = self._get_run(int(run["id"]), None)
-        return {"ok": bool(current.get("ok")), "run": current} if current.get("ok") else current
+        # Keep the revision we acquired. A fresh read could pick up another session's evidence.
+        current = {**run, "status": transitioned["status"], "state_version": transitioned["state_version"]}
+        return {"ok": True, "run": current}
 
     def _checkpoint(
         self,
