@@ -1358,11 +1358,20 @@ class TelegramInbox:
             is not None
         )
 
+    def execution_slot_refs(self) -> list[dict[str, Any]]:
+        """Read active identities without collecting each peer's effects and history."""
+        slots = []
+        for row in self._db.execute(
+            "SELECT s.job_id, j.peer_id, s.phase AS slot_phase "
+            "FROM global_slot s LEFT JOIN jobs j USING(job_id) ORDER BY s.rowid"
+        ):
+            if row["peer_id"] is None:
+                raise InboxError("inbox_job_unavailable")
+            slots.append(dict(row))
+        return slots
+
     def execution_slots(self) -> list[dict[str, Any]]:
-        return [
-            {**self.read_job(row["job_id"]), "slot_phase": row["phase"]}
-            for row in self._db.execute("SELECT job_id,phase FROM global_slot ORDER BY rowid")
-        ]
+        return [self.read_job(slot["job_id"]) | slot for slot in self.execution_slot_refs()]
 
     def execution_slot(self, *, job_id: str | None = None, peer_id: int | None = None) -> dict[str, Any] | None:
         if job_id is not None:
@@ -1371,12 +1380,12 @@ class TelegramInbox:
             _positive(peer_id, "inbound_peer_invalid")
         slots = [
             slot
-            for slot in self.execution_slots()
+            for slot in self.execution_slot_refs()
             if (job_id is None or slot["job_id"] == job_id) and (peer_id is None or slot["peer_id"] == peer_id)
         ]
         if len(slots) > 1:
             raise InboxError("inbox_execution_ambiguous")
-        return slots[0] if slots else None
+        return self.read_job(slots[0]["job_id"]) | slots[0] if slots else None
 
     def progress(self, *, job_id: str, lease: str) -> dict[str, Any]:
         """Extend an unexpired lease only when the executor observes progress."""

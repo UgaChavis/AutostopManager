@@ -783,7 +783,7 @@ class DurableInboundMonitor(InboundMonitor):
         )
 
     def begin_context(self, job: dict[str, Any]) -> None:
-        active = {slot["job_id"] for slot in self.inbox.execution_slots()}
+        active = {slot["job_id"] for slot in self.inbox.execution_slot_refs()}
         for identifier in self.context_jobs.keys() - active:
             del self.context_jobs[identifier]
         current = self.context_jobs.get(job["job_id"])
@@ -852,8 +852,8 @@ class DurableInboundMonitor(InboundMonitor):
             return
         if peer_id not in self.context_messages:
             # Retain every active peer; only inactive cached contexts are evictable.
-            active = {job["peer_id"] for job in self.inbox.execution_slots()}
             if len(self.context_messages) >= 64:
+                active = {slot["peer_id"] for slot in self.inbox.execution_slot_refs()}
                 victim = next((peer for peer in self.context_messages if peer not in active), None)
                 if victim is not None:
                     del self.context_messages[victim]

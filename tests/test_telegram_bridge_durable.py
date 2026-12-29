@@ -257,6 +257,28 @@ def _job(monitor, *, running=True):
     return job
 
 
+def test_context_cleanup_preserves_other_active_peers_without_loading_their_jobs(tmp_path, monkeypatch):
+    _, monitor = _runtime(tmp_path)
+    with monitor.inbox as inbox:
+        for peer in (42, 43):
+            inbox.record(peer, 1)
+        first, second = _job(monitor, running=False), _job(monitor, running=False)
+        monitor.begin_context(first)
+        monitor.context_jobs["inactive"] = {"peer": 44}
+        for peer in range(44, 107):
+            monitor.context_messages[peer] = {}
+
+        def unexpected_read(job_id):
+            pytest.fail(f"context cleanup loaded job {job_id}")
+
+        monkeypatch.setattr(inbox, "read_job", unexpected_read)
+        monitor.begin_context(second)
+        monitor.remember_context(_message(2, peer=107))
+        assert set(monitor.context_jobs) == {first["job_id"], second["job_id"]}
+        assert {42, 43, 107} <= monitor.context_messages.keys()
+        assert 44 not in monitor.context_messages
+
+
 async def _read_full_history_and_confirm(client, config, monitor, job):
     request = {
         "operation": "read",

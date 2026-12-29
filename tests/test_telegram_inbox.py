@@ -1339,6 +1339,41 @@ def test_parallel_claims_and_restart_are_isolated_by_peer(tmp_path: Path, clock:
         assert claim(inbox)["peer_id"] == 1
 
 
+def test_execution_lookup_reads_details_only_for_the_selected_job(inbox: TelegramInbox, monkeypatch) -> None:
+    for peer in range(1, 6):
+        inbox.record(peer, 1)
+    jobs = [claim(inbox) for _ in range(5)]
+    expected = inbox.execution_slots()[2]
+    reads = []
+    read_job = inbox.read_job
+
+    def recorded(job_id):
+        reads.append(job_id)
+        return read_job(job_id)
+
+    monkeypatch.setattr(inbox, "read_job", recorded)
+    assert inbox.execution_slot(peer_id=expected["peer_id"]) == expected
+    assert inbox.execution_slot(job_id=expected["job_id"]) == expected
+    assert inbox.execution_slot(job_id=jobs[0]["job_id"], peer_id=jobs[1]["peer_id"]) is None
+    assert inbox.execution_slot(peer_id=10) is None
+    with pytest.raises(InboxError, match="inbox_execution_ambiguous"):
+        inbox.execution_slot()
+    assert reads == [expected["job_id"], expected["job_id"]]
+
+
+def test_missing_job_does_not_make_an_occupied_slot_look_free(inbox: TelegramInbox) -> None:
+    inbox.record(1, 1)
+    job = claim(inbox)
+    inbox._db.execute("PRAGMA foreign_keys=OFF")
+    with inbox._db:
+        inbox._db.execute("DELETE FROM jobs WHERE job_id=?", (job["job_id"],))
+    inbox._db.execute("PRAGMA foreign_keys=ON")
+    with pytest.raises(InboxError, match="inbox_job_unavailable"):
+        inbox.execution_slot(peer_id=1)
+    with pytest.raises(InboxError, match="inbox_job_unavailable"):
+        inbox.execution_slots()
+
+
 def test_progress_extends_only_the_unexpired_running_lease(inbox: TelegramInbox, clock: Clock) -> None:
     inbox.record(1, 1)
     job = running(inbox)
