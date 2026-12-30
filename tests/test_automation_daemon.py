@@ -699,6 +699,37 @@ def test_outbox_invalid_preview_and_deterministic_apply_error_are_recorded():
     assert apply_store.finished[0]["result_code"] == "automation_telegram_rejected"
 
 
+@pytest.mark.parametrize("wait_before", ["preview", "apply"])
+def test_outbox_rechecks_ownership_after_waiting_for_a_worker(monkeypatch, wait_before):
+    current = True
+
+    class Store(RecordingOutboxStore):
+        def outbox_claim_is_current(self, **_kwargs):
+            return current
+
+    store = Store()
+    notifier = FakeNotifier()
+    daemon = _unit_daemon(store, notifier=notifier)
+    to_thread = asyncio.to_thread
+
+    async def queued(function, *args, **kwargs):
+        def worker():
+            nonlocal current
+            stage = "apply" if notifier.calls else "preview"
+            if stage == wait_before:
+                current = False
+            return function(*args, **kwargs)
+
+        return await to_thread(worker)
+
+    monkeypatch.setattr(asyncio, "to_thread", queued)
+    asyncio.run(daemon._execute_outbox(_outbox_claim()))
+
+    assert [call[0] for call in notifier.calls] == (["preview"] if wait_before == "apply" else [])
+    assert len(store.cancelled) == 1
+    assert not store.finished
+
+
 def test_outbox_rechecks_fence_before_apply_and_holds_unknown_result():
     stale_store = RecordingOutboxStore([True, False])
     stale_notifier = FakeNotifier()

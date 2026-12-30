@@ -230,8 +230,9 @@ class AutomationDaemon:
                     )
                 else:
                     text = "Центр автоматизаций: CRM-дайджест снова работает. Инцидент закрыт."
+        notifier = self.notifier
         recovery_only = claim.get("recovery_only") is True
-        if text is None or self.notifier is None:
+        if text is None or notifier is None:
             if recovery_only:
                 # An unavailable readback leaves the earlier delivery uncertain.
                 self.store.block_outbox_claim(
@@ -253,7 +254,7 @@ class AutomationDaemon:
         if recovery_only:
             try:
                 lookup = await asyncio.to_thread(
-                    self.notifier.lookup,
+                    notifier.lookup,
                     idempotency_key=str(claim["idempotency_key"]),
                     text_sha256=expected_hash,
                 )
@@ -281,28 +282,9 @@ class AutomationDaemon:
                     fencing_token=int(claim["fencing_token"]),
                 )
             return
-        if not self.store.outbox_claim_is_current(
-            outbox_id=str(claim["outbox_id"]),
-            owner=self.owner,
-            fencing_token=int(claim["fencing_token"]),
-            claimed_revision=int(claim["claimed_revision"]),
-        ):
-            self.store.cancel_outbox_claim(
-                outbox_id=str(claim["outbox_id"]),
-                owner=self.owner,
-                fencing_token=int(claim["fencing_token"]),
-            )
-            return
-        try:
-            preview = await asyncio.to_thread(self.notifier.preview, text)
-            token = preview.get("contract_token")
-            if (
-                preview.get("mode") != "dry_run"
-                or preview.get("text_sha256") != expected_hash
-                or not isinstance(token, str)
-                or not token
-            ):
-                raise AutomationJobError("automation_notification_preview_invalid")
+
+        def notify_if_current(contract_token: str | None = None) -> dict[str, Any] | None:
+            # The lease, revision or hold can change while the call waits for a worker.
             if not self.store.outbox_claim_is_current(
                 outbox_id=str(claim["outbox_id"]),
                 owner=self.owner,
@@ -314,13 +296,30 @@ class AutomationDaemon:
                     owner=self.owner,
                     fencing_token=int(claim["fencing_token"]),
                 )
-                return
-            applied = await asyncio.to_thread(
-                self.notifier.apply,
+                return None
+            if contract_token is None:
+                return notifier.preview(text)
+            return notifier.apply(
                 text,
-                contract_token=token,
+                contract_token=contract_token,
                 idempotency_key=str(claim["idempotency_key"]),
             )
+
+        try:
+            preview = await asyncio.to_thread(notify_if_current)
+            if preview is None:
+                return
+            token = preview.get("contract_token")
+            if (
+                preview.get("mode") != "dry_run"
+                or preview.get("text_sha256") != expected_hash
+                or not isinstance(token, str)
+                or not token
+            ):
+                raise AutomationJobError("automation_notification_preview_invalid")
+            applied = await asyncio.to_thread(notify_if_current, token)
+            if applied is None:
+                return
             if (
                 applied.get("verified") is not True
                 or type(applied.get("message_id")) is not int
