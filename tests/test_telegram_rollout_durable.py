@@ -84,7 +84,8 @@ def test_existing_work_release_requires_previous_runtime_before_side_effects(tmp
         assert not venv.exists() and not venv.is_symlink()
 
 
-def test_work_bridge_ready_uses_release_not_cwd_after_sudo_environment_reset(tmp_path):
+@pytest.mark.parametrize("executable", ["python", "python3.12"])
+def test_work_bridge_ready_uses_release_not_cwd_after_sudo_environment_reset(tmp_path, executable):
     source = (ROOT / "scripts/deploy_telegram_bridge.sh").read_text()
     functions = re.findall(
         r"(?ms)^(?:work_bridge_status|work_bridge_ready_from_status|bridge_ready)\(\) \{\n.*?^\}", source
@@ -105,7 +106,7 @@ def test_work_bridge_ready_uses_release_not_cwd_after_sudo_environment_reset(tmp
     (shadow / "telegram_bridge.py").write_text(
         f"from pathlib import Path\nPath({str(marker)!r}).touch()\nraise SystemExit(1)\n"
     )
-    venv_python = tmp_path / "venv" / "bin" / "python"
+    venv_python = tmp_path / "venv" / "bin" / executable
     venv_python.parent.mkdir(parents=True)
     venv_python.write_text(f'#!/bin/sh\nexec {shlex.quote(sys.executable)} "$@"\n')
     venv_python.chmod(0o755)
@@ -123,6 +124,7 @@ def test_work_bridge_ready_uses_release_not_cwd_after_sudo_environment_reset(tmp
             "service_user": "fake-user",
             "current_link": str(release),
             "venv_root": str(venv_python.parents[1]),
+            "work_python": str(venv_python),
             "work_inbound_expected": "1",
         },
         capture_output=True,
@@ -134,7 +136,8 @@ def test_work_bridge_ready_uses_release_not_cwd_after_sudo_environment_reset(tmp
     assert not (package / "__pycache__").exists()
 
 
-def test_release_activation_leaves_the_candidate_tree_unchanged(tmp_path):
+@pytest.mark.parametrize("executable", ["python", "python3.12"])
+def test_release_activation_leaves_the_candidate_tree_unchanged(tmp_path, executable):
     source = (ROOT / "scripts/deploy_telegram_bridge.sh").read_text()
     function = re.search(r"(?ms)^start_candidate_work_bridge\(\) \{\n.*?^\}", source)
     assert function
@@ -148,7 +151,7 @@ def test_release_activation_leaves_the_candidate_tree_unchanged(tmp_path):
     )
     venv = tmp_path / "venv"
     (venv / "bin").mkdir(parents=True)
-    (venv / "bin/python").symlink_to(sys.executable)
+    (venv / "bin" / executable).symlink_to(sys.executable)
     marker = tmp_path / "activated"
     shell = """
 systemctl() { return 0; }
@@ -165,6 +168,7 @@ sleep() { :; }
             "ACTIVATED": str(marker),
             "release_dir": str(package.parent),
             "venv_root": str(venv),
+            "work_python": str(venv / "bin" / executable),
             "service_unit": "synthetic.service",
         },
         capture_output=True,
@@ -423,13 +427,17 @@ def test_explicit_downgrade_is_rejected_before_current_service_stops(tmp_path):
     assert "unexpected_service_mutation" not in result.stdout
 
 
-@pytest.mark.parametrize("mismatch", ["none", "missing", "other", "outside", "symlink"])
+@pytest.mark.parametrize("mismatch", ["none", "versioned", "bad_name", "missing", "other", "outside", "symlink"])
 def test_reuse_runtime_checks_both_effective_paths_before_stop(tmp_path, mismatch):
     source = (ROOT / "scripts/deploy_telegram_bridge.sh").read_text()
     assert source.index("! check_shared_work_runtime") < source.index('if ! systemctl stop "${service_unit}"')
-    shared = re.search(r"(?ms)^shared_work_python\(\) \{\n.*?^\}", source).group()
+    shared = "\n".join(
+        re.search(rf"(?ms)^{name}\(\) \{{\n.*?^\}}", source).group()
+        for name in ("shared_work_python", "prepare_work_runtime_candidate", "check_shared_work_runtime")
+    )
     shared = shared.replace("/opt/autostop-manager-cold-releases", str(tmp_path / "cold"))
-    python = tmp_path / "cold" / ("a" * 40) / "venv/bin/python"
+    executable = {"versioned": "python3.12", "bad_name": "python3x12"}.get(mismatch, "python")
+    python = tmp_path / "cold" / ("a" * 40) / "venv/bin" / executable
     python.parent.mkdir(parents=True)
     python.write_text("#!/bin/sh\nexit 0\n")
     python.chmod(0o755)
@@ -449,13 +457,28 @@ def test_reuse_runtime_checks_both_effective_paths_before_stop(tmp_path, mismatc
     (scripts / "work-telegram-python.sh").write_text(
         'if [[ "$1" = "wake" ]]; then echo "$WAKE"; else echo "$BRIDGE"; fi\n'
     )
+    checks = """
+set -eu
+account=work
+reuse_runtime=1
+previous_release="$SOURCE_DIR"
+unit_path="$SOURCE_DIR/scripts/work-telegram-python.sh"
+service_user=synthetic
+staging_dir="$SOURCE_DIR"
+sudo() { test "$5" = "$BRIDGE"; }
+prepare_work_runtime_candidate
+test "$venv_root/bin" = "${BRIDGE%/*}"
+check_shared_work_runtime
+echo "$work_python"
+"""
     result = subprocess.run(
-        ["bash", "-c", shared + "\nshared_work_python"],
+        ["bash", "-c", shared + checks],
         env={"SOURCE_DIR": str(tmp_path), "BRIDGE": str(python), "WAKE": str(wake), "PATH": "/usr/bin:/bin"},
         capture_output=True,
         text=True,
         timeout=5,
     )
-    assert (result.returncode == 0) == (mismatch == "none")
-    if mismatch == "none":
+    accepted = mismatch in {"none", "versioned"}
+    assert (result.returncode == 0) == accepted
+    if accepted:
         assert result.stdout.strip() == str(python)

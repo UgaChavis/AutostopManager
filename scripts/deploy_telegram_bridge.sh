@@ -59,6 +59,7 @@ case "${account}" in
     service_unit="autostop-work-telegram.service"
     service_user="autostop-work-telegram"
     venv_root="/opt/autostop-work-telegram-venv"
+    work_python="${venv_root}/bin/python"
     work_runtime_root="/opt/autostop-work-telegram-runtimes"
     work_model_link="/opt/autostop-work-telegram-models/faster-whisper-small"
     media_wrapper_path="/usr/local/sbin/autostop-work-telegram-media"
@@ -226,9 +227,9 @@ shared_work_python() {
   local bridge_python wake_python runtime
   bridge_python="$(bash "${SOURCE_DIR}/scripts/work-telegram-python.sh" bridge)" || return 1
   wake_python="$(bash "${SOURCE_DIR}/scripts/work-telegram-python.sh" wake)" || return 1
-  [[ "${bridge_python}" == "${wake_python}" && -x "${bridge_python}" ]] || return 1
-  [[ "${bridge_python}" =~ ^/opt/autostop-manager-cold-releases/[0-9a-f]{40}/venv/bin/python$ ]] || return 1
-  runtime="${bridge_python%/bin/python}"
+  [[ "${bridge_python}" == "${wake_python}" && -f "${bridge_python}" && -x "${bridge_python}" ]] || return 1
+  [[ "${bridge_python}" =~ ^/opt/autostop-manager-cold-releases/[0-9a-f]{40}/venv/bin/python(3\.12)?$ ]] || return 1
+  runtime="${bridge_python%/bin/*}"
   [[ "$(readlink -e -- "${runtime}")" == "${runtime}" ]] || return 1
   printf '%s\n' "${bridge_python}"
 }
@@ -236,7 +237,7 @@ shared_work_python() {
 check_shared_work_runtime() {
   local python
   python="$(shared_work_python)" || return 1
-  [[ "${python}" == "${venv_root}/bin/python" ]] || return 1
+  [[ "${python}" == "${work_python}" ]] || return 1
   sudo -u "${service_user}" /usr/bin/timeout 25s "${python}" -I -B - "${staging_dir}" <<'PYTHON'
 import sys
 from importlib.metadata import version
@@ -263,9 +264,9 @@ prepare_work_runtime_candidate() {
   [[ "${account}" == "work" ]] || return 0
   if [[ "${reuse_runtime}" -eq 1 ]]; then
     [[ -n "${previous_release}" && -f "${unit_path}" && ! -L "${unit_path}" ]] || return 1
-    local effective
-    effective="$(shared_work_python)" || return 1
-    venv_root="${effective%/bin/python}"
+    # Use the exact ExecStart path. The unversioned alias need not start the same interpreter.
+    work_python="$(shared_work_python)" || return 1
+    venv_root="${work_python%/bin/*}"
     return 0
   fi
   work_runtime_dir="${work_runtime_root}/${revision}"
@@ -434,7 +435,7 @@ fi
 
 work_bridge_status() {
   sudo -u "${service_user}" env PYTHONSAFEPATH=1 PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="${current_link}" \
-    "$@" "${venv_root}/bin/python" -m autostop_manager.telegram_bridge --account work status
+    "$@" "${work_python}" -m autostop_manager.telegram_bridge --account work status
 }
 
 work_bridge_ready_from_status() {
@@ -637,7 +638,7 @@ start_candidate_work_bridge() {
         # A lost activation response cannot authorize a second write.
         work_activation_requested=1
         /usr/bin/timeout --kill-after=1s 8s env PYTHONSAFEPATH=1 PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="${release_dir}" \
-          "${venv_root}/bin/python" -m autostop_manager.telegram_bridge --account work \
+          "${work_python}" -m autostop_manager.telegram_bridge --account work \
           release-activate --release-dir "${release_dir}" >/dev/null || true
         for _activation_attempt in $(seq 1 15); do
           if systemctl is-active --quiet "${service_unit}" \
@@ -802,7 +803,7 @@ activate_new_release_assets() {
   if ! systemctl daemon-reload; then
     return 1
   fi
-  if [[ "${reuse_runtime}" -eq 1 && "$(shared_work_python)" != "${venv_root}/bin/python" ]]; then
+  if [[ "${reuse_runtime}" -eq 1 && "$(shared_work_python)" != "${work_python}" ]]; then
     return 1
   fi
   activate_work_runtime || return 1
