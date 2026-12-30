@@ -75,7 +75,6 @@ class _Pending:
     future: asyncio.Future[Any]
     deadline: float
     job_id: str | None = None
-    started: bool = False
     expiry: asyncio.TimerHandle | None = None
     queued_until: float | None = None
 
@@ -156,16 +155,17 @@ class _EffectLane:
             item.queued_until = loop.time() + min(self.queue_seconds or timeout, timeout)
             item.expiry = loop.call_at(item.queued_until, self._expire, item)
         try:
-            return await asyncio.shield(future)
+            # Cancellation must reach the result future before the next loop callback.
+            # The worker owns the separate operation task and finishes any issued effect.
+            return await future
         except asyncio.CancelledError:
-            if not item.started and future.cancel():
-                if item.expiry is not None:
-                    item.expiry.cancel()
-                self._pending.pop(future, None)
+            if item.expiry is not None:
+                item.expiry.cancel()
+            self._pending.pop(future, None)
             raise
 
     def _expire(self, item: _Pending) -> None:
-        if not item.started and not item.future.done():
+        if not item.future.done():
             self._pending.pop(item.future, None)
             item.future.set_exception(EffectQueueError("bridge_queue_timeout"))
 
@@ -204,9 +204,10 @@ class _EffectLane:
             # Once the factory starts, a disconnected waiter must not interrupt it.
             if item.future.done():
                 return None
+            if self.closed:
+                raise EffectQueueError("bridge_effects_held")
             if asyncio.get_running_loop().time() >= item.deadline:
                 raise EffectQueueError("bridge_effect_timeout")
-            item.started = True
             token = _EFFECT_DEADLINE.set(item.deadline)
             try:
                 return await item.factory()
@@ -243,8 +244,7 @@ class _EffectLane:
             if operation.done():
                 self._operation = None
 
-    async def close(self) -> None:
-        self.closed = True
+    async def finish_close(self) -> None:
         self._signal_progress()
         if self._operation is not None:
             self._operation.cancel()
@@ -338,4 +338,8 @@ class EffectExecutor:
 
     async def close(self) -> None:
         self.closed = True
-        await asyncio.gather(self._service.close(), *(lane.close() for lane in self._lanes.values()))
+        # Do this before gather yields to previously scheduled invocations.
+        lanes = (self._service, *self._lanes.values())
+        for lane in lanes:
+            lane.closed = True
+        await asyncio.gather(*(lane.finish_close() for lane in lanes))

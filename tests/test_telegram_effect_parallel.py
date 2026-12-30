@@ -4,6 +4,7 @@ import asyncio
 import gc
 import weakref
 from contextlib import suppress
+from functools import partial
 
 import pytest
 
@@ -29,7 +30,7 @@ def test_five_client_effects_overlap_and_each_job_stays_serial():
             return "second"
 
         clients = [
-            asyncio.create_task(executor.submit(lambda n=n: work(n), timeout=2, job_id=f"job-{n}")) for n in range(5)
+            asyncio.create_task(executor.submit(partial(work, n), timeout=2, job_id=f"job-{n}")) for n in range(5)
         ]
         try:
             await asyncio.wait_for(ready.wait(), 1)
@@ -91,7 +92,7 @@ def test_default_queue_has_no_eight_request_limit_and_cancelled_waiters_never_ru
         first_request = asyncio.create_task(executor.submit(first, timeout=2, job_id="same"))
         await entered.wait()
         pending = [
-            asyncio.create_task(executor.submit(lambda n=n: waiting(n), timeout=2, job_id="same")) for n in range(12)
+            asyncio.create_task(executor.submit(partial(waiting, n), timeout=2, job_id="same")) for n in range(12)
         ]
         try:
             await asyncio.sleep(0)
@@ -110,7 +111,9 @@ def test_default_queue_has_no_eight_request_limit_and_cancelled_waiters_never_ru
 
 
 @pytest.mark.parametrize("job_id", [None, "private"])
-def test_cancelled_before_first_invocation_does_not_start_an_effect(job_id):
+@pytest.mark.parametrize("shutdown", [False, True])
+@pytest.mark.parametrize("scheduled", [False, True])
+def test_cancelled_before_first_invocation_does_not_start_an_effect(job_id, shutdown, scheduled):
     async def scenario():
         executor = EffectExecutor()
         calls = []
@@ -121,13 +124,53 @@ def test_cancelled_before_first_invocation_does_not_start_an_effect(job_id):
         try:
             caller = asyncio.create_task(executor.submit(operation, timeout=5, job_id=job_id))
             await asyncio.sleep(0)
+            if scheduled:
+                # The worker created the operation task, but the factory has not run.
+                await asyncio.sleep(0)
             assert executor.active and not calls
-            caller.cancel()
-            with pytest.raises(asyncio.CancelledError):
-                await caller
-            await executor.submit(lambda: asyncio.sleep(0), timeout=5, job_id=job_id)
+            if shutdown:
+                await executor.close()
+                with pytest.raises(EffectQueueError):
+                    await asyncio.wait_for(caller, 1)
+            else:
+                caller.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await caller
+                await executor.submit(lambda: asyncio.sleep(0), timeout=5, job_id=job_id)
             assert not calls
         finally:
+            await executor.close()
+
+    asyncio.run(scenario())
+
+
+def test_shutdown_rejects_queued_effect_without_stranding_either_waiter():
+    async def scenario():
+        executor = EffectExecutor()
+        started = asyncio.Event()
+        release = asyncio.Event()
+
+        async def active():
+            started.set()
+            await release.wait()
+
+        async def queued():
+            pytest.fail("queued effect was started during shutdown")
+
+        first = asyncio.create_task(executor.submit(active, timeout=5))
+        try:
+            await asyncio.wait_for(started.wait(), 1)
+            second = asyncio.create_task(executor.submit(queued, timeout=5))
+            await asyncio.sleep(0)
+            assert executor.queued == 1
+            await executor.close()
+            with pytest.raises(EffectQueueError, match="bridge_effect_cancelled"):
+                await asyncio.wait_for(first, 1)
+            with pytest.raises(EffectQueueError, match="bridge_effects_held"):
+                await asyncio.wait_for(second, 1)
+            assert not executor.active and executor.queued == 0
+        finally:
+            release.set()
             await executor.close()
 
     asyncio.run(scenario())
