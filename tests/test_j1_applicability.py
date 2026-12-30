@@ -5,10 +5,11 @@ from __future__ import annotations
 import hashlib
 import json
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 
-from autostop_manager import j1_fetch
+from autostop_manager import j1_applicability, j1_fetch
 from autostop_manager import j1_research as j1
 from autostop_manager.j1_applicability import Passage, assess_applicability
 
@@ -481,6 +482,26 @@ def _report_from_html(monkeypatch, html: str) -> dict:
     response = j1.research_report(started["job_id"])
     assert response["ok"], response
     return response["report"]
+
+
+def test_report_only_builds_quotes_for_candidates(monkeypatch):
+    instruction = "Disconnect the harness before removing the sensor."
+    cause = "The connector failure was CAUSED BY moisture inside the housing."
+    html = (
+        f"<p>{SCOPE}</p><p>{SUBJECT}</p>"
+        + f"<p>{instruction}</p>" * 20
+        + f"<p>{cause}</p><p>The root directory contains the wiring diagram.</p>"
+    )
+    with (
+        patch.object(j1, "_report_excerpt", wraps=j1._report_excerpt) as excerpt,
+        patch.object(j1_applicability, "_quote_usable", wraps=j1_applicability._quote_usable) as usable,
+    ):
+        report = _report_from_html(monkeypatch, html)
+
+    assert report["sources"][0]["applicability"] == "exact"
+    assert [item["excerpt"] for item in report["alternative_causes"]] == [cause]
+    assert all(call.args[0] != instruction for call in excerpt.call_args_list)
+    assert all(call.args[0] != instruction for call in usable.call_args_list)
 
 
 def test_html_year_heading_is_a_scope_boundary(monkeypatch):

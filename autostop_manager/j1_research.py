@@ -111,6 +111,7 @@ _CAUSE_MARKERS = (
     "из-за",
     "вследствие",
 )
+_CAUSE_PREFIXES = tuple(marker.partition(" ")[0] for marker in _CAUSE_MARKERS)
 _MAX_CAUSE_MENTIONS = 3
 _FREQUENCY_COUNT = re.compile(
     r"\b(?P<n>\d{1,6})\s*(?:out\s+of|of|/|из)\s*(?P<d>\d{1,6})\s+"
@@ -1829,6 +1830,11 @@ def _alternative_cause_mentions(
             continue
         from_source = False
         for passage in _selected_passages(conn, source, relevant.get(source["document_id"])):
+            # Whitespace can change between words. Always check the full marker
+            # on the redacted, clipped excerpt before allowing a citation.
+            raw = passage.text.casefold()
+            if not any(prefix in raw for prefix in _CAUSE_PREFIXES):
+                continue
             sentence = _report_excerpt(passage.text)
             key = sentence.casefold()
             if len(sentence) < 24 or key in selected or not any(marker in key for marker in _CAUSE_MARKERS):

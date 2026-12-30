@@ -456,16 +456,18 @@ def _topic_evidence(
         ):
             continue
         eligible.add(index)
-        if not _quote_usable(text):
+        if not subjects:
+            if technical_evidence is None and entry.fields & {"system", "symptom"} and _quote_usable(text):
+                technical_evidence = entry.passage
             continue
-        for subject in sorted(subjects & entry.subjects):
+        if not entry.subjects or not _quote_usable(text):
+            continue
+        for subject in sorted(entry.subjects):
             if subject[0] == "dtc" and _DTC_NAVIGATION.search(text):
                 continue
             prior = subject_evidence.get(subject)
             if prior is None or (_SUBJECT_DESCRIPTION.search(text) and not _SUBJECT_DESCRIPTION.search(prior.text)):
                 subject_evidence[subject] = entry.passage
-        if technical_evidence is None and entry.fields & {"system", "symptom"}:
-            technical_evidence = entry.passage
 
     if not subjects:
         evidence = [_citation("subject", technical_evidence)] if technical_evidence is not None else []
