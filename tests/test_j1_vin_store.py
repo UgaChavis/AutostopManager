@@ -281,7 +281,7 @@ def test_capacity_routing_grace_covers_creation_timestamp_roundoff_without_exten
     assert_disk_deidentified(disk)
 
 
-@pytest.mark.parametrize("damage", ["malformed", "nonfinite", "extended"])
+@pytest.mark.parametrize("damage", ["malformed", "nonfinite", "oversized", "extended"])
 def test_queue_fallback_bounds_damaged_metadata_cleanup_with_timestamp_roundoff(
     private_stores, monkeypatch, damage
 ) -> None:
@@ -292,7 +292,7 @@ def test_queue_fallback_bounds_damaged_metadata_cleanup_with_timestamp_roundoff(
     boundary = created_at + store.RETENTION_SECONDS + 1
     with store.connect(job_id, transaction=True) as connection:
         current = store.metadata(connection)
-        current["expires_at"] = float("inf") if damage == "nonfinite" else boundary + 3600
+        current["expires_at"] = {"nonfinite": float("inf"), "oversized": 10**400}.get(damage, boundary + 3600)
         connection.execute(
             "UPDATE metadata SET payload=? WHERE id=1", ("{" if damage == "malformed" else json.dumps(current),)
         )
@@ -697,8 +697,8 @@ def test_corrupt_metadata_cannot_retain_expired_private_artifacts(private_stores
     assert_disk_deidentified(disk)
 
 
-@pytest.mark.parametrize("expiry", [float("inf"), float("-inf"), float("nan")])
-def test_nonfinite_expiry_is_lost_state_and_uses_stale_cleanup(private_stores, expiry) -> None:
+@pytest.mark.parametrize("expiry", [float("inf"), float("-inf"), float("nan"), pytest.param(10**400, id="oversized")])
+def test_invalid_expiry_is_lost_state_and_uses_stale_cleanup(private_stores, expiry) -> None:
     root, disk = private_stores
     job_id = start()
     path = root / job_id

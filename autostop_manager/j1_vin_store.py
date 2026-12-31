@@ -217,7 +217,7 @@ def metadata(conn: sqlite3.Connection) -> dict[str, Any]:
         ):
             raise VinJobError("vin_ephemeral_state_lost")
         return value
-    except (sqlite3.Error, ValueError, TypeError) as exc:
+    except (sqlite3.Error, ValueError, TypeError, OverflowError) as exc:
         raise VinJobError("vin_ephemeral_state_lost") from exc
 
 
