@@ -20,13 +20,14 @@ PUBLIC_RESEARCH_TIMEOUT_SECONDS = 4
 MAX_PUBLIC_SEARCHES = 4
 MAX_PUBLIC_RESPONSE_BYTES = 250_000
 _PRICE_PATTERN = r"(?<![\d,.])((?:[-+−]\s*)?(?:\d{3,6}(?:[ .]\d{3})?|\d{1,3}(?:[ .]\d{3})+))\s*(?:₽|руб|р\.)"
+_OPEN_PRICE_RANGE = re.compile(r"(?:лей|ля|ль)?\.?\s*(?:[-–—]|до\b)\s*(?:\?|\.{2}|…|$)", re.I)
 _DECIMAL_PATTERN = r"(?<![\d,.])(?:[-+−]\s*)?\d+(?:[,.]\d+)?(?!\d|[,.][\d,.])"
 _HOUR_PATTERNS = (
     rf"({_DECIMAL_PATTERN})\s*[-–]\s*({_DECIMAL_PATTERN})\s*(?:н/?ч|нормо[- ]?час|час|ч\.)",
     rf"(?:н/?ч|нормо[- ]?час|норма времени|трудоемкость|время выполнения)[^\d+−-]{{0,24}}({_DECIMAL_PATTERN})",
     rf"({_DECIMAL_PATTERN})\s*(?:н/?ч|нормо[- ]?час|час(?:а|ов)?|ч\.)",
 )
-_HOUR_BOUND_PREFIX = re.compile(
+_BOUND_PREFIX = re.compile(
     rf"(?<!\w)(?:от|до|(?:не\s+)?(?:более|менее|больше|меньше)|"
     rf"макс(?:имум)?\.?|мин(?:имум)?\.?|[≥≤<>])\s*({_DECIMAL_PATTERN})",
     re.I,
@@ -51,6 +52,11 @@ PARTS_INCLUDED_MARKERS = (
     "с запчастями",
     "с материалами",
 )
+
+
+def _normalize_price_spaces(value: str) -> str:
+    # Keep lines and cells separate while reading typographic thousands separators.
+    return re.sub(r"[ \u00a0\u2007\u2009\u202f]+", " ", value)
 
 
 def _clean_text(value: Any) -> str:
@@ -303,15 +309,15 @@ def _labor_only_flags(text: str) -> tuple[bool | None, bool]:
     return None, False
 
 
-def _one_sided_hour_prefixes(text: str) -> dict[int, tuple[int, int]]:
-    return {match.start(1): match.span() for match in _HOUR_BOUND_PREFIX.finditer(text)}
+def _one_sided_prefixes(text: str) -> dict[int, tuple[int, int]]:
+    return {match.start(1): match.span() for match in _BOUND_PREFIX.finditer(text)}
 
 
 def _hours_from_text(text: str) -> list[tuple[float, float]]:
     values: list[tuple[float, float]] = []
     range_spans: list[tuple[int, int]] = []
     observed_spans: list[tuple[int, int]] = []
-    one_sided = _one_sided_hour_prefixes(text)
+    one_sided = _one_sided_prefixes(text)
     for pattern_index, pattern in enumerate(_HOUR_PATTERNS):
         for match in re.finditer(pattern, text, flags=re.I):
             if pattern_index == 0:
@@ -365,7 +371,9 @@ def parse_public_work_evidence(
     operation_matcher: OperationMatcher | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Bind amounts to observed operation segments, never to search intent."""
-    snippet = " ".join(_clean_text(row.get(key)) for key in ("title", "snippet"))
+    title = _normalize_price_spaces(str(row.get("title") or ""))
+    description = _normalize_price_spaces(str(row.get("snippet") or ""))
+    snippet = " ".join((_clean_text(title), _clean_text(description)))
     observed_at = datetime.now(UTC).isoformat()
     source = {
         "provider": "public_web",
@@ -388,22 +396,14 @@ def parse_public_work_evidence(
     rows: list[dict[str, Any]] = []
     matcher = operation_matcher or OperationMatcher()
     # A rejected title amount can still veto parts on an explicitly named caption.
-    can_inherit_title = _measurements_are_unambiguous(str(row.get("title") or ""), kind, expected_count=0)
-    title_operation = _title_operation_for_caption(
-        str(row.get("title") or ""), str(row.get("snippet") or ""), operations, kind, matcher
-    )
+    can_inherit_title = _measurements_are_unambiguous(title, kind, expected_count=0)
+    title_operation = _title_operation_for_caption(title, description, operations, kind, matcher)
     title_veto_operation = title_operation
-    if (
-        kind == "labor_prices"
-        and not title_veto_operation
-        and _labor_only_flags(str(row.get("title") or ""))[0] is True
-    ):
-        title_veto_operation = _title_parts_veto_operation(
-            str(row.get("title") or ""), str(row.get("snippet") or ""), operations, matcher
-        )
+    if kind == "labor_prices" and not title_veto_operation and _labor_only_flags(title)[0] is True:
+        title_veto_operation = _title_parts_veto_operation(title, description, operations, matcher)
     # The title can supply scope only for an unambiguous measurement caption.
-    for field in ("title", "snippet"):
-        segments = _observed_operation_segments(str(row.get(field) or ""), operations)
+    for field, text in (("title", title), ("snippet", description)):
+        segments = _observed_operation_segments(text, operations)
         for segment, bindable in segments:
             can_bind = bindable and _measurements_are_unambiguous(segment, kind)
             items: list[dict[str, Any]]
@@ -428,7 +428,7 @@ def parse_public_work_evidence(
             if inherited_title:
                 operation_name = title_operation
             if kind == "labor_prices":
-                flags_text = str(row.get("snippet") or "") if inherited_title else segment
+                flags_text = description if inherited_title else segment
                 if bindable and not operation_name and len(segments) == 1:
                     flags_text = snippet
                 includes_parts, labor_only = _labor_only_flags(flags_text)
@@ -436,7 +436,7 @@ def parse_public_work_evidence(
                 if (
                     title_veto_operation
                     and matcher.matches(operation_name, title_veto_operation)
-                    and _labor_only_flags(str(row.get("title") or ""))[0] is True
+                    and _labor_only_flags(title)[0] is True
                 ):
                     includes_parts, labor_only = True, False
                 for item in items:
@@ -553,13 +553,17 @@ def _observed_operation_segments(text: str, operations: list[dict[str, Any]]) ->
             markers[-1] = (markers[-1][0], max(end, markers[-1][1]))
         else:
             markers.append((start, end))
-    one_sided = _one_sided_hour_prefixes(text)
-    time_starts = (
-        {match.start(1) for pattern in _HOUR_PATTERNS for match in re.finditer(pattern, text, flags=re.I)}
+    one_sided = _one_sided_prefixes(text)
+    measurement_starts = (
+        {
+            match.start(1)
+            for pattern in (*_HOUR_PATTERNS, _PRICE_PATTERN)
+            for match in re.finditer(pattern, text, flags=re.I)
+        }
         if one_sided
         else set()
     )
-    protected_prefixes = [span for start, span in one_sided.items() if start in time_starts]
+    protected_prefixes = [span for start, span in one_sided.items() if start in measurement_starts]
     protected_starts = [start for start, _ in protected_prefixes]
 
     def inside_bound_prefix(position: int) -> bool:
@@ -577,7 +581,7 @@ def _observed_operation_segments(text: str, operations: list[dict[str, Any]]) ->
         clause = text[start:end]
         local = [(left - start, right - start) for left, right in markers if start <= left < end]
         result.extend(_split_observed_clause(clause, local))
-    return [(_clean_text(segment), bindable) for segment, bindable in result if _clean_text(segment)]
+    return [(segment.strip(), bindable) for segment, bindable in result if segment.strip()]
 
 
 def _raw_measurements(text: str) -> list[tuple[int, int, str]]:
@@ -595,9 +599,20 @@ def _raw_measurements(text: str) -> list[tuple[int, int, str]]:
 
 def _measurements_are_unambiguous(text: str, kind: str, *, expected_count: int = 1) -> bool:
     """Count logical mentions before numeric validation, caps or value deduplication."""
-    kinds = [measurement_kind for _, _, measurement_kind in _raw_measurements(text)]
+    measurements = _raw_measurements(text)
+    kinds = [measurement_kind for _, _, measurement_kind in measurements]
     own_kind = "price" if kind == "labor_prices" else "hours"
-    return kinds.count(own_kind) == expected_count and len(kinds) == len(set(kinds))
+    if kinds.count(own_kind) != expected_count or len(kinds) != len(set(kinds)):
+        return False
+    # Keep one-sided or truncated prices as evidence without binding a fixed quote.
+    if own_kind == "price" and expected_count:
+        bounds = _one_sided_prefixes(text)
+        return not any(
+            start in bounds or _OPEN_PRICE_RANGE.match(text, end)
+            for start, end, unit in measurements
+            if unit == "price"
+        )
+    return True
 
 
 def _forward_observation_headers(
@@ -671,7 +686,7 @@ def _split_observed_clause(text: str, markers: list[tuple[int, int]]) -> list[tu
         boundaries.append(end)
     # Separators at a proved internal record boundary are layout, not dangling ranges.
     return [
-        (re.sub(r"\s+(?:/|[–—])\s*$", "", text[start:end]) if end < len(text) else text[start:end], True)
+        (re.sub(r"\s+[-/–—]\s*$", "", text[start:end]) if end < len(text) else text[start:end], True)
         for start, end in pairwise(reversed(boundaries))
     ]
 

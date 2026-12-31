@@ -12,6 +12,7 @@ from .config import get_db_path
 from .work_operation_matching import OperationMatcher
 from .work_pricing_research import (
     _dedupe_quote_rows,
+    _normalize_price_spaces,
     _observation_location,
     _parse_bool,
     _source_identity,
@@ -312,8 +313,7 @@ def _coerce_price(value: Any) -> int | None:
             return None
         price = round(number)
         return price if price > 0 else None
-    # Copied prices use typographic spaces. Keep separate lines and cells separate.
-    text = re.sub(r"[ \u00a0\u2007\u2009\u202f]+", " ", str(value))
+    text = _normalize_price_spaces(str(value))
     text = text.replace(",", ".").replace("−", "-")
     pattern = _number_text_pattern(text, r"(?:[-+−]\s*)?\d+(?:[ .]\d{3})*(?:\.\d+)?|(?:[-+−]\s*)?\d+(?:\.\d+)?")
     if pattern is None:

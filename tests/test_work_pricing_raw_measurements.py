@@ -421,3 +421,67 @@ def test_both_collectors_reject_a_price_when_zero_prefix_hours_disappeared_befor
     assert [row[value_field] for row in collected[key]] == [5000 if kind == "labor_prices" else 3.0] * 3
     assert all(row["operation_name"] == "" for row in collected[key])
     assert actual["recommended_total_works_rub"] is None
+
+
+@pytest.mark.parametrize("placement", PLACEMENTS)
+@pytest.mark.parametrize("prefix", ["от", "ДО", "мин.", "макс.", "не менее", "≥"])
+def test_one_sided_price_remains_unbound_with_its_source(placement, prefix):
+    [price] = parse(public_row(f"только работа {prefix} 1 500 ₽", placement), "labor_prices")
+    assert price["price_rub"] == 1500
+    assert prefix in price["evidence"]
+    assert price["operation_name"] == ""
+
+
+@pytest.mark.parametrize("separator", [" ", "\u00a0", "\u2007", "\u2009", "\u202f"])
+def test_complete_price_in_a_caption_keeps_the_thousands_digit(separator):
+    row = public_row(f"только работа 1{separator}500 рублей", "caption")
+    [price] = parse(row, "labor_prices")
+    assert (price["operation_name"], price["price_rub"], price["labor_only"]) == (OPERATION, 1500, True)
+
+
+def test_price_bound_does_not_hide_time_or_adjacent_exact_price():
+    other = "замена свечей"
+    row = public_row(f"только работа от 1\u202f500 ₽, 2 часа\n{other}: только работа 7500 ₽")
+    operations = [*OPERATIONS, {"normalized_name": other}]
+    prices = parse(row, "labor_prices", operations=operations)
+    assert [(q["operation_name"], q["price_rub"]) for q in prices] == [("", 1500), (other, 7500)]
+    [time] = parse(row, "labor_times", operations=operations)
+    assert (time["operation_name"], time["hours"]) == (OPERATION, 2)
+
+
+@pytest.mark.parametrize("route", ["legacy", "ready"])
+@pytest.mark.parametrize("with_exact", [False, True])
+def test_both_collectors_exclude_price_bounds_from_the_market_sample(monkeypatch, route, with_exact):
+    amounts = ["от 1500 ₽", "до 1500 руб.", "от 1\u202f500 рублей"]
+    if with_exact:
+        amounts.extend(["6900 ₽", "7200 ₽", "7500 ₽"])
+    rows = [public_row(f"только работа {amount}", source=f"sto-{i}.example") for i, amount in enumerate(amounts)]
+    actual, collected = collect_and_estimate(
+        monkeypatch, route, {"prices": rows}, {"labor_prices": ["prices"], "labor_times": []}
+    )
+    assert len(collected["prices"]) == len(rows)
+    selected = actual["operation_estimates"][0]
+    assert selected["sample"]["valid_count"] == (3 if with_exact else 0)
+    assert selected.get("market_average_rub") == (7200 if with_exact else None)
+    assert actual["autostop_price_rub"] == (10400 if with_exact else None)
+
+
+@pytest.mark.parametrize("tail", ["₽ –", "руб. - ?", "рублей — ?", "р. — ..."])
+@pytest.mark.parametrize("placement", ["snippet", "caption"])
+def test_truncated_price_range_keeps_amount_but_cannot_supply_a_fixed_quote(tail, placement):
+    [price] = parse(public_row(f"только работа 1500 {tail}", placement), "labor_prices")
+    assert (price["price_rub"], price["operation_name"]) == (1500, "")
+
+
+@pytest.mark.parametrize("divider", [" — ", " – ", " - "])
+def test_record_separator_is_not_a_truncated_price_range(divider):
+    other = "замена свечей"
+    row = public_row(f"только работа 1500 ₽{divider}{other}: только работа 7500 ₽")
+    prices = parse(row, "labor_prices", operations=[*OPERATIONS, {"normalized_name": other}])
+    assert [(q["operation_name"], q["price_rub"]) for q in prices] == [(OPERATION, 1500), (other, 7500)]
+
+
+def test_digits_in_separate_cells_cannot_form_a_price():
+    assert not any(q["operation_name"] for q in parse(public_row("только работа 1\t500 ₽"), "labor_prices"))
+    [price] = parse(public_row("только работа\t1500 ₽"), "labor_prices")
+    assert (price["operation_name"], price["price_rub"]) == (OPERATION, 1500)
