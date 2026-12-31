@@ -264,6 +264,8 @@ def audit_gmail_connector(
         proof = _read_gmail_proof(proof_path, max_age=max_age)
         proof_summary.update(proof)
         checks["live_proof_valid"] = bool(proof.get("ok"))
+        if not checks["live_proof_valid"]:
+            warnings.append(str(proof.get("error") or "gmail_live_proof_invalid"))
     elif require_live_proof:
         checks["live_proof_valid"] = False
         warnings.append("gmail_live_proof_missing")
@@ -313,16 +315,18 @@ def _read_gmail_proof(path: Path, *, max_age: timedelta) -> dict[str, Any]:
         if not isinstance(proof_checks, dict):
             proof_checks = {}
         required_ok = all(proof_checks.get(name) is True for name in _GMAIL_REQUIRED_PROOF_CHECKS)
-        valid = (
-            payload.get("format") == GMAIL_PROOF_FORMAT
-            and payload.get("ok") is True
-            and required_ok
-            and timedelta(0) <= age <= max_age
-        )
+        error = ""
+        if payload.get("format") != GMAIL_PROOF_FORMAT or payload.get("ok") is not True or not required_ok:
+            error = "gmail_live_proof_invalid"
+        elif age < timedelta(0):
+            error = "gmail_live_proof_future"
+        elif age > max_age:
+            error = "gmail_live_proof_expired"
         return {
-            "ok": valid,
+            "ok": not error,
             "age_seconds": max(0, round(age.total_seconds())),
             "required_checks_passed": required_ok,
+            **({"error": error} if error else {}),
         }
     except (OSError, UnicodeError, ValueError, TypeError, json.JSONDecodeError):
         return {"ok": False, "error": "gmail_live_proof_invalid"}

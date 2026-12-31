@@ -285,6 +285,33 @@ def test_gmail_connector_accepts_current_app_only_plugin_contract(tmp_path):
     assert result["checks"]["gmail_connector_contract_present"] is True
 
 
+@pytest.mark.parametrize("full", [False, True])
+@pytest.mark.parametrize(
+    "age_days,reason",
+    [(94, "gmail_live_proof_expired"), (-1, "gmail_live_proof_future")],
+)
+def test_gmail_reports_why_delivery_cannot_be_confirmed_without_refreshing_proof(tmp_path, full, age_days, reason):
+    plugin_root = tmp_path / "gmail"
+    proof_path = tmp_path / "proof.json"
+    _write_gmail_app_runtime(plugin_root, proof_path)
+    proof = json.loads(proof_path.read_text(encoding="utf-8"))
+    proof["generated_at"] = (datetime.now(UTC) - timedelta(days=age_days)).isoformat()
+    original = json.dumps(proof)
+    proof_path.write_text(original, encoding="utf-8")
+
+    result = audit_gmail_connector(
+        plugin_root=plugin_root, proof_path=proof_path, require_live_proof=full, max_age=timedelta(days=30)
+    )
+
+    assert result["ok"] is False
+    assert result["checks"]["gmail_connector_contract_present"]
+    assert result["checks"]["live_proof_valid"] is False
+    assert result["warnings"] == [reason]
+    assert result["proof"]["error"] == reason
+    assert result["proof"]["required_checks_passed"]
+    assert proof_path.read_text(encoding="utf-8") == original
+
+
 def test_gmail_connector_rejects_incomplete_app_only_plugin_contract(tmp_path):
     plugin_root = tmp_path / "gmail"
     proof_path = tmp_path / "gmail-proof.json"
