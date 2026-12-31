@@ -1,4 +1,4 @@
-"""One-sided public time limits must not become precise price evidence."""
+"""Ambiguous public prices and durations must not become precise estimates."""
 
 import pytest
 
@@ -14,24 +14,24 @@ def no_acquisition(monkeypatch):
     monkeypatch.setattr(pricing, "_load_labor_experience", denied)
 
 
-def estimate_snippets(text, *, title="Замена масла"):
+def estimate_snippets(text, *, title="Замена масла", kind="labor_times"):
     operation = "замена масла"
     rows = []
-    for index in range(2):
+    for index in range(3 if kind == "labor_prices" else 2):
         row = {
             "source": f"synthetic-{index}.example",
             "url": f"https://synthetic-{index}.example/labor",
             "title": title,
             "snippet": text,
         }
-        parsed, _ = research.parse_public_work_evidence(
-            row, "норма времени", [{"normalized_name": operation}], "labor_times"
-        )
+        parsed, _ = research.parse_public_work_evidence(row, "норма времени", [{"normalized_name": operation}], kind)
         rows.extend(parsed)
     result = pricing.estimate_repair_work_cost(
         make="DEMO",
         work_items=[operation],
-        quotes_json={"labor_time_sample": rows},
+        quotes_json={"labor_time_sample": rows}
+        if kind == "labor_times"
+        else [research.legacy_work_evidence_row(row) for row in rows],
         auto_research=False,
         use_internal_experience=False,
     )
@@ -88,3 +88,36 @@ def test_unknown_endpoint_before_another_operation_does_not_bind():
     }
     rows, _ = research.parse_public_work_evidence(row, "норма", operations, "labor_times")
     assert [(row["operation_name"], row["range_hours"]) for row in rows] == [("замена свечей", [3.0, 3.0])]
+
+
+@pytest.mark.parametrize(
+    "title,snippet",
+    [
+        ("Замена масла", "Нормо-час 1 500 ₽, только работа"),
+        ("Прайс", "Замена масла: н/ч 2\u202f500 рублей, только работа"),
+        ("Прайс", "Замена масла: нормочас 1.500 руб., только работа"),
+    ],
+)
+@pytest.mark.parametrize("kind", ["labor_prices", "labor_times"])
+def test_hourly_rate_cannot_supply_full_price_or_duration(title, snippet, kind):
+    rows, operation = estimate_snippets(snippet + ". Красноярск", title=title, kind=kind)
+    if kind == "labor_prices":
+        assert rows and all(not row["operation_name"] for row in rows)
+    else:
+        assert rows == []
+    assert operation["sample"]["valid_count"] == 0
+    assert operation["labor_time_analysis"]["valid_count"] == 0
+    assert operation["autostop_price_rub"] is None
+
+
+@pytest.mark.parametrize("kind", ["labor_prices", "labor_times"])
+@pytest.mark.parametrize("line", ["2 нормо-часа, работа 1 500 ₽", "2 н/ч — 1 500 ₽"])
+def test_disjoint_duration_and_price_can_still_describe_one_operation(kind, line):
+    rows, operation = estimate_snippets(line + ", только работа, Красноярск", kind=kind)
+    assert rows and all(row["operation_name"] == "замена масла" for row in rows)
+    if kind == "labor_prices":
+        assert all(row["price_rub"] == 1500 for row in rows)
+        assert operation["sample"]["valid_count"] == 3
+    else:
+        assert all(row["hours"] == 2 for row in rows)
+        assert operation["labor_time_analysis"]["valid_count"] == 2

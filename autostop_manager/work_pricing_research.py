@@ -318,13 +318,15 @@ def _hours_from_text(text: str) -> list[tuple[float, float]]:
     range_spans: list[tuple[int, int]] = []
     observed_spans: list[tuple[int, int]] = []
     one_sided = _one_sided_prefixes(text)
+    # A time prefix can reach the first group of a price ("н/ч 1 500 ₽").
+    price_starts = {match.start(1) for match in re.finditer(_PRICE_PATTERN, text, flags=re.I)}
     for pattern_index, pattern in enumerate(_HOUR_PATTERNS):
         for match in re.finditer(pattern, text, flags=re.I):
             if pattern_index == 0:
                 range_spans.append(match.span())
             elif any(match.start() < end and match.end() > start for start, end in range_spans):
                 continue
-            if match.start(1) in one_sided:
+            if match.start(1) in one_sided or match.start(1) in price_starts:
                 continue
             # Do not turn a truncated range into a precise time. The range
             # pattern can stop before the inflection in "часа" or "часов".
@@ -335,7 +337,7 @@ def _hours_from_text(text: str) -> list[tuple[float, float]]:
                 r"(?:а|ы|ов)?\s*(?:[-–—]|до\b)\s*(?:\?|неизвестно\b|nan\b|none\b|null\b|unknown\b|(?:[-+−]\s*)?\d|$)",
                 tail,
                 flags=re.I,
-            ):
+            ) and not re.match(rf"(?:а|ы|ов)?\s*[-–—]\s*{_PRICE_PATTERN}", tail, flags=re.I):
                 continue
             if any(match.start() < end and match.end() > start for start, end in observed_spans):
                 continue
@@ -603,6 +605,9 @@ def _measurements_are_unambiguous(text: str, kind: str, *, expected_count: int =
     kinds = [measurement_kind for _, _, measurement_kind in measurements]
     own_kind = "price" if kind == "labor_prices" else "hours"
     if kinds.count(own_kind) != expected_count or len(kinds) != len(set(kinds)):
+        return False
+    # One number shared by a time label and a currency is not a fixed job price.
+    if any(left[1] > right[0] for left, right in pairwise(measurements)):
         return False
     # Keep one-sided or truncated prices as evidence without binding a fixed quote.
     if own_kind == "price" and expected_count:
