@@ -383,7 +383,7 @@ def _normalize_quote(row: dict[str, Any]) -> dict[str, Any]:
         reasons.append("missing_or_invalid_price_rub")
     if includes_parts is True:
         reasons.append("includes_parts")
-    if includes_parts is None and labor_only is not True:
+    elif labor_only is False or (includes_parts is None and labor_only is not True):
         reasons.append("labor_only_not_confirmed")
 
     return {

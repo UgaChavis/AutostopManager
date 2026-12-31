@@ -361,6 +361,31 @@ def test_duplicate_parts_conflict_cannot_create_three_valid_quotes(included, rev
     )
 
 
+@pytest.mark.parametrize("denied", [False, "нет", 0, "false"])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_labor_denial_survives_a_conflicting_duplicate(denied, reverse):
+    base = quote("a.example", 4000)
+    support = [quote("b.example", 5000), quote("c.example", 6000)]
+    conflict = {**base, "labor_only": denied}
+    assert not pricing._normalize_quote(conflict)["valid_input"]
+    for extra in (conflict, {**conflict, "includes_parts": None}):
+        pair = [extra, base] if reverse else [base, extra]
+        result = estimate([*pair, *support])
+        sample = result["operation_estimates"][0]["sample"]
+        assert sample["matched_valid_count"] == 2 and result["autostop_price_rub"] is None
+        assert "labor_only_not_confirmed" in sample["invalid_quotes"][0]["reasons"]
+        other_page = {**extra, "url": "https://a.example/another-page"}
+        assert estimate([base, other_page, *support])["market_average_rub"] == 5000
+
+
+def test_repeated_missing_scope_does_not_invent_a_labor_denial():
+    base = quote("a.example", 4000)
+    unknown = {**base, "includes_parts": None, "labor_only": None}
+    support = [quote("b.example", 5000), quote("c.example", 6000)]
+    assert estimate([unknown, unknown, *support])["autostop_price_rub"] is None
+    assert estimate([unknown, unknown, base, *support])["market_average_rub"] == 5000
+
+
 def test_duplicate_structured_sources_ignore_fetch_timestamp():
     base = quote("a.example", 5000)
     first = {

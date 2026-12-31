@@ -982,6 +982,10 @@ def _dedupe_quote_rows(
         if existing.get("includes_parts") is True or row.get("includes_parts") is True:
             existing["includes_parts"] = True
             existing["labor_only"] = False
+        elif existing.get("labor_only") is False or row.get("labor_only") is False:
+            # A denial applies only to this observation. Missing flags stay unknown.
+            existing["includes_parts"] = None
+            existing["labor_only"] = False
         elif (
             existing.get("labor_only") is True
             or row.get("labor_only") is True
@@ -990,7 +994,4 @@ def _dedupe_quote_rows(
         ):
             existing["includes_parts"] = False
             existing["labor_only"] = True
-        else:
-            existing["includes_parts"] = None
-            existing["labor_only"] = False
     return list(by_key.values())
