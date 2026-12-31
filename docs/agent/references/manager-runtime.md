@@ -222,6 +222,12 @@ release controller выполняется отдельным изменение�
 | `store-checkpoint-reset` | Запись: `--stream`, `--expected-state-version`, `--confirm-rebaseline`, `--reason cursor_generation_mismatch|cursor_ahead_after_store_restore|operator_verified_rebaseline`. Сначала сверка Store/state, потом независимый status. |
 | `mcp-probe` | Handshake, manifest, annotations и bounded проверки. `--url`, `--timeout` (0..90], `--provider-failure-check`, `--store-check`, `--browser-check`; браузер читает example.com без сохранения текста в отчёт. |
 
+`doctor --integrations` на MNG1 сверяет состояние и привязку порта работающей CRM, проверяет MCP ping
+через `127.0.0.1:8001` с ключом хоста и запускает проверку шлюза в этом же контейнере по его полному ID.
+Поле `gateway_local.revision` указывает проверенную сборку. Для штатного адреса нужен доступ к локальному
+Docker. При ошибке сверки диагностика останавливает эту проверку без перехода на устаревший скрипт хоста.
+Для отдельного каталога CRM, другого адреса и полного режима используется скрипт указанного проекта.
+
 `store-checkpoint-status` читает schema и строку в одной SQLite read transaction, включая последний committed WAL.
 Ошибки возвращают `ok:false`, `read_only:true`, `stream` и `error`: `store_checkpoint_database_unavailable`
 для missing/unreadable DB, `store_checkpoint_schema_unavailable` для отсутствующей/неполной checkpoint schema,

@@ -21,10 +21,12 @@ from autostop_manager.integration_audit import (
 @pytest.fixture(autouse=True)
 def native_manager_probe(monkeypatch):
     calls = []
-    monkeypatch.setattr(
-        "autostop_manager.integration_audit.probe_manager_mcp",
-        lambda **kwargs: calls.append(kwargs) or {"ok": True, "diagnostic": "ok"},
-    )
+
+    def probe(**kwargs):
+        calls.append(kwargs)
+        return {"ok": True, "diagnostic": "ok"}
+
+    monkeypatch.setattr(integration_audit, "probe_manager_mcp", probe)
     return calls
 
 
@@ -307,10 +309,12 @@ def test_gmail_connector_rejects_incomplete_app_only_plugin_contract(tmp_path):
 @pytest.mark.parametrize("native_ok", [False, True])
 def test_full_integration_audit_always_includes_store_and_never_exposes_token(tmp_path, monkeypatch, native_ok):
     native_calls = []
-    monkeypatch.setattr(
-        "autostop_manager.integration_audit.probe_manager_mcp",
-        lambda **kwargs: native_calls.append(kwargs) or {"ok": native_ok, "diagnostic": "synthetic"},
-    )
+
+    def probe(**kwargs):
+        native_calls.append(kwargs)
+        return {"ok": native_ok, "diagnostic": "synthetic"}
+
+    monkeypatch.setattr(integration_audit, "probe_manager_mcp", probe)
     manager_root = tmp_path / "manager"
     crm_root = tmp_path / "crm"
     store_root = tmp_path / "store"
@@ -469,3 +473,126 @@ def test_gateway_check_retries_once_and_reports_safe_recovery(tmp_path):
     assert gateway["recovered_after_retry"] is True
     assert gateway["warnings"] == ["crm_gateway_check_recovered_after_retry"]
     assert "retry-secret" not in json.dumps(result)
+
+
+_CRM_ID = "a" * 64
+_CRM_REVISION = "b" * 40
+_CRM_INSPECT = f'{_CRM_ID} healthy autostopcrm {_CRM_REVISION} [{{"HostIp":"127.0.0.1","HostPort":"8001"}}]'
+
+
+def _quick_gateway(runner):
+    return integration_audit._run_gateway_check(
+        crm_path=integration_audit.DEFAULT_CRM_ROOT,
+        mcp_url="http://127.0.0.1:8001/mcp",
+        token="host-test-secret",
+        exhaustive=False,
+        command_runner=runner,
+    )
+
+
+def test_live_quick_gateway_checks_host_and_runs_exact_healthy_container(monkeypatch):
+    calls = []
+    pings = []
+
+    def ping(url, **kwargs):
+        pings.append(url)
+        assert kwargs["headers"]["Authorization"] == "Bearer host-test-secret"
+        assert kwargs["trust_env"] is False and kwargs["follow_redirects"] is False
+        assert kwargs["json"]["method"] == "ping"
+        return integration_audit.httpx.Response(200, json={"jsonrpc": "2.0", "id": 1, "result": {}})
+
+    def runner(command, **kwargs):
+        calls.append(command)
+        assert "host-test-secret" not in repr((command, kwargs))
+        assert command[:2] == ["/usr/bin/docker", "--host=unix:///var/run/docker.sock"]
+        assert set(kwargs["env"]) == {"PATH"}
+        if "inspect" in command:
+            assert command[-1] == "autostopcrm"
+            return subprocess.CompletedProcess(command, 0, _CRM_INSPECT + "\n")
+        assert command[2:] == [
+            "exec",
+            _CRM_ID,
+            "python",
+            "-B",
+            "/app/scripts/check_agent_gateway_v2.py",
+            "--mcp-url",
+            "http://127.0.0.1:41831/mcp",
+            "--require-web",
+            "--require-store",
+        ]
+        return subprocess.CompletedProcess(command, 0, '{"ok":true,"checks":{"agent":true}}')
+
+    monkeypatch.setattr(integration_audit.httpx, "post", ping)
+    result = _quick_gateway(runner)
+    assert result["ok"] and result["checks"] == {"agent": True}
+    assert result["revision"] == _CRM_REVISION
+    assert pings == ["http://127.0.0.1:8001/mcp"]
+    assert len(calls) == 2
+    assert "host-test-secret" not in repr(result)
+
+
+@pytest.mark.parametrize(
+    "inspect",
+    [
+        None,
+        "invalid",
+        _CRM_INSPECT.replace("healthy", "starting"),
+        _CRM_INSPECT.replace(_CRM_ID, "--invalid"),
+        _CRM_INSPECT.replace(_CRM_REVISION, "-"),
+        _CRM_INSPECT.replace("autostopcrm", "different"),
+        _CRM_INSPECT.replace("8001", "8002"),
+        _CRM_INSPECT.replace("127.0.0.1", "0.0.0.0"),
+        _CRM_INSPECT.replace("[", "x"),
+        _CRM_INSPECT.replace("]", ',{"HostIp":"0.0.0.0","HostPort":"8001"}]'),
+    ],
+)
+def test_quick_gateway_refuses_unverified_runtime_without_checkout_fallback(monkeypatch, inspect):
+    def runner(command, **kwargs):
+        assert "inspect" in command
+        if inspect is None:
+            raise OSError("private host detail")
+        return subprocess.CompletedProcess(command, 0, inspect, "private host detail")
+
+    monkeypatch.setattr(integration_audit.httpx, "post", lambda *a, **kw: pytest.fail("unverified port"))
+    result = _quick_gateway(runner)
+    assert result["error"] == "crm_gateway_runtime_unverified"
+    assert "private" not in repr(result)
+
+
+@pytest.mark.parametrize("status", [None, 401, 302, 200])
+def test_quick_gateway_still_requires_the_published_endpoint(monkeypatch, status):
+    def ping(url, **kwargs):
+        if status is None:
+            raise integration_audit.httpx.ConnectTimeout("private failure")
+        return integration_audit.httpx.Response(status, json={"error": "private failure"})
+
+    def runner(command, **kwargs):
+        assert "inspect" in command
+        return subprocess.CompletedProcess(command, 0, _CRM_INSPECT)
+
+    monkeypatch.setattr(integration_audit.httpx, "post", ping)
+    result = _quick_gateway(runner)
+    assert result["error"] == "crm_gateway_local_ping_failed"
+    assert "private" not in repr(result)
+
+
+@pytest.mark.parametrize("exhaustive", [False, True])
+def test_custom_url_and_full_gateway_keep_the_selected_project(tmp_path, monkeypatch, exhaustive):
+    monkeypatch.setattr(integration_audit, "DEFAULT_CRM_ROOT", tmp_path)
+    (tmp_path / ".venv/bin").mkdir(parents=True)
+    (tmp_path / ".venv/bin/python").touch()
+    _write_parity_checker(tmp_path, "check_agent_gateway_v2.py")
+    url = integration_audit.DEFAULT_LOCAL_MCP_URL if exhaustive else "http://localhost:9000/mcp"
+
+    def runner(command, **kwargs):
+        assert command[0] == str(tmp_path / ".venv/bin/python")
+        assert command[1] == str(tmp_path / "scripts/check_agent_gateway_v2.py")
+        assert command[3] == url
+        assert ("--exhaustive" in command) == exhaustive
+        assert kwargs["cwd"] == tmp_path
+        return subprocess.CompletedProcess(command, 0, '{"ok":true}')
+
+    result = integration_audit._run_gateway_check(
+        crm_path=tmp_path, mcp_url=url, token="synthetic", exhaustive=exhaustive, command_runner=runner
+    )
+    assert result["ok"] and "revision" not in result

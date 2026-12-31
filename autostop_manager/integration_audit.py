@@ -11,6 +11,8 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+import httpx
+
 from .config import PROJECT_ROOT
 from .mcp_probe import probe_manager_mcp
 
@@ -18,6 +20,8 @@ from .mcp_probe import probe_manager_mcp
 INTEGRATION_AUDIT_FORMAT = "autostop_integration_audit_v1"
 GMAIL_PROOF_FORMAT = "autostop_gmail_integration_proof_v1"
 DEFAULT_CRM_ROOT = Path("/opt/autostopcrm")
+DEFAULT_LOCAL_MCP_URL = "http://127.0.0.1:8001/mcp"
+_LOCAL_DOCKER = ("/usr/bin/docker", "--host=unix:///var/run/docker.sock")
 DEFAULT_STORE_ROOT = Path("/opt/autostopapp")
 DEFAULT_GMAIL_PLUGIN_ROOT = Path("/root/.codex/plugins/cache/openai-curated-remote/gmail")
 DEFAULT_GMAIL_PROOF_PATH = Path("/var/lib/autostop-manager/integration/gmail-proof.json")
@@ -60,7 +64,7 @@ def build_integration_audit(
     crm_root: Path | str = DEFAULT_CRM_ROOT,
     store_root: Path | str = DEFAULT_STORE_ROOT,
     manager_root: Path | str = PROJECT_ROOT,
-    local_mcp_url: str = "http://127.0.0.1:8001/mcp",
+    local_mcp_url: str = DEFAULT_LOCAL_MCP_URL,
     public_mcp_url: str = "https://crm.autostopcrm.ru/mcp",
     gmail_plugin_root: Path | str = DEFAULT_GMAIL_PLUGIN_ROOT,
     gmail_proof_path: Path | str = DEFAULT_GMAIL_PROOF_PATH,
@@ -324,6 +328,51 @@ def _read_gmail_proof(path: Path, *, max_age: timedelta) -> dict[str, Any]:
         return {"ok": False, "error": "gmail_live_proof_invalid"}
 
 
+def _gateway_runtime(command_runner: Callable[..., subprocess.CompletedProcess[str]]) -> tuple[str, str] | None:
+    # Only request public identifiers and the published port. Never inspect the container environment.
+    template = (
+        '{{.Id}} {{.State.Health.Status}} {{index .Config.Labels "com.docker.compose.service"}} '
+        '{{index .Config.Labels "org.opencontainers.image.revision"}} {{json (index .NetworkSettings.Ports "41831/tcp")}}'
+    )
+    try:
+        result = command_runner(
+            [*_LOCAL_DOCKER, "inspect", "--type", "container", "--format", template, "autostopcrm"],
+            env={"PATH": os.defpath},
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        if result.returncode:
+            return None
+        container, health, service, revision, bindings = result.stdout.strip().split(" ", 4)
+        if health != "healthy" or service != "autostopcrm":
+            return None
+        if not re.fullmatch("[a-f0-9]{64}", container) or not re.fullmatch("[a-f0-9]{40}", revision):
+            return None
+        if json.loads(bindings) != [{"HostIp": "127.0.0.1", "HostPort": "8001"}]:
+            return None
+        return container, revision
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+
+
+def _gateway_host_ping(token: str) -> bool:
+    # The in-container checker uses its own loopback and credentials. Also verify the actual host route.
+    try:
+        response = httpx.post(
+            DEFAULT_LOCAL_MCP_URL,
+            headers={"Authorization": f"Bearer {token}", "Accept": "application/json, text/event-stream"},
+            json={"jsonrpc": "2.0", "method": "ping", "id": 1},
+            timeout=5,
+            follow_redirects=False,
+            trust_env=False,
+        )
+        return response.status_code == 200 and response.json() == {"jsonrpc": "2.0", "id": 1, "result": {}}
+    except (httpx.HTTPError, ValueError):
+        return False
+
+
 def _run_gateway_check(
     *,
     crm_path: Path,
@@ -332,29 +381,36 @@ def _run_gateway_check(
     exhaustive: bool,
     command_runner: Callable[..., subprocess.CompletedProcess[str]],
 ) -> dict[str, Any]:
-    python = crm_path / ".venv" / "bin" / "python"
-    script = crm_path / "scripts" / "check_agent_gateway_v2.py"
-    if not python.is_file() or not script.is_file():
-        return _failed_check("crm_gateway_checker_missing")
-    command = [
-        str(python),
-        str(script),
-        "--mcp-url",
-        mcp_url,
-        "--require-web",
-        "--require-store",
-    ]
+    audit_started = time.monotonic()
+    revision = ""
+    if not exhaustive and crm_path == DEFAULT_CRM_ROOT and mcp_url == DEFAULT_LOCAL_MCP_URL:
+        runtime = _gateway_runtime(command_runner)
+        if runtime is None:
+            return _failed_check("crm_gateway_runtime_unverified")
+        container, revision = runtime
+        command = [*_LOCAL_DOCKER, "exec", container, "python", "-B", "/app/scripts/check_agent_gateway_v2.py"]
+        mcp_url = "http://127.0.0.1:41831/mcp"
+        environment = {"PATH": os.defpath}
+    else:
+        python = crm_path / ".venv" / "bin" / "python"
+        script = crm_path / "scripts" / "check_agent_gateway_v2.py"
+        if not python.is_file() or not script.is_file():
+            return _failed_check("crm_gateway_checker_missing")
+        command = [str(python), str(script)]
+        environment = dict(os.environ)
+        environment["MINIMAL_KANBAN_MCP_BEARER_TOKEN"] = token
+    command.extend(["--mcp-url", mcp_url, "--require-web", "--require-store"])
     if exhaustive:
         command.append("--exhaustive")
-    environment = os.environ.copy()
-    environment["MINIMAL_KANBAN_MCP_BEARER_TOKEN"] = token
-    audit_started = time.monotonic()
     last_result = _failed_check("crm_gateway_check_failed")
     for attempt in (1, 2):
+        if revision and not _gateway_host_ping(token):
+            last_result = _failed_check("crm_gateway_local_ping_failed")
+            continue
         try:
             completed = command_runner(
                 command,
-                cwd=crm_path,
+                cwd=None if revision else crm_path,
                 env=environment,
                 capture_output=True,
                 text=True,
@@ -364,57 +420,64 @@ def _run_gateway_check(
         except (OSError, subprocess.SubprocessError):
             last_result = _failed_check("crm_gateway_checker_failed_to_run")
         else:
-            try:
-                payload = json.loads(completed.stdout)
-                if not isinstance(payload, dict):
-                    raise ValueError("gateway output must be an object")
-                failures = payload.get("failed_invocations")
-                if failures is not None and not isinstance(failures, list):
-                    raise ValueError("failed invocations must be a list")
-            except (TypeError, ValueError):
-                last_result = {
-                    **_failed_check("crm_gateway_checker_invalid_output"),
-                    "exit_code": completed.returncode,
-                }
-            else:
-                safe_checks = payload.get("checks")
-                if not isinstance(safe_checks, dict):
-                    safe_checks = {}
-                safe_metrics = payload.get("metrics")
-                if not isinstance(safe_metrics, dict):
-                    safe_metrics = {}
-                failed_invocations = [str(item) for item in payload.get("failed_invocations") or []]
-                ok = completed.returncode == 0 and payload.get("ok") is True
-                last_result = {
-                    "ok": ok,
-                    "status": "healthy" if ok else "failed",
-                    "exit_code": completed.returncode,
-                    "checks": {str(name): bool(value) for name, value in safe_checks.items()},
-                    "metrics": {
-                        str(name): value
-                        for name, value in safe_metrics.items()
-                        if isinstance(value, (int, float, bool)) and not isinstance(value, str)
-                    },
-                    "failed_invocations": failed_invocations,
-                    "data_included": False,
-                }
-                if not ok:
-                    error_code = _gateway_checker_error_code(
-                        payload,
-                        returncode=completed.returncode,
-                        failed_invocations=failed_invocations,
-                    )
-                    last_result["error"] = error_code
-                    last_result["warnings"] = [error_code]
+            last_result = _gateway_result(completed)
         if last_result.get("ok"):
             last_result["attempts"] = attempt
             last_result["recovered_after_retry"] = attempt > 1
             if attempt > 1:
                 last_result["warnings"] = ["crm_gateway_check_recovered_after_retry"]
             break
+    if revision:
+        last_result["revision"] = revision
     last_result["duration_ms"] = round((time.monotonic() - audit_started) * 1000)
     last_result.setdefault("attempts", 2)
     last_result.setdefault("recovered_after_retry", False)
+    return last_result
+
+
+def _gateway_result(completed: subprocess.CompletedProcess[str]) -> dict[str, Any]:
+    try:
+        payload = json.loads(completed.stdout)
+        if not isinstance(payload, dict):
+            raise ValueError("gateway output must be an object")
+        failures = payload.get("failed_invocations")
+        if failures is not None and not isinstance(failures, list):
+            raise ValueError("failed invocations must be a list")
+    except (TypeError, ValueError):
+        last_result = {
+            **_failed_check("crm_gateway_checker_invalid_output"),
+            "exit_code": completed.returncode,
+        }
+    else:
+        safe_checks = payload.get("checks")
+        if not isinstance(safe_checks, dict):
+            safe_checks = {}
+        safe_metrics = payload.get("metrics")
+        if not isinstance(safe_metrics, dict):
+            safe_metrics = {}
+        failed_invocations = [str(item) for item in payload.get("failed_invocations") or []]
+        ok = completed.returncode == 0 and payload.get("ok") is True
+        last_result = {
+            "ok": ok,
+            "status": "healthy" if ok else "failed",
+            "exit_code": completed.returncode,
+            "checks": {str(name): bool(value) for name, value in safe_checks.items()},
+            "metrics": {
+                str(name): value
+                for name, value in safe_metrics.items()
+                if isinstance(value, (int, float, bool)) and not isinstance(value, str)
+            },
+            "failed_invocations": failed_invocations,
+            "data_included": False,
+        }
+        if not ok:
+            error_code = _gateway_checker_error_code(
+                payload,
+                returncode=completed.returncode,
+                failed_invocations=failed_invocations,
+            )
+            last_result["error"] = error_code
+            last_result["warnings"] = [error_code]
     return last_result
 
 
