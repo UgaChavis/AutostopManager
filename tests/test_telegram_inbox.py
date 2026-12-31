@@ -1390,6 +1390,35 @@ def test_progress_extends_only_the_unexpired_running_lease(inbox: TelegramInbox,
         inbox.progress(job_id=job["job_id"], lease=job["lease"])
 
 
+@pytest.mark.parametrize("action", ["progress", "intent"])
+def test_lease_expiring_while_waiting_to_write_blocks_progress_and_intent(
+    inbox: TelegramInbox, clock: Clock, action: str
+) -> None:
+    inbox.record(1, 1)
+    job = running(inbox)
+    if action == "intent":
+        key = inbox.reserve_effect(**guard(job), kind="result", text_sha256="a" * 64, peer_id=1, reply_to_message_id=1)
+    before = inbox.read_job(job["job_id"])
+    generation = inbox.generation
+    clock.value = datetime.fromisoformat(job["deadline_at"]) - timedelta(seconds=1)
+
+    def reach_deadline(statement: str) -> None:
+        if statement == "BEGIN IMMEDIATE":
+            clock.advance(1)
+
+    inbox._db.set_trace_callback(reach_deadline)
+    try:
+        with pytest.raises(InboxError, match="inbox_execution_deadline"):
+            if action == "intent":
+                inbox.mark_effect_intent(key)
+            else:
+                inbox.progress(job_id=job["job_id"], lease=job["lease"])
+    finally:
+        inbox._db.set_trace_callback(None)
+    assert inbox.generation == generation
+    assert inbox.read_job(job["job_id"]) == before
+
+
 def test_schema7_migrates_active_slot_and_rejects_old_writer(tmp_path: Path, clock: Clock, monkeypatch) -> None:
     import autostop_manager.telegram_inbox as inbox_module
 

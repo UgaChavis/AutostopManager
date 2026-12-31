@@ -1390,14 +1390,14 @@ class TelegramInbox:
     def progress(self, *, job_id: str, lease: str) -> dict[str, Any]:
         """Extend an unexpired lease only when the executor observes progress."""
         _token(lease, "inbox_lease_invalid")
-        job = self._job_row(job_id)
-        if not hmac.compare_digest(job["lease"], lease):
-            raise InboxError("inbox_lease_mismatch")
-        if job["state"] not in {"running", "completed", "waiting_control"} or job["manual_recovery"]:
-            raise InboxError("inbox_effect_state_invalid")
-        self._require_execution(job)
-        deadline = _timestamp(datetime.fromisoformat(self._now()) + timedelta(seconds=REQUEST_DEADLINE_SECONDS))
         with self._write():
+            job = self._job_row(job_id)
+            if not hmac.compare_digest(job["lease"], lease):
+                raise InboxError("inbox_lease_mismatch")
+            if job["state"] not in {"running", "completed", "waiting_control"} or job["manual_recovery"]:
+                raise InboxError("inbox_effect_state_invalid")
+            now = self._require_execution(job)
+            deadline = _timestamp(now + timedelta(seconds=REQUEST_DEADLINE_SECONDS))
             self._db.execute("UPDATE jobs SET deadline_at=MAX(deadline_at,?) WHERE job_id=?", (deadline, job_id))
         return self.read_job(job_id)
 
@@ -1807,7 +1807,7 @@ class TelegramInbox:
             raise InboxError("inbox_revision_conflict")
         return job
 
-    def _require_execution(self, job: sqlite3.Row) -> None:
+    def _require_execution(self, job: sqlite3.Row) -> datetime:
         slot = self._db.execute("SELECT * FROM global_slot WHERE job_id=?", (job["job_id"],)).fetchone()
         if slot is None or slot["job_id"] != job["job_id"] or not hmac.compare_digest(slot["lease"], job["lease"]):
             raise InboxError("inbox_execution_slot_mismatch")
@@ -1819,11 +1819,12 @@ class TelegramInbox:
             raise InboxError("inbox_execution_paused")
         if job["execution_revision"] != int(self._meta("execution_revision")):
             raise InboxError("inbox_execution_stale")
+        now = datetime.fromisoformat(self._now())
         if not job["manual_recovery"] and (
-            job["deadline_at"] is None
-            or datetime.fromisoformat(job["deadline_at"]) <= datetime.fromisoformat(self._now())
+            job["deadline_at"] is None or datetime.fromisoformat(job["deadline_at"]) <= now
         ):
             raise InboxError("inbox_execution_deadline")
+        return now
 
     def execution_authority(self, *, job_id: str, lease: str, expected_revision: int) -> dict[str, Any]:
         """A revocable write permit; delivery readback never requires this permit."""
@@ -2492,11 +2493,11 @@ class TelegramInbox:
         self._require_no_other_unknown_effects(effect["job_id"], effect_key)
         if effect["attempted"]:
             return effect
-        job = self._job_row(effect["job_id"])
-        self.execution_authority(job_id=job["job_id"], lease=job["lease"], expected_revision=job["revision"])
-        if effect["context_revision"] != self._peer_revision(effect["peer_id"]):
-            raise InboxError("inbox_context_stale")
         with self._write():
+            job = self._job_row(effect["job_id"])
+            self.execution_authority(job_id=job["job_id"], lease=job["lease"], expected_revision=job["revision"])
+            if effect["context_revision"] != self._peer_revision(effect["peer_id"]):
+                raise InboxError("inbox_context_stale")
             self._db.execute("UPDATE effects SET attempted=1 WHERE effect_key=?", (effect_key,))
         return self.read_effect(effect_key)
 
