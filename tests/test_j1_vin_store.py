@@ -220,6 +220,8 @@ def test_capacity_prune_preserves_lost_vin_diagnostic_with_feature_disabled(priv
         for read in (general.research_status, general.research_results, general.research_report):
             result = read(job_id)
             assert result == store.error("vin_ephemeral_state_lost", job_id)
+        if loss == "root":
+            assert not root.exists()
         assert api.j1_research_vin(VIN, "synthetic-start-key") == store.error("vin_research_disabled")
         assert not (root / job_id / "research.sqlite3").exists()
         assert [(row["id"], row["status"], row["error"]) for row in queue_rows()] == [
@@ -271,6 +273,10 @@ def test_capacity_routing_grace_covers_creation_timestamp_roundoff_without_exten
     store.prune()
     assert not (root / job_id).exists()
     assert queue_rows()[0]["error"] == "vin_job_expired"
+    marker = queue_rows()[0]
+    for read in (general.research_status, general.research_results, general.research_report):
+        assert read(job_id) == store.error("vin_job_expired", job_id)
+    assert queue_rows()[0] == marker
     with general._db() as connection:
         general._prune(connection)
     assert len(queue_rows()) == 1

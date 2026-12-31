@@ -67,8 +67,8 @@ def _safe_api(function: Callable[..., dict[str, Any]]) -> Callable[..., dict[str
         job_id = candidate if isinstance(candidate, str) and store.IDENTIFIER.fullmatch(candidate) else ""
         try:
             store.prune()
-            if job_id:
-                store.reconcile_failed_job(job_id)
+            if job_id and (reason := store.reconcile_failed_job(job_id)):
+                return store.error(reason, job_id)
             return function(*args, **kwargs)
         except store.VinJobError as exc:
             if job_id and exc.code in {"vin_job_expired", "vin_ephemeral_state_lost"}:
@@ -198,7 +198,8 @@ def j1_research_vin(vin: str, idempotency_key: str) -> dict[str, Any]:
     _check_key(idempotency_key)
     queries = [f'"{normalized}"', f'"{normalized[:3]}" VIN manufacturer', f'"{normalized[:8]}" VIN identification']
     job_id = store.create(normalized, idempotency_key, queries)
-    store.reconcile_failed_job(job_id)
+    if reason := store.reconcile_failed_job(job_id):
+        return store.error(reason, job_id)
     with store.connect(job_id) as conn:
         return _read_status(conn)
 

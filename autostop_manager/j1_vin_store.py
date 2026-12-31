@@ -291,17 +291,24 @@ def _reconcile_failed_worker(job_id: str) -> None:
         write_metadata(conn, current)
 
 
-def reconcile_failed_job(job_id: str) -> None:
-    """Recover stopped worker state once storage is available, without network.
+def reconcile_failed_job(job_id: str) -> str | None:
+    """Return known private-state loss or reconcile a stopped worker offline.
 
     The queue's failed marker is written only after the worker stops. A full
     tmpfs may prevent that terminal update in the private DB; retain the marker
     and apply the same capacity-checked update before the next API operation.
     """
 
-    if _failed_worker_info(job_id) is not None:
-        with start_lock():
-            _reconcile_failed_worker(job_id)
+    failure = _failed_worker_info(job_id)
+    if failure is None:
+        return None
+    # Cleanup already recorded the outcome. Opening the missing store would
+    # recreate its root and turn a known expiry into an apparent data loss.
+    if failure[0] in {"vin_job_expired", "vin_ephemeral_state_lost"}:
+        return failure[0]
+    with start_lock():
+        _reconcile_failed_worker(job_id)
+    return None
 
 
 def fail_worker(job_id: str, reason: str) -> None:
