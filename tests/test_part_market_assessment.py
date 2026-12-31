@@ -416,6 +416,16 @@ def test_assessment_accepts_one_price_after_the_requested_sku():
         ("10–50 ₽", 50),
         ("10—50 ₽", 50),
         ("−1999/50 ₽", 50),
+        ("от 5 000 ₽", 5000),
+        ("до 5000 руб.", 5000),
+        ("ОТ: 5000 RUB", 5000),
+        ("не более 5000 р.", 5000),
+        ("≥ 5000 ₽", 5000),
+        ("5000 ₽/мес.", 5000),
+        ("5 000 руб. в месяц", 5000),
+        ("5000 р. ежемесячно", 5000),
+        ("ежемесячный платёж 5000 ₽", 5000),
+        ("в месяц 5000 ₽", 5000),
         ("99:50 ₽", 50),
     ],
 )
@@ -447,6 +457,9 @@ def test_assessment_never_uses_a_money_suffix_as_the_full_ruble_price(money_text
         "(99,50 ₽)",
         "[99,50 ₽]",
         "«99,50 ₽»",
+        "1 рубль",
+        "от 50 ₽",
+        "50 ₽ в месяц",
         "99:50 ₽",
     ],
 )
@@ -475,6 +488,9 @@ def test_assessment_does_not_hide_an_unsupported_money_amount_beside_a_valid_pri
         "Ford 1712024 новый цена 5\u00a0000 руб.",
         "Ford 1712024 новый цена 5\u202f000 RUB",
         "Ford 1712024 новый цена 5000,00 ₽",
+        "Ford 1712024 новый цена 5000 ₽/шт.",
+        "Ford 1712024 новый цена 5000 ₽ до конца месяца",
+        "Ford 1712024 новый от производителя цена 5000 руб.",
         "Ford 1712024 новый цена 5 000.00 р.",
         "Ford 1712024 5000 ₽ новый",
         "Ford 1712024 новый цена (5000 ₽)",
@@ -534,6 +550,17 @@ def test_assessment_cannot_reinterpret_a_repeated_article_as_the_prefix_of_a_mal
 
     assert result["accepted_offer_count"] == 0
     assert result["rejected_observations"] == [{"observation_index": 0, "code": "price_not_in_source_excerpt"}]
+
+
+def test_malformed_or_incomplete_excerpts_do_not_drop_valid_observations():
+    valid = _observation(source="A", host="offer-a.example", price_rub=5001)
+    valid["source_excerpt"] = "Ford 1712024 новый цена 5 001 рубль"
+    partial = {**valid, "source_excerpt": "Ford 1712024 новый цена 5001 ₽ " + "текст " * 200 + "или 90 ₽"}
+    footnote = {**valid, "source_excerpt": "Ford 1712024 новый 202² цена 5001 ₽"}
+    result = assess_part_market(article="1712024", brand="Ford", observations=[partial, footnote, valid])
+    assert result["accepted_offer_count"] == 1
+    assert [row["observation_index"] for row in result["rejected_observations"]] == [0, 1]
+    assert _segment(result, "original", "new", "krasnoyarsk")["offers"][0]["observation_index"] == 2
 
 
 def test_assessment_cannot_label_another_target_city_as_krasnoyarsk():

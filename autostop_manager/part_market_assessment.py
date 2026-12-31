@@ -15,12 +15,22 @@ from urllib.parse import urlsplit, urlunsplit
 _MAX_OBSERVATIONS = 60
 _MAX_PRICE_RUB = 10_000_000
 _MAX_REGION_LENGTH = 100
+_MAX_EXCERPT_LENGTH = 1200
 _CURRENT_OBSERVATION_MAX_AGE_DAYS = 7
 _ARTICLE_TOKEN = re.compile(r"[^\W_][\w._/\\-]*", re.UNICODE)
 _EXPLICIT_ARTICLE_LABEL = re.compile(r"(?<!\w)(?:sku|article|артикул)(?!\w)(?:\s*[:=#№]\s*|\s+)", re.IGNORECASE)
 _PRICE_IN_RUB = re.compile(
     r"(?<![\w.,:+\-−–—/'’‘\\])(?P<amount>[+\-−]?\s*[.,]?[^\W\d_]*\d[\w]*"
-    r"(?:[\s.,:/'’‘\\\-−–—]+\d[\w]*)*[.,]?)\s*(?:₽|руб(?:\.|лей|ля)?|р\.?|rub)(?!\w)",
+    r"(?:[\s.,:/'’‘\\\-−–—]+\d[\w]*)*[.,]?)\s*(?:₽|руб(?:\.|лей|ля|ль)?|р\.?|rub)(?!\w)",
+    re.IGNORECASE,
+)
+_NON_EXACT_PRICE_BEFORE = re.compile(
+    r"(?:[<>≤≥≈~]=?|(?<!\w)(?:от|до|начиная\s+с|не\s+(?:менее|более)|from|up\s+to|"
+    r"ежемесячный\s+плат[её]ж|в\s+месяц)\s*[:=]?)\s*[(«\[]?\s*\Z",
+    re.IGNORECASE,
+)
+_MONTHLY_PRICE_AFTER = re.compile(
+    r"\.?\s*(?:(?:/|в\s+|за\s+)\s*(?:мес(?:яц)?|mo(?:nth)?)|ежемесячно|per\s+month)(?!\w)",
     re.IGNORECASE,
 )
 _WHOLE_RUBLE_AMOUNT = re.compile(r"(?P<whole>\d{1,3}(?: \d{3})+|\d+)(?:[.,](?P<fraction>\d{1,2}))?\Z")
@@ -149,6 +159,8 @@ def _money_tokens(excerpt: str, *, allowed_articles: set[str]) -> list[tuple[int
                     price = remainder_price
         # Unsupported amounts remain evidence of ambiguity next to a valid
         # price; never silently discard a fractional or negative money token.
+        if _NON_EXACT_PRICE_BEFORE.search(excerpt[:start]) or _MONTHLY_PRICE_AFTER.match(excerpt, match.end()):
+            price = None
         prices.append((start, price))
     return prices
 
@@ -157,7 +169,7 @@ def _sku_like_token(token: str) -> bool:
     normalized = _normalize_article(token)
     if not normalized or sum(character.isdigit() for character in normalized) < 3:
         return False
-    return not (normalized.isdigit() and len(normalized) == 4 and 1900 <= int(normalized) <= 2099)
+    return not (normalized.isdecimal() and len(normalized) == 4 and 1900 <= int(normalized) <= 2099)
 
 
 def _price_tied_to_article(
@@ -414,7 +426,11 @@ def _validated_observation(
     article = _normalize_article(row.get("article"))
     brand = _normalize_brand(row.get("brand"))
     source = _compact(row.get("source"), limit=120)
-    excerpt = _VIN_LIKE.sub("[redacted]", _compact(row.get("source_excerpt"), limit=1200))
+    excerpt = _compact(row.get("source_excerpt"), limit=_MAX_EXCERPT_LENGTH + 1)
+    # Truncation could conceal a second price or a conflicting condition.
+    if len(excerpt) > _MAX_EXCERPT_LENGTH:
+        return None, _reject(index, "observation_fields_invalid")
+    excerpt = _VIN_LIKE.sub("[redacted]", excerpt)
     url = _public_source_url(row.get("url"))
     observed = _observed_freshness(row.get("observed_at"), today=today)
     publication = _publication_freshness(row.get("published_at"), today=today)
