@@ -132,9 +132,7 @@ def check_archive(archive_path: Path, destination: Path):
     path = root / "crm" / "change_feed.sqlite3"
     connection = sqlite3.connect(path.resolve().as_uri() + "?mode=ro&immutable=1", uri=True)
     try:
-        if connection.execute("PRAGMA integrity_check").fetchone() != ("ok",):
-            raise ValueError("restored SQLite corrupt")
-        snapshot.validate_change_feed_schema(connection)
+        snapshot.validate_snapshot_database(connection, "restored SQLite corrupt")
     finally:
         connection.close()
     for path, mode, uid, gid in reversed(directories):

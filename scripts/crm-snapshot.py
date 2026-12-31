@@ -231,6 +231,15 @@ def validate_change_feed_schema(connection: sqlite3.Connection) -> None:
         raise ValueError("unsupported CRM change-feed schema")
 
 
+def validate_snapshot_database(connection: sqlite3.Connection, error: str) -> None:
+    # Only completed private copies are mapped. Keep the page cache for SQLite builds without mmap.
+    connection.execute("PRAGMA mmap_size=536870912")
+    connection.execute("PRAGMA cache_size=-24576")
+    if connection.execute("PRAGMA integrity_check").fetchone() != ("ok",):
+        raise ValueError(error)
+    validate_change_feed_schema(connection)
+
+
 def _sqlite_copy(path: Path, metadata, wal_metadata, target: Path):
     # SQLite can create WAL/SHM on a read. Copy the fenced source and WAL
     # without following links, then let SQLite operate only in private scratch.
@@ -248,11 +257,7 @@ def _sqlite_copy(path: Path, metadata, wal_metadata, target: Path):
         dest = sqlite3.connect(target)
         try:
             source.backup(dest)
-            # Keep more index pages in memory while checking only the private copy.
-            dest.execute("PRAGMA cache_size=-24576")
-            if dest.execute("PRAGMA integrity_check").fetchone() != ("ok",):
-                raise ValueError("sqlite integrity check failed")
-            validate_change_feed_schema(dest)
+            validate_snapshot_database(dest, "sqlite integrity check failed")
         finally:
             dest.close()
             source.close()
@@ -263,7 +268,7 @@ def _snapshot_archive(raw: BinaryIO):
     # Keep gzip compatible with previous restores. Only fall back before any input is sent.
     try:
         compressor = subprocess.Popen(
-            ["/usr/bin/pigz", "-c", "-n", "-3", "-p", "2"],
+            ["/usr/bin/pigz", "-c", "-n", "-3", "-p", "3"],
             stdin=subprocess.PIPE,
             stdout=raw,
             stderr=subprocess.DEVNULL,
