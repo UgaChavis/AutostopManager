@@ -839,6 +839,7 @@ def test_real_parser_inherited_cwd_privilege_and_resource_caps(tmp_path: Path) -
         "try:\n open('parser-marker','w').write('synthetic')\n"
         "except PermissionError:\n blocked=True\n"
         "print(json.dumps({'uid':os.geteuid(),'cpu':resource.getrlimit(resource.RLIMIT_CPU),"
+        "'omp_threads':os.environ.get('OMP_THREAD_LIMIT'),"
         "'memory':resource.getrlimit(resource.RLIMIT_AS),'file':resource.getrlimit(resource.RLIMIT_FSIZE),"
         "'core':resource.getrlimit(resource.RLIMIT_CORE),'tmp':os.environ['TMPDIR'],'write_blocked':blocked}))"
     )
@@ -849,6 +850,7 @@ def test_real_parser_inherited_cwd_privilege_and_resource_caps(tmp_path: Path) -
         assert outcome == "ok"
         report = json.loads(output)
         assert report["cpu"] == [documents.PARSER_CPU_SECONDS] * 2
+        assert report["omp_threads"] == "1"
         assert report["memory"] == [documents.PARSER_MEMORY_BYTES] * 2
         assert report["file"] == [4096, 4096] and report["core"] == [0, 0] and report["tmp"] == "."
         if os.geteuid() == 0:

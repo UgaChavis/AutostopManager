@@ -700,6 +700,8 @@ def _run_parser(
                     "HOME": ".",
                     "TMPDIR": ".",
                     "XDG_CACHE_HOME": ".",
+                    # RLIMIT_CPU sums CPU time across all Tesseract threads.
+                    "OMP_THREAD_LIMIT": "1",
                 },
             )
             try:
