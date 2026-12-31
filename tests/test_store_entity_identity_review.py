@@ -78,6 +78,8 @@ class Wire:
         }
         self.before = {"entity": DOMAIN, "id": target, "updated_at": BEFORE, "storage_location": "A-1"}
         self.after = {"entity": DOMAIN, "id": target, "updated_at": AFTER, "storage_location": "B-2"}
+        self.before_summary = {}
+        self.after_summary = {}
         self.calls = []
         self.responses = []
         self.client = StoreApiClient(
@@ -103,6 +105,7 @@ class Wire:
             assert parse_qs(parsed.query) == {"detail": ["summary"]}
             assert request.get_header("Authorization") == "Bearer synthetic-read-token"
             payload = envelope(self.before if index == 1 else self.after)
+            payload["summary"] = self.before_summary if index == 1 else self.after_summary
         else:
             assert index == 2, "the adapter must not repeat POST after an unknown outcome"
             assert method == "POST"
@@ -188,6 +191,22 @@ def test_conflicting_nonempty_id_aliases_do_not_establish_one_target(monkeypatch
     wire = Wire(monkeypatch, tmp_path, uncertain=stage == "uncertain")
     (wire.before if stage == "pre" else wire.after)["entity_id"] = "different-batch"
     assert_rejected(wire, stage)
+
+
+@pytest.mark.parametrize("stage", ["pre", "post", "uncertain"])
+@pytest.mark.parametrize("conflict", [{"entity": "store_order"}, {"entity_id": "other"}, {"entity_id": 123}])
+def test_conflicting_context_summary_does_not_establish_one_target(monkeypatch, tmp_path, stage, conflict):
+    wire = Wire(monkeypatch, tmp_path, "123", uncertain=stage == "uncertain")
+    summary = {"entity": DOMAIN, "entity_id": wire.target, "detail": "summary"}
+    wire.before_summary, wire.after_summary = summary.copy(), summary.copy()
+    (wire.before_summary if stage == "pre" else wire.after_summary).update(conflict)
+    assert_rejected(wire, stage)
+
+
+def test_consistent_context_summary_and_item_identify_one_target(monkeypatch, tmp_path):
+    wire = Wire(monkeypatch, tmp_path)
+    wire.before_summary = wire.after_summary = {"entity": DOMAIN, "entity_id": wire.target, "detail": "summary"}
+    assert_verified(wire)
 
 
 @pytest.mark.parametrize("observed", [0, False, [], {}], ids=["zero", "false", "empty-array", "empty-object"])

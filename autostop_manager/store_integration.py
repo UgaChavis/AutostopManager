@@ -1025,6 +1025,11 @@ def _entity_field(payload: dict[str, Any], field: str) -> Any:
 
 
 def _entity_matches(payload: dict[str, Any], *, entity: str, entity_id: str) -> bool:
+    if payload.get("items"):
+        # An exact read may echo the target in summary as well as in the item.
+        summary = _dict(payload.get("summary"))
+        if summary.get("entity", entity) != entity or summary.get("entity_id", entity_id) != entity_id:
+            return False
     item = _entity_payload(payload)
     observed_entity = str(item.get("entity") or item.get("entity_type") or "").strip().casefold()
     observed_ids = [item.get(alias) for alias in ("id", "entity_id") if item.get(alias) not in (None, "")]
