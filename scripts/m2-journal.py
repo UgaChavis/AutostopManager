@@ -16,7 +16,8 @@ from uuid import UUID
 ROOT = Path("/var/lib/autostop-manager/roles/M2")
 TEXT_FIELDS = ("task", "before", "actions", "checks", "result", "state")
 FIELDS = {"id", "git_sha", "release_required", *TEXT_FIELDS}
-RECORD = re.compile(r"(?m)^```m2-record\n(.*?)\n```$", re.S)
+# Consume whole JSON lines before checking the next closing fence.
+RECORD = re.compile(r"^```m2-record\n(.*(?:\n.*)*?)\n```$", re.M)
 SUMMARY_LIMIT = 10
 SUMMARY_RESULT_CHARS = 300
 
