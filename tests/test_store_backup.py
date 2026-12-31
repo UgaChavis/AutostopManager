@@ -42,6 +42,9 @@ class StoreBackupTests(unittest.TestCase):
         self.identity = patch.object(backup, "container_identity", return_value={"db": "synthetic"})
         self.identity.start()
         self.addCleanup(self.identity.stop)
+        # Only a few synthetic bytes are written. The host's free space is unrelated to the scenario.
+        self.disk_usage = self.enterContext(patch.object(backup.shutil, "disk_usage"))
+        self.disk_usage.return_value.free = 8 * 1024**3
         self.commands = []
 
     def command(self, args, *, input_file=None, output_file=None):
@@ -52,6 +55,19 @@ class StoreBackupTests(unittest.TestCase):
     def create(self, command=None):
         with patch.object(backup, "quiet_run", side_effect=command or self.command):
             return backup.create_backup(self.root, self.base / "backup.lock")
+
+    def test_disk_reserve_precedes_dump_and_preserves_the_previous_generation(self):
+        required = self.source.stat().st_size + 4 * 1024**3
+        self.disk_usage.return_value.free = required - 1
+        with self.assertRaisesRegex(RuntimeError, "^backup_disk_reserve_insufficient$"):
+            self.create()
+        self.disk_usage.assert_called_once_with(self.root)
+        self.assertEqual(self.commands, [])
+        self.assertEqual(list(self.root.iterdir()), [self.old])
+        self.assertEqual((self.old / "database.dump").read_bytes(), b"old valid backup")
+
+        self.disk_usage.return_value.free = required
+        self.assertTrue(self.create()["ok"])
 
     def test_success_validates_before_replacing_the_only_generation(self):
         result = self.create()
@@ -235,7 +251,7 @@ class StoreBackupTests(unittest.TestCase):
             if "--file=/dev/null" in args:
                 raise RuntimeError("synthetic corrupt PostgreSQL archive")
 
-        with self.assertRaises(RuntimeError):
+        with self.assertRaisesRegex(RuntimeError, "synthetic corrupt PostgreSQL archive"):
             self.create(fail)
         self.assertEqual(list(self.root.iterdir()), [self.old])
 
@@ -246,11 +262,13 @@ import os
 from pathlib import Path
 import signal
 import sys
+from types import SimpleNamespace
 
 script, root, lock, source, child_pid, stage = sys.argv[1:]
 spec = importlib.util.spec_from_file_location("store_backup_probe", script)
 backup = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(backup)
+backup.shutil.disk_usage = lambda path: SimpleNamespace(free=8 * 1024**3)
 backup.SOURCES = {"files/synthetic.txt": Path(source)}
 backup.container_identity = lambda: {"db": "synthetic"}
 actual_create, actual_uid = backup.create_backup, os.geteuid
