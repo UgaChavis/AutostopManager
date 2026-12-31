@@ -377,6 +377,19 @@ def test_duplicate_structured_sources_ignore_fetch_timestamp():
     assert result["autostop_price_rub"] is None
 
 
+@pytest.mark.parametrize("separator", [" ", "\u00a0", "\u202f", "\u2009", "\u2007"])
+def test_grouped_quote_prices_match_whole_rubles_end_to_end(separator):
+    numeric = [quote(f"sample-{n}.example", n * 1000) for n in (4, 5, 6)]
+    grouped = [{**row, "price_rub": f"{n}{separator}000 ₽"} for n, row in enumerate(numeric, 4)]
+    result = estimate([*grouped, numeric[1]])
+    sample = result["operation_estimates"][0]["sample"]
+    assert sorted(row["price_rub"] for row in sample["valid_quotes"]) == [4000, 5000, 6000]
+    assert result["market_average_rub"] == 5000
+    assert result["recommended_total_works_rub"] == estimate(numeric)["recommended_total_works_rub"]
+    assert pricing._coerce_price(f"12{separator}345,67 руб.") == 12346
+    assert pricing._coerce_price(f"−5{separator}000 руб.") is None
+
+
 def test_duplicate_numeric_aliases_do_not_create_sample_size():
     base = quote("a.example", 5000)
     replay = {**base, "price_rub": "5 000 руб.", "includes_parts": "false", "labor_only": "true"}

@@ -312,7 +312,9 @@ def _coerce_price(value: Any) -> int | None:
             return None
         price = round(number)
         return price if price > 0 else None
-    text = str(value).replace(",", ".").replace("−", "-")
+    # Copied prices use typographic spaces. Keep separate lines and cells separate.
+    text = re.sub(r"[ \u00a0\u2007\u2009\u202f]+", " ", str(value))
+    text = text.replace(",", ".").replace("−", "-")
     pattern = _number_text_pattern(text, r"(?:[-+−]\s*)?\d+(?:[ .]\d{3})*(?:\.\d+)?|(?:[-+−]\s*)?\d+(?:\.\d+)?")
     if pattern is None:
         return None
