@@ -304,24 +304,24 @@ def _number_text_pattern(text: str, legacy_pattern: str) -> str | None:
     return rf"(?<![\d.eE])(?:{legacy_pattern})(?:[eE][+-]?\d+)?(?![\d.eE])"
 
 
+# Parse the whole field so a range or rate cannot supply a fixed quote.
+_FIXED_QUOTE_PRICE = re.compile(
+    r"(?:(?:(?:цена|стоимость)(?: работы?)?|(?:только )?работа|итого|всего) *[:=]? *)?"
+    r"(?:(?:₽|ru[br]) *)?"
+    r"\+? *(?P<amount>(?:\d{1,3}(?: \d{3})+|\d+)(?:[.,]\d+)?(?:e[+-]?\d+)?)"
+    r"(?: *(?:₽|р(?:уб(?:ль|ля|лей)?)?\.?|ru[br]))?"
+    r"(?:,? *(?:за работу|только работа|без запчастей))?",
+    re.I,
+)
+
+
 def _coerce_price(value: Any) -> int | None:
-    if isinstance(value, bool) or value is None:
-        return None
-    if isinstance(value, (int, float)):
-        number = finite_number(value)
-        if number is None:
+    if isinstance(value, str):
+        match = _FIXED_QUOTE_PRICE.fullmatch(_normalize_price_spaces(value).strip())
+        if not match:
             return None
-        price = round(number)
-        return price if price > 0 else None
-    text = _normalize_price_spaces(str(value))
-    text = text.replace(",", ".").replace("−", "-")
-    pattern = _number_text_pattern(text, r"(?:[-+−]\s*)?\d+(?:[ .]\d{3})*(?:\.\d+)?|(?:[-+−]\s*)?\d+(?:\.\d+)?")
-    if pattern is None:
-        return None
-    match = re.search(pattern, text)
-    if not match:
-        return None
-    number = finite_number(match.group(0).replace(" ", "").replace("−", "-"))
+        value = match["amount"].replace(" ", "")
+    number = finite_number(value)
     if number is None:
         return None
     price = round(number)

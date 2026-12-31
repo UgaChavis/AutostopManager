@@ -390,6 +390,43 @@ def test_grouped_quote_prices_match_whole_rubles_end_to_end(separator):
     assert pricing._coerce_price(f"−5{separator}000 руб.") is None
 
 
+@pytest.mark.parametrize("ready", [False, True])
+@pytest.mark.parametrize("field", ["price_rub", "price"])
+def test_non_fixed_quotes_cannot_create_or_skew_a_market_price(ready, field):
+    def run(rows):
+        if ready:
+            return estimate([], price_evidence={"work_items": [OPERATION], "observations": rows})
+        return estimate(rows)
+
+    ambiguous = [
+        "от 1\u202f500 ₽",
+        "до 1500 руб.",
+        "1500–2500 ₽",
+        "1 500 ₽ — …",
+        "1500 р./час",
+        "1500 ₽ в месяц",
+        "1\t500 ₽",
+        "1500 USD",
+        [1500],
+    ]
+    invalid = []
+    for index, value in enumerate(ambiguous):
+        row = quote(f"bound-{index}.example", value)
+        row[field] = row.pop("price_rub")
+        invalid.append(row)
+
+    result = run(invalid)
+    sample = result["operation_estimates"][0]["sample"]
+    assert sample["valid_count"] == 0 and result["autostop_price_rub"] is None
+    assert len(sample["invalid_quotes"]) == len(ambiguous)
+    assert all("missing_or_invalid_price_rub" in r["reasons"] for r in sample["invalid_quotes"])
+
+    fixed = [quote(f"exact-{i}.example", v) for i, v in enumerate(["Цена: 6900 руб.", "7 200 ₽ за работу", 7500])]
+    combined = run([*invalid, *fixed])
+    assert combined["market_average_rub"] == 7200
+    assert combined["recommended_total_works_rub"] == run(fixed)["recommended_total_works_rub"]
+
+
 def test_duplicate_numeric_aliases_do_not_create_sample_size():
     base = quote("a.example", 5000)
     replay = {**base, "price_rub": "5 000 руб.", "includes_parts": "false", "labor_only": "true"}
