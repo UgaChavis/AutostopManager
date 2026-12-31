@@ -583,7 +583,7 @@ def test_j1_reader_native_missing_job_initializes_storage_and_cannot_advertise_r
 
 
 @pytest.mark.parametrize("name", J1_VIN_FACADES)
-@pytest.mark.parametrize("scenario", ["expiry", "failed_worker_reconciliation"])
+@pytest.mark.parametrize("scenario", ["expiry", "expired_without_database", "failed_worker_reconciliation"])
 def test_j1_native_lifecycle_effects_are_covered_by_whole_tool_hints(name, scenario, j1_native_tools, isolated_http):
     tools, root, clock = j1_native_tools
     start = _j1_native_call(tools, "j1_research_vin", **_j1_arguments("j1_research_vin", ""))
@@ -599,22 +599,27 @@ def test_j1_native_lifecycle_effects_are_covered_by_whole_tool_hints(name, scena
         j1_vin_store.set_stub(job_id, "failed", "synthetic_worker_failed")
     before_stub = _j1_stub(job_id)
     before_private = private_database.read_bytes()
-    if scenario == "expiry":
+    if scenario == "expired_without_database":
+        private_database.unlink()
+    if scenario != "failed_worker_reconciliation":
         clock[0] += j1_vin_store.RETENTION_SECONDS + 2
     arguments = _j1_arguments(name, job_id)
     result = _j1_native_call(tools, name, **arguments)
-    if scenario == "expiry":
+    if scenario != "failed_worker_reconciliation":
         assert not (root / job_id).exists(), "actual facade must delete this expired temporary corpus"
         first_stub = _j1_stub(job_id)
         assert first_stub != before_stub and first_stub["status"] == "failed"
-        assert first_stub["error"] in {"vin_job_expired", "vin_ephemeral_state_lost"}
+        expected = "vin_job_expired" if scenario == "expiry" else "vin_ephemeral_state_lost"
+        assert first_stub["error"] == expected
         if name == "j1_research_vin":
             assert result["ok"] and result["job_id"] != job_id
         else:
-            assert not result["ok"] and result["error"]["code"] == "vin_ephemeral_state_lost"
+            assert not result["ok"] and result["error"]["code"] == expected
             clock[0] += 2
-            assert not _j1_native_call(tools, name, **arguments)["ok"]
-            assert _j1_stub(job_id) != first_stub, "identical repeat must demonstrate the extra timestamp write"
+            repeated = _j1_native_call(tools, name, **arguments)
+            assert not repeated["ok"] and repeated["error"]["code"] == expected
+            assert _j1_stub(job_id) == first_stub
+            assert not (root / job_id).exists()
     else:
         assert private_database.read_bytes() != before_private
         with j1_vin_store.connect(job_id) as connection:
@@ -637,10 +642,11 @@ def test_j1_disabled_native_writes_still_clean_expired_private_state(name, j1_na
     clock[0] += j1_vin_store.RETENTION_SECONDS + 2
     monkeypatch.setenv("AUTOSTOP_J1_VIN_RESEARCH_ENABLED", "0")
     result = _j1_native_call(tools, name, **_j1_arguments(name, job_id))
-    expected_error = "vin_research_disabled" if name == "j1_research_vin" else "vin_ephemeral_state_lost"
+    expected_error = "vin_research_disabled" if name == "j1_research_vin" else "vin_job_expired"
     assert not result["ok"] and result["error"]["code"] == expected_error
     assert not (root / job_id).exists()
-    assert _j1_stub(job_id)["status"] == "failed"
+    stub = _j1_stub(job_id)
+    assert (stub["status"], stub["error"]) == ("failed", "vin_job_expired")
     assert isolated_http == []
 
 
