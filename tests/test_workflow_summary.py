@@ -19,6 +19,7 @@ def test_read_only_summary_groups_only_fixed_categories(tmp_path):
                 ("store_quote_conductor", "external_wait", 1),
                 ("private-identifier", "executing", -1),
                 ("private-identifier", "completed", 50),
+                ("store_quote_conductor", "external_wait", 3),
             ],
             start=1,
         ):
@@ -30,6 +31,16 @@ def test_read_only_summary_groups_only_fixed_categories(tmp_path):
         writer.execute(
             "INSERT INTO manager_run_external_steps(run_id,step_id,connector,action,created_at,updated_at)"
             " VALUES(3,'private-value','private-value','private-value','unknown','unknown')"
+        )
+        writer.executemany(
+            "INSERT INTO manager_run_external_steps(run_id,step_id,connector,action,status,created_at,updated_at)"
+            " VALUES(?,?,'private-connector','private-action',?,'unknown','unknown')",
+            [
+                (3, "private-wait", "pending"),
+                (3, "private-finished", "completed"),
+                (5, "private-stale", "pending"),
+                (6, "private-wait", "pending"),
+            ],
         )
         writer.execute(
             "INSERT INTO store_checkpoints(stream,last_attempt_status,updated_at) VALUES('store_digest','pending',?)",
@@ -46,7 +57,10 @@ def test_read_only_summary_groups_only_fixed_categories(tmp_path):
             ("quote", "day_to_week", 1),
             ("store_checkpoint", "under_day", 0),
         }
-        assert sum(row["total"] for row in actual["groups"]) == 5
+        assert sum(row["total"] for row in actual["groups"]) == 6
+        assert sum(row["pending_steps"] for row in actual["groups"]) == 3
+        (quote,) = [row for row in actual["groups"] if row["kind"] == "quote"]
+        assert (quote["total"], quote["pending_steps"]) == (2, 3)
         writer.rollback()
         assert writer.execute("SELECT count(*) FROM manager_runs WHERE status='completed'").fetchone()[0] == 1
 

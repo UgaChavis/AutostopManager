@@ -607,8 +607,8 @@ def workflow_summary_counts(path: Path, *, now: datetime | None = None) -> dict[
                        WHEN workflow_id = ? THEN 'quote'
                        ELSE 'other'
                    END AS kind,
-                   EXISTS(SELECT 1 FROM manager_run_external_steps AS step
-                          WHERE step.run_id = run.id AND step.status = 'pending') AS pending_step
+                   (SELECT count(*) FROM manager_run_external_steps AS step
+                    WHERE step.run_id = run.id AND step.status = 'pending') AS step_count
             FROM manager_runs AS run WHERE status IN ({",".join("?" for _ in active)})
             UNION ALL
             SELECT last_attempt_status, updated_at, 'store_checkpoint', 0
@@ -616,7 +616,7 @@ def workflow_summary_counts(path: Path, *, now: datetime | None = None) -> dict[
         ), ages AS (
             SELECT *, julianday(?) - julianday(updated_at) AS days FROM items
         )
-        SELECT status, kind, pending_step,
+        SELECT status, kind, step_count > 0 AS pending_step, sum(step_count) AS pending_steps,
                CASE WHEN days IS NULL OR days < 0 THEN 'unknown'
                     WHEN days < 1 THEN 'under_day'
                     WHEN days < 7 THEN 'day_to_week'
