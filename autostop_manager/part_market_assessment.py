@@ -211,15 +211,14 @@ def _price_tied_to_article(
 
 
 def _price(value: Any) -> int | None:
-    if isinstance(value, bool):
+    # A floating-point conversion can erase a nonzero fraction in a quoted amount.
+    if isinstance(value, str):
+        text = value.strip()
+        value = _integer_ruble_amount(text) if len(text) <= _MAX_EXCERPT_LENGTH else None
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not 1 <= value <= _MAX_PRICE_RUB:
         return None
-    try:
-        number = float(value)
-    except (TypeError, ValueError, OverflowError):
-        return None
-    if not number.is_integer() or not 1 <= number <= _MAX_PRICE_RUB:
-        return None
-    return int(number)
+    whole = int(value)
+    return whole if whole == value else None
 
 
 def _public_source_url(value: Any) -> tuple[str, str] | None:

@@ -369,3 +369,33 @@ def test_native_allowed_analog_target_is_not_reparsed_as_a_label(native_tool, ta
     for row in rows:
         row["source_excerpt"] = f"Brembo P111 для Ford {target}: новый; цена {row['price_rub']} ₽"
     assert_medium_median(native_assess(native_tool, rows, encoded=encoded, article=target), "analog")
+
+
+@pytest.mark.parametrize(
+    "price",
+    ["6000.0000000000001", "5999.9999999999999", "6_000", "6e3", pytest.param("0" * 5000 + "6000", id="oversize")],
+)
+def test_invalid_price_text_cannot_complete_a_two_source_sample(price):
+    rows = offers()
+    rows[1]["price_rub"] = price
+
+    result = assess(rows)
+
+    assert result["rejected_observations"] == [{"observation_index": 1, "code": "observation_fields_invalid"}]
+    assert segment(result)["median_input_offer_count"] == 2
+    assert segment(result)["median_price_rub"] is None
+
+
+@pytest.mark.parametrize("encoded", [False, True])
+def test_native_price_keeps_exact_integer_and_rejects_rounding(native_tool, encoded):
+    rows = offers()
+    rows[0]["price_rub"] = 5000.0
+    rows[1]["price_rub"] = " 6000.00 "
+    rows[2]["price_rub"] = "7 000,00"
+
+    assert_medium_median(native_assess(native_tool, rows, encoded=encoded))
+
+    rows[1]["price_rub"] = "6000.0000000000001"
+    result = native_assess(native_tool, rows, encoded=encoded)
+    assert result["status"] == "insufficient_independent_offers"
+    assert segment(result)["median_price_rub"] is None
