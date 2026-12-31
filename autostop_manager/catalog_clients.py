@@ -834,28 +834,35 @@ def _clean_exist_text(value: Any) -> str:
     return re.sub(r"\s+", " ", text).strip()
 
 
+_EXIST_DIGITS = r"(?:\d{1,3}(?: \d{3})+|\d+)"
+_EXIST_PRICE = re.compile(
+    rf"(?:от )?([+-]?{_EXIST_DIGITS}(?:[.,]\d+)?)(?: ?(?:₽|р\.?|руб(?:\.|ль|ля|лей)?|RUB))?",
+    re.IGNORECASE,
+)
+_EXIST_INTEGER = re.compile(rf"([+-]?{_EXIST_DIGITS})(?: ?(?:шт|мин)\.?)?", re.IGNORECASE)
+
+
+def _exist_number(value: Any, pattern: re.Pattern[str] = _EXIST_PRICE) -> int | float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+        return None
+    if isinstance(value, str):
+        match = pattern.fullmatch(_clean_exist_text(value))
+        if not match:
+            return None
+        value = match.group(1).replace(" ", "").replace(",", ".")
+    try:
+        decimal = Decimal(str(value))
+        number = float(decimal)
+    except (InvalidOperation, ValueError, OverflowError):
+        return None
+    if not math.isfinite(number):
+        return None
+    return int(decimal) if decimal == decimal.to_integral_value() else number
+
+
 def _exist_int(value: Any) -> int | None:
-    if isinstance(value, bool):
-        return None
-    if isinstance(value, int):
-        return value
-    if isinstance(value, float):
-        return int(value)
-    match = re.search(r"-?\d+", str(value or "").replace("\xa0", " "))
-    return int(match.group(0)) if match else None
-
-
-def _exist_number(value: Any) -> int | float | None:
-    if isinstance(value, bool):
-        return None
-    if isinstance(value, (int, float)):
-        return int(value) if float(value).is_integer() else value
-    raw = str(value or "").replace("\xa0", "").replace(" ", "").replace(",", ".")
-    match = re.search(r"-?\d+(?:\.\d+)?", raw)
-    if not match:
-        return None
-    number = float(match.group(0))
-    return int(number) if number.is_integer() else number
+    number = _exist_number(value, _EXIST_INTEGER)
+    return number if isinstance(number, int) else None
 
 
 def _exist_absolute_url(url: str | None, *, base_url: str | None = None) -> str | None:
@@ -1061,8 +1068,11 @@ def _exist_hidden_fields(html_text: str) -> dict[str, str]:
 
 
 def _exist_total_offers(html_text: str) -> int | None:
-    match = re.search(r"Нашлось\s+предложений\s*:\s*(\d+)", html_text, flags=re.IGNORECASE)
-    return int(match.group(1)) if match else None
+    match = re.search(r"Нашлось\s+предложений\s*:\s*([^<\r\n]+)", html_text, flags=re.IGNORECASE)
+    if not match:
+        return None
+    count = re.match(r"[\d., ]+", _clean_exist_text(match.group(1)))
+    return _exist_int(count.group(0)) if count else None
 
 
 def _exist_warehouse_hint(raw_offer: dict[str, Any]) -> str | None:
@@ -1114,9 +1124,7 @@ def _exist_offer(raw_offer: dict[str, Any], *, offer_type: str) -> dict[str, Any
         "offer_type": offer_type,
         "price_rub": _exist_number(raw_offer.get("price") or raw_offer.get("Price") or raw_offer.get("priceRub")),
         "price_label": _clean_exist_text(price_label) or None,
-        "lead_time_minutes": _exist_int(
-            raw_offer.get("minutes") or raw_offer.get("Minutes") or raw_offer.get("deliveryMinutes")
-        ),
+        "lead_time_minutes": _exist_int(_first_value(raw_offer, ("minutes", "Minutes", "deliveryMinutes"))),
         "lead_time_label": lead_time_label,
         "lead_time_date": _exist_first_html_title(statistic_html),
         "availability_label": availability_label,
@@ -1172,7 +1180,7 @@ def _exist_item(raw_item: dict[str, Any], *, max_offers: int = 10, base_url: str
         or raw_item.get("Block")
         or raw_item.get("blockName"),
         "block_type_id": _exist_int(raw_item.get("BlockTypeId") or raw_item.get("blockTypeId")),
-        "price_count": _exist_int(raw_item.get("PriceCount") or raw_item.get("priceCount")),
+        "price_count": _exist_int(_first_value(raw_item, ("PriceCount", "priceCount"))),
         "min_price_rub": _exist_number(
             raw_item.get("MinPrice") or raw_item.get("MinPriceString") or raw_item.get("minPriceString")
         ),

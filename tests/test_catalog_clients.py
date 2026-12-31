@@ -1280,6 +1280,50 @@ def test_parse_exist_price_page_normalizes_items_and_strips_basket_html():
     assert "Basket.aspx" not in serialized
 
 
+@pytest.mark.parametrize("separator", [" ", "\xa0", "\u202f", "\u2009", "\u2007", "&nbsp;", "&#8239;"])
+def test_exist_grouped_price_and_minutes_keep_all_digits(separator):
+    price = f"5{separator}000,50 ₽"
+    count = f"1{separator}234"
+    item = {
+        "MinPriceString": f"от {price}",
+        "PriceCount": count,
+        "AggregatedParts": [{"price": price, "minutes": f"6{separator}390"}],
+    }
+    page = f"Нашлось предложений: {count} за 1.0<script>var _data = {json.dumps([item])};</script>"
+
+    parsed = parse_exist_price_page(page)
+    row = parsed["items"][0]
+    assert row["min_price_rub"] == row["offers"][0]["price_rub"] == 5000.5
+    assert row["offers"][0]["lead_time_minutes"] == 6390
+    assert row["price_count"] == parsed["total_offers"] == 1234
+
+
+@pytest.mark.parametrize(
+    "value",
+    [True, {"x": 5}, "5 000 или 200", "5 000,50,00", 10**350, "9" * 5000, float("inf")],
+    ids=["flag", "object", "ambiguous", "malformed", "integer", "digits", "infinite"],
+)
+def test_exist_unusable_numbers_do_not_spoil_other_offers(value):
+    offers = [{"price": value, "minutes": value}, {"price": 45.25, "minutes": 120}]
+    page = "var _data = " + json.dumps([{"DirectOffers": offers}])
+    parsed = parse_exist_price_page(page)
+    first, second = parsed["items"][0]["offers"]
+    assert first["price_rub"] is first["lead_time_minutes"] is None
+    assert second["price_rub"] == 45.25
+    assert second["lead_time_minutes"] == 120
+    json.dumps(parsed, allow_nan=False)
+
+
+def test_exist_preserves_zero_minutes_and_rejects_partial_values():
+    item = {"PriceCount": 0, "DirectOffers": [{"minutes": 0}, {"minutes": 1.5}, {"minutes": "12 30"}]}
+    page = "Нашлось предложений: 12 345,67<script>var _data = " + json.dumps([item])
+    parsed = parse_exist_price_page(page)
+    row = parsed["items"][0]
+    assert parsed["total_offers"] is None
+    assert row["price_count"] == 0
+    assert [offer["lead_time_minutes"] for offer in row["offers"]] == [0, None, None]
+
+
 def test_exist_lookup_returns_disambiguation_when_brand_missing(monkeypatch):
     calls: list[str] = []
 
