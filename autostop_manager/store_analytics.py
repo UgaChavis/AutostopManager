@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import date, datetime, time, timedelta
+from datetime import UTC, date, datetime, time, timedelta
 import json
 import math
 from time import monotonic
@@ -17,7 +17,8 @@ STORE_ANALYTICS_FORMAT = "store_analytics_report_v1"
 STORE_ANALYTICS_TIMEZONE = ZoneInfo("Asia/Krasnoyarsk")
 STORE_ANALYTICS_PATH = "/analytics/report"
 STORE_ANALYTICS_MAX_RESPONSE_BYTES = 256 * 1024
-STORE_ANALYTICS_PERIODS = frozenset({"auto", "today", "yesterday", "last_7_days", "last_30_days", "custom"})
+_FIXED_PERIOD_DAYS = {"yesterday": 1, "last_7_days": 7, "last_30_days": 30}
+STORE_ANALYTICS_PERIODS = frozenset({"auto", "today", "custom", *_FIXED_PERIOD_DAYS})
 _SUMMARY_FIELDS = (
     "visitors",
     "sessions",
@@ -137,8 +138,8 @@ def get_store_analytics_report(
         return _error("store_analytics_response_too_large")
     try:
         payload = json.loads(raw.decode("utf-8"))
-        report = _allowlisted_report(payload)
-    except (UnicodeDecodeError, json.JSONDecodeError, ValueError, TypeError):
+        report = _allowlisted_report(payload, request_body)
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError, TypeError, OverflowError):
         return _error("store_analytics_response_invalid")
     return report
 
@@ -176,7 +177,12 @@ def _build_request(
         if start_date > end_date or (end_date - start_date).days >= 62:
             raise ValueError("store_analytics_custom_range_invalid")
         start_at = datetime.combine(start_date, time.min, tzinfo=STORE_ANALYTICS_TIMEZONE)
-        end_at = datetime.combine(end_date + timedelta(days=1), time.min, tzinfo=STORE_ANALYTICS_TIMEZONE)
+        try:
+            end_at = datetime.combine(end_date + timedelta(days=1), time.min, tzinfo=STORE_ANALYTICS_TIMEZONE)
+            # Store queries the preceding interval too, with both bounds converted to UTC.
+            (start_at - (end_at - start_at)).astimezone(UTC)
+        except OverflowError as exc:
+            raise ValueError("store_analytics_custom_range_invalid") from exc
         result.update({"startAt": start_at.isoformat(), "endAt": end_at.isoformat()})
     elif date_from is not None or date_to is not None:
         raise ValueError("store_analytics_dates_only_for_custom")
@@ -194,7 +200,7 @@ def _period_from_query(query: str) -> str:
     return "today"
 
 
-def _allowlisted_report(payload: Any) -> dict[str, Any]:
+def _allowlisted_report(payload: Any, request: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(payload, dict) or payload.get("schema") != STORE_ANALYTICS_FORMAT:
         raise ValueError("unexpected analytics schema")
     if _contains_forbidden_key(payload):
@@ -212,13 +218,15 @@ def _allowlisted_report(payload: Any) -> dict[str, Any]:
     funnel = _number_map(payload.get("funnel"), _FUNNEL_FIELDS)
     period = _period(payload.get("period"))
     previous_period = _period(payload.get("previousPeriod"))
-    _validate_equal_periods(period, previous_period)
+    if payload.get("periodPreset") != request["period"]:
+        raise ValueError("unexpected analytics preset")
+    _validate_periods(period, previous_period, request)
     return {
         "ok": bool(payload.get("ok")),
         "format": STORE_ANALYTICS_FORMAT,
         "status": "completed" if payload.get("ok") else "failed",
         "timezone": "Asia/Krasnoyarsk",
-        "periodPreset": _safe_text(payload.get("periodPreset"), 32),
+        "periodPreset": request["period"],
         "period": period,
         "previousPeriod": previous_period,
         "summary": summary,
@@ -262,9 +270,10 @@ def _period(value: Any) -> dict[str, str] | None:
     return {"start": start, "end": end}
 
 
-def _validate_equal_periods(
+def _validate_periods(
     period: dict[str, str] | None,
     previous_period: dict[str, str] | None,
+    request: dict[str, Any],
 ) -> None:
     if period is None or previous_period is None:
         raise ValueError("analytics comparison period is missing")
@@ -280,8 +289,22 @@ def _validate_equal_periods(
         raise ValueError("analytics period timezone is missing")
     current_duration = current_end - current_start
     previous_duration = previous_end - previous_start
-    if current_duration <= timedelta(0) or current_duration != previous_duration:
-        raise ValueError("analytics comparison periods are not equal")
+    if previous_end != current_start or current_duration <= timedelta(0) or current_duration != previous_duration:
+        raise ValueError("analytics comparison periods must be consecutive and equal")
+
+    preset = request["period"]
+    if preset == "custom":
+        expected = datetime.fromisoformat(request["startAt"]), datetime.fromisoformat(request["endAt"])
+        if (current_start, current_end) != expected:
+            raise ValueError("unexpected custom analytics dates")
+        return
+    if preset in ("today", "yesterday") and current_start.astimezone(STORE_ANALYTICS_TIMEZONE).time() != time.min:
+        raise ValueError("analytics day must start at local midnight")
+    if preset == "today":
+        if current_duration > timedelta(days=1):
+            raise ValueError("analytics interval exceeds one day")
+    elif current_duration != timedelta(days=_FIXED_PERIOD_DAYS[preset]):
+        raise ValueError("unexpected analytics duration")
 
 
 def _number_map(value: Any, fields: tuple[str, ...]) -> dict[str, int | float]:

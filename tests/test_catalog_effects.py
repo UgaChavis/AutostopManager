@@ -80,9 +80,10 @@ def _analytics_payload():
     return {
         "ok": True,
         "schema": store_analytics.STORE_ANALYTICS_FORMAT,
+        "periodPreset": "today",
         "timezone": "Asia/Krasnoyarsk",
         "period": {"start": "2026-10-11T00:00:00+07:00", "end": "2026-10-11T23:59:59+07:00"},
-        "previousPeriod": {"start": "2026-10-10T00:00:00+07:00", "end": "2026-10-10T23:59:59+07:00"},
+        "previousPeriod": {"start": "2026-10-10T00:00:01+07:00", "end": "2026-10-11T00:00:00+07:00"},
         "summary": dict.fromkeys(store_analytics._SUMMARY_FIELDS, 0),
         "funnel": dict.fromkeys(store_analytics._FUNNEL_FIELDS, 0),
         "topPages": [],

@@ -87,7 +87,11 @@ def test_report_posts_bounded_custom_period_and_returns_only_aggregates(monkeypa
                 "timeout": timeout,
             }
         )
-        return _Response(_payload())
+        payload = _payload()
+        payload["periodPreset"] = "custom"
+        payload["period"] = {"start": "2026-06-30T17:00:00Z", "end": "2026-07-07T17:00:00Z"}
+        payload["previousPeriod"] = {"start": "2026-06-23T17:00:00Z", "end": "2026-07-01T00:00:00+07:00"}
+        return _Response(payload)
 
     monkeypatch.setattr(store_analytics, "urlopen", fake_urlopen)
     result = get_store_analytics_report(
@@ -139,7 +143,12 @@ def test_natural_queries_select_period_and_return_structured_metrics(monkeypatch
 
     def fake_urlopen(request, timeout, *, maximum):
         captured["body"] = json.loads(request.data.decode("utf-8"))
-        return _Response(_payload())
+        payload = _payload()
+        if expected_period == "last_7_days":
+            payload["periodPreset"] = expected_period
+            payload["period"] = {"start": "2026-07-09T23:00:00+07:00", "end": "2026-07-16T23:00:00+07:00"}
+            payload["previousPeriod"] = {"start": "2026-07-02T23:00:00+07:00", "end": "2026-07-09T23:00:00+07:00"}
+        return _Response(payload)
 
     monkeypatch.setattr(store_analytics, "urlopen", fake_urlopen)
     result = get_store_analytics_report(
@@ -193,6 +202,52 @@ def test_report_rejects_raw_container_wrong_timezone_and_unequal_comparison(
 
     assert result["ok"] is False
     assert result["error"]["code"] == "store_analytics_response_invalid"
+
+
+@pytest.mark.parametrize("problem", ["preset", "dates", "overlap", "gap", "duration", "too_long", "day_start"])
+def test_report_rejects_inconsistent_requested_or_comparison_period(monkeypatch, problem):
+    payload = _payload()
+    args = {}
+    if problem == "preset":
+        args["period"] = "yesterday"
+    elif problem == "dates":
+        args.update(period="custom", date_from="2027-01-01", date_to="2027-01-01")
+        payload["periodPreset"] = "custom"
+        payload["period"] = {"start": "2026-12-31T00:00:00+07:00", "end": "2027-01-01T00:00:00+07:00"}
+        payload["previousPeriod"] = {"start": "2026-12-30T00:00:00+07:00", "end": "2026-12-31T00:00:00+07:00"}
+    elif problem == "overlap":
+        payload["previousPeriod"] = payload["period"]
+    elif problem == "gap":
+        payload["previousPeriod"] = {"start": "2026-07-14T01:00:00+07:00", "end": "2026-07-15T00:00:00+07:00"}
+    elif problem == "duration":
+        args["period"] = payload["periodPreset"] = "last_7_days"
+    elif problem == "too_long":
+        payload["period"]["end"] = "2026-07-17T01:00:00+07:00"
+        payload["previousPeriod"]["start"] = "2026-07-14T23:00:00+07:00"
+    else:
+        payload["period"] = {"start": "2026-07-16T01:00:00+07:00", "end": "2026-07-17T00:00:00+07:00"}
+        payload["previousPeriod"] = {"start": "2026-07-15T02:00:00+07:00", "end": "2026-07-16T01:00:00+07:00"}
+    monkeypatch.setattr(store_analytics, "urlopen", lambda *_args, **_kwargs: _Response(payload))
+    result = get_store_analytics_report(
+        api_url="http://autostop-app:8000/internal/agent/v1", read_token="secret", **args
+    )
+    assert result["ok"] is False
+    assert result["error"]["code"] == "store_analytics_response_invalid"
+    assert "summary" not in result
+
+
+@pytest.mark.parametrize("day", ["0001-01-01", "0001-01-02", "9999-12-31"])
+def test_unrepresentable_custom_or_comparison_period_is_blocked_before_http(monkeypatch, day):
+    monkeypatch.setattr(store_analytics, "urlopen", lambda *a, **kw: pytest.fail("unexpected HTTP call"))
+    result = get_store_analytics_report(
+        api_url="http://autostop-app:8000/internal/agent/v1",
+        read_token="secret",
+        period="custom",
+        date_from=day,
+        date_to=day,
+    )
+    assert result["status"] == "blocked"
+    assert result["error"]["code"] == "store_analytics_custom_range_invalid"
 
 
 def test_report_rejects_unapproved_url_and_never_follows_authorization_redirect():
