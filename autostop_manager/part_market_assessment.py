@@ -98,10 +98,16 @@ _SEGMENT_ORDER = tuple(
 
 
 def _compact(value: Any, *, limit: int) -> str:
-    return " ".join(str(value or "").split())[:limit]
+    # A shortened prefix or a stringified collection is not evidence.
+    if not isinstance(value, str):
+        return ""
+    text = " ".join(value.split())
+    return text if len(text) <= limit else ""
 
 
 def _normalize_article(value: Any) -> str:
+    if type(value) is int and 0 < value < 10**48:
+        value = str(value)
     text = _compact(value, limit=80).upper()
     normalized = "".join(character for character in text if character.isalnum())
     return normalized if 3 <= len(normalized) <= 48 else ""
@@ -222,7 +228,9 @@ def _price(value: Any) -> int | None:
 
 
 def _public_source_url(value: Any) -> tuple[str, str] | None:
-    raw = _compact(value, limit=2048)
+    raw = value.strip() if isinstance(value, str) else ""
+    if not raw or len(raw) > 2048 or re.search(r"[\s\x00-\x1f\x7f\\]", raw):
+        return None
     try:
         parsed = urlsplit(raw)
         host = (parsed.hostname or "").casefold().rstrip(".")
@@ -239,6 +247,8 @@ def _public_source_url(value: Any) -> tuple[str, str] | None:
     if (
         parsed.scheme != "https"
         or not host
+        or port == 0
+        or parsed.netloc.endswith(":")
         or parsed.username is not None
         or parsed.password is not None
         or host in {"localhost", "localhost.localdomain"}
@@ -377,10 +387,7 @@ def _condition_supported(
 
 
 def _region_scope(value: Any, target_region: str) -> str:
-    if not isinstance(value, str):
-        return ""
-    # Keep one extra character so an overlong field cannot become a valid prefix.
-    region = _compact(value, limit=_MAX_REGION_LENGTH + 1).casefold()
+    region = _compact(value, limit=_MAX_REGION_LENGTH).casefold()
     if not region or len(region) > _MAX_REGION_LENGTH or _REGION_EXCLUSION.search(region):
         return ""
 
@@ -425,10 +432,7 @@ def _validated_observation(
     article = _normalize_article(row.get("article"))
     brand = _normalize_brand(row.get("brand"))
     source = _compact(row.get("source"), limit=120)
-    excerpt = _compact(row.get("source_excerpt"), limit=_MAX_EXCERPT_LENGTH + 1)
-    # Truncation could conceal a second price or a conflicting condition.
-    if len(excerpt) > _MAX_EXCERPT_LENGTH:
-        return None, _reject(index, "observation_fields_invalid")
+    excerpt = _compact(row.get("source_excerpt"), limit=_MAX_EXCERPT_LENGTH)
     excerpt = _VIN_LIKE.sub("[redacted]", excerpt)
     url = _public_source_url(row.get("url"))
     observed = _observed_freshness(row.get("observed_at"), today=today)
@@ -571,11 +575,11 @@ def assess_part_market(
 
     target_article = _normalize_article(article)
     target_brand = _normalize_brand(brand) if brand else ""
-    safe_target_region = _compact(target_region, limit=100)
+    safe_target_region = _compact(target_region, limit=_MAX_REGION_LENGTH)
     if (
         not target_article
         or safe_target_region.casefold() != "красноярск"
-        or (brand is not None and _compact(brand, limit=80) and not target_brand)
+        or (brand is not None and (not isinstance(brand, str) or (brand.strip() and not target_brand)))
     ):
         return {"ok": False, "schema": "PartMarketAssessmentV1", "error_code": "market_target_invalid"}
     if not isinstance(observations, list) or len(observations) > _MAX_OBSERVATIONS:

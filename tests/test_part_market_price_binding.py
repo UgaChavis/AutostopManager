@@ -399,3 +399,53 @@ def test_native_price_keeps_exact_integer_and_rejects_rounding(native_tool, enco
     result = native_assess(native_tool, rows, encoded=encoded)
     assert result["status"] == "insufficient_independent_offers"
     assert segment(result)["median_price_rub"] is None
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("source", True),
+        ("source", {"shop": "A"}),
+        ("source", "a" * 121),
+        ("source_excerpt", ["Ford 1712024: новый, цена 5000 ₽"]),
+        ("article", ["1712024"]),
+        ("brand", ["Ford"]),
+        ("article", "1712024".ljust(80, "-") + "B"),
+        ("brand", "Ford".ljust(80, "-") + "X"),
+        pytest.param("url", "https://a.example/".ljust(2048, "x") + "1", id="overlong-link"),
+        ("url", "https://a.example/first\nsecond"),
+        ("url", "https://a.example/part id"),
+        ("url", "https://a.example:0/part"),
+        ("url", "https://a.example:/part"),
+    ],
+)
+def test_evidence_must_be_a_complete_scalar_field(field, value):
+    rows = offers()
+    rows[0][field] = value
+    result = assess(rows)
+
+    assert result["rejected_observations"] == [{"observation_index": 0, "code": "observation_fields_invalid"}]
+    assert result["accepted_offer_count"] == 2
+    assert segment(result)["median_price_rub"] is None
+
+
+@pytest.mark.parametrize("encoded", [False, True])
+def test_native_evidence_preserves_whole_fields_and_does_not_flatten_a_list(native_tool, encoded):
+    rows = offers()
+    url = "https://a.example/part%20id/".ljust(2048, "x")
+    rows[0].update(source="A" * 120, article=1712024, url=url)
+    valid = native_assess(native_tool, rows, encoded=encoded)
+    assert_medium_median(valid)
+    assert segment(valid)["offers"][0]["url"] == url
+
+    rows[0]["source_excerpt"] = [rows[0]["source_excerpt"]]
+    result = native_assess(native_tool, rows, encoded=encoded)
+    assert result["status"] == "insufficient_independent_offers"
+
+
+@pytest.mark.parametrize("field", ["article", "brand"])
+def test_overlong_target_cannot_fall_back_to_its_prefix_or_an_unspecified_brand(field):
+    target = {"article": "1712024", "brand": "Ford"}
+    target[field] = target[field].ljust(80, "-") + "X"
+    result = market.assess_part_market(**target, observations=offers())
+    assert result["error_code"] == "market_target_invalid"
