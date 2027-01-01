@@ -1619,6 +1619,43 @@ def test_history_respects_enabled_windows_and_off_messages(tmp_path):
     monitor.inbox.close()
 
 
+@pytest.mark.parametrize("case", ["outgoing", "outside_duty", "nonprivate", "incoming"])
+def test_unrelated_history_row_cannot_clear_a_gap_or_change_another_chat(tmp_path, case):
+    _, monitor = _runtime(tmp_path)
+    monitor.self_peer_id = 900
+    inbox = monitor.inbox
+    now = datetime.now(UTC)
+    expected = _message(100, at=now)
+    other = _message(
+        100,
+        peer=42 if case == "nonprivate" else 43,
+        out=case in {"outgoing", "nonprivate"},
+        at=now - timedelta(hours=2) if case == "outside_duty" else now,
+    )
+    if case == "nonprivate":
+        other.is_private = False
+
+    class MixedHistory(Client):
+        async def iter_messages(self, entity, **kwargs):
+            yield other
+
+    try:
+        inbox.advance_checkpoint(42, 99)
+        inbox.mark_gap(peer_id=42, message_id=100, received_at=now.isoformat(), reason_code="capacity")
+        gap = inbox.gaps()
+        with pytest.raises(bridge.BridgeError, match="history_peer_invalid"):
+            asyncio.run(bridge._reconcile_incoming_history(MixedHistory([expected]), monitor))
+        assert inbox.checkpoint(42) == 99 and inbox.gaps() == gap
+        assert not inbox.outgoing_context(43) and not inbox.outgoing_context(42)
+        assert not monitor.events()
+
+        asyncio.run(bridge._reconcile_incoming_history(Client([expected]), monitor))
+        assert inbox.checkpoint(42) == 100 and not inbox.gaps()
+        assert [monitor.resolve(row["event_id"]).message_id for row in monitor.events()] == [100]
+    finally:
+        inbox.close()
+
+
 @pytest.mark.parametrize("tip_deleted", [False, True])
 @pytest.mark.parametrize("jumps_past_tip", [False, True])
 def test_short_private_history_cannot_certify_observed_dialog_tip(tmp_path, tip_deleted, jumps_past_tip):

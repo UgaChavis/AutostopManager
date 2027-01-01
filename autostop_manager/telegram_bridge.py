@@ -7799,6 +7799,10 @@ async def _reconcile_peer_history(
         if consumed >= budget:
             complete = False
             break
+        # Outgoing and off-duty rows also advance this dialog's checkpoint.
+        chat_id = getattr(message, "chat_id", None)
+        if getattr(message, "is_private", False) is not True or type(chat_id) is not int or chat_id != peer_id:
+            raise BridgeError("history_peer_invalid")
         consumed += 1
         if bool(getattr(message, "out", False)):
             if native_origins is None:
@@ -7807,8 +7811,6 @@ async def _reconcile_peer_history(
                 )
             monitor.observe_self_message(message, native_origins=native_origins)
         elif monitor.inbox.recovery_allowed(stamp.isoformat(), timestamp_precision="second"):
-            if not bool(getattr(message, "is_private", False)) or int(getattr(message, "chat_id", 0) or 0) != peer_id:
-                raise BridgeError("history_peer_invalid")
             try:
                 if not _service_event_without_request(message):
                     monitor.remember_context(message)
