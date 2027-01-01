@@ -384,3 +384,74 @@ def test_invalid_source_cannot_resurface_on_a_second_adaptation(origin):
 def test_missing_source_can_use_a_textual_alias(origin):
     row = quote(origin, 1000, source_name="Station")
     assert pricing._normalize_quote(row)["source"] == "Station"
+
+
+@pytest.mark.parametrize("route", ROUTES)
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize(
+    "metadata, expected",
+    [
+        ({"confidence": "low"}, "low"),
+        ({"confidence": "  LOW  "}, "low"),
+        ({"confidence": "medium"}, "medium"),
+        ({"confidence": "unexpected"}, "medium"),
+        ({"confidence": None}, "medium"),
+        ({}, "medium"),
+        ({"confidence": " HIGH "}, "high"),
+    ],
+)
+def test_quote_replay_keeps_weaker_confidence_without_extra_weight(route, reverse, metadata, expected):
+    original = quote("Garage A", 1000, locator="https://a.example/work")
+    duplicate = {**original, "source": "GARAGE A", "price_rub": "1 000 ₽"}
+    del duplicate["confidence"]
+    duplicate.update(metadata)
+    copies = [original, duplicate]
+    if reverse:
+        copies.reverse()
+    copies.append(deepcopy(original))
+    rows = copies + [quote(name, value) for name, value in zip("BCDE", [1100, 1200, 1300, 1400], strict=True)]
+    before = deepcopy(rows)
+    result = estimate(quotes=rows, route=route)
+    operation = result["operation_estimates"][0]
+    sample = operation["sample"]
+    assert rows == before
+    assert sample["valid_count"] == sample["source_count"] == 5
+    assert result["market_average_rub"] == 1200
+    assert result["autostop_price_rub"] == 1700
+    assert [q["confidence"] for q in sample["valid_quotes"] if q["price_rub"] == 1000] == [expected]
+    assert operation["confidence"] == ("medium" if expected == "low" else "high")
+
+
+@pytest.mark.parametrize("route", ROUTES)
+@pytest.mark.parametrize("reverse", [False, True])
+def test_quote_confidence_stays_with_its_observation(route, reverse):
+    a = quote("a", 1000, locator="https://a.example/Work")
+    rows = [
+        a,
+        {**a, "confidence": "low"},
+        {**a, "locator": "https://a.example/work"},
+        {**a, "price_rub": 1100},
+        quote("b", 1200),
+        quote("c", 1300),
+    ]
+    if reverse:
+        rows.reverse()
+    operation = estimate(quotes=rows, route=route)["operation_estimates"][0]
+    sample = operation["sample"]
+    assert (sample["valid_count"], sample["source_count"], operation["confidence"]) == (5, 3, "medium")
+    observations = [(q["price_rub"], q["confidence"]) for q in sample["valid_quotes"] if q["source"] == "a"]
+    assert sorted(observations) == [(1000, "high"), (1000, "low"), (1100, "high")]
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_quote_replay_merges_confidence_without_weakening_parts_veto(reverse):
+    a = quote("a", 1000)
+    rows = [a, {**a, "confidence": "low"}, {**a, "includes_parts": True}]
+    if reverse:
+        rows.reverse()
+    before = deepcopy(rows)
+    [actual] = research._dedupe_quote_rows(rows)
+    assert rows == before
+    assert actual["confidence"] == "low"
+    assert actual["includes_parts"] is True
+    assert actual["labor_only"] is False

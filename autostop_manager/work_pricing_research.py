@@ -1035,6 +1035,13 @@ def _dedupe_rows(rows: list[dict[str, Any]], fields: tuple[str, ...]) -> list[di
     return result
 
 
+def _weaker_quote_confidence(first: Any, second: Any) -> str:
+    levels = {_clean_text(value).casefold() for value in (first, second)}
+    if "low" in levels:
+        return "low"
+    return "high" if levels == {"high"} else "medium"
+
+
 def _dedupe_quote_rows(
     rows: list[dict[str, Any]], *, identities: list[dict[str, Any]] | None = None
 ) -> list[dict[str, Any]]:
@@ -1042,6 +1049,9 @@ def _dedupe_quote_rows(
     by_key: dict[tuple[str, ...], dict[str, Any]] = {}
     for row, identity in zip(rows, identities if identities is not None else rows, strict=True):
         row = dict(row)
+        if "confidence" in identity:
+            # Pricing supplies normalized levels, including its default for missing metadata.
+            row["confidence"] = identity["confidence"]
         for field in ("includes_parts", "labor_only"):
             if field in row:
                 row[field] = _parse_bool(row[field])
@@ -1055,6 +1065,8 @@ def _dedupe_quote_rows(
             existing = dict(row)
             by_key[key] = existing
             continue
+        if "confidence" in existing or "confidence" in row:
+            existing["confidence"] = _weaker_quote_confidence(existing.get("confidence"), row.get("confidence"))
         if existing.get("includes_parts") is True or row.get("includes_parts") is True:
             existing["includes_parts"] = True
             existing["labor_only"] = False
