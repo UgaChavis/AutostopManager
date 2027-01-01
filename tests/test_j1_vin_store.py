@@ -313,6 +313,52 @@ def test_queue_fallback_bounds_damaged_metadata_cleanup_with_timestamp_roundoff(
     assert_disk_deidentified(disk)
 
 
+@pytest.mark.parametrize("problem", ["unavailable", "invalid", "binary", "future"])
+def test_damaged_job_without_a_usable_queue_date_expires_from_last_directory_change(
+    private_stores, monkeypatch, problem
+) -> None:
+    root, disk = private_stores
+    job = start()
+    finish(job)
+    fresh = start("another-synthetic-key", OTHER)
+    path = root / job
+    (path / "research.sqlite3").unlink()
+    (path / "remaining.pdf").write_bytes(VIN.encode())
+    boundary = path.stat().st_mtime + store.RETENTION_SECONDS
+    # The neighbouring directory timestamp may predate its precise private start.
+    with store.connect(fresh, transaction=True) as db:
+        current = store.metadata(db)
+        current.update(created_at=boundary - 60, expires_at=boundary - 60 + store.RETENTION_SECONDS)
+        store.write_metadata(db, current)
+    os.utime(root / fresh, (0, 0))
+    with general._db() as db:
+        db.execute(
+            "UPDATE jobs SET created_at=? WHERE id=?",
+            (datetime.fromtimestamp(boundary - 60, UTC).isoformat(timespec="seconds"), fresh),
+        )
+        if problem != "unavailable":
+            wrong = {"invalid": "bad date", "binary": b"broken", "future": "9999-01-01T00:00:00+00:00"}
+            db.execute("UPDATE jobs SET created_at=? WHERE id=?", (wrong[problem], job))
+        db.commit()
+
+    def locked(*_args, **_kwargs) -> None:
+        raise sqlite3.OperationalError("temporary lock")
+
+    with monkeypatch.context() as clock:
+        if problem == "unavailable":
+            clock.setattr(general, "_db", locked)
+        clock.setattr(store.time, "time", lambda: boundary - 0.000001)
+        store.prune()
+        assert (path / "remaining.pdf").exists()
+        clock.setattr(store.time, "time", lambda: boundary)
+        store.prune()
+        assert not path.exists()
+        assert (root / fresh / "research.sqlite3").is_file()
+    if problem != "unavailable":
+        assert next(row for row in queue_rows() if row["id"] == job)["error"] == "vin_ephemeral_state_lost"
+    assert_disk_deidentified(disk)
+
+
 def test_default_cache_capacity_reclaims_sqlite_freelist_without_losing_vin_routing(private_stores) -> None:
     _root, disk = private_stores
     job_id = start()

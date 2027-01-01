@@ -337,18 +337,26 @@ def fail_worker(job_id: str, reason: str) -> None:
         set_stub(job_id, "failed", reason)
 
 
-def _fallback_expiry(path: Path) -> float:
-    """A damaged job may use its de-identified queue creation time for cleanup."""
-    if general._db_path().is_file():
-        with general._db(readonly=True) as conn:
-            row = conn.execute("SELECT created_at FROM jobs WHERE id=? AND profile=?", (path.name, PROFILE)).fetchone()
-        if row:
-            # Queue timestamps are rounded down to seconds. This upper bound
-            # must cover the precise private creation time; prune still takes
-            # min(valid metadata expiry, this bound), preserving the real TTL.
-            return datetime.fromisoformat(row[0]).timestamp() + RETENTION_SECONDS + 1
-    # A fresh directory without a committed stub can be initialization in progress.
-    return path.stat().st_mtime + RETENTION_SECONDS
+def _fallback_expiry(path: Path, private_start: object = None) -> float:
+    """Bound retention even if private state and the queue date are both damaged."""
+    with suppress(OSError, sqlite3.Error, ValueError, OverflowError):
+        if general._db_path().is_file():
+            with general._db(readonly=True) as conn:
+                row = conn.execute(
+                    "SELECT created_at FROM jobs WHERE id=? AND profile=?", (path.name, PROFILE)
+                ).fetchone()
+            if row and isinstance(row[0], str):
+                created = datetime.fromisoformat(row[0])
+                if created.tzinfo is not None and (start := created.timestamp()) <= time.time():
+                    # Cover the queue's rounding down to seconds. A valid private
+                    # deadline still wins at its precise instant in prune().
+                    return start + RETENTION_SECONDS + 1
+    # No usable queue clock. Leave a full interval after the last directory
+    # change, and never cut short a known private lifetime on a coarse filesystem.
+    changed = path.stat().st_mtime
+    if isinstance(private_start, (int, float)) and changed < private_start <= time.time():
+        changed = private_start
+    return changed + RETENTION_SECONDS
 
 
 def _retire(root: Path, job_id: str, reason: str) -> None:
@@ -375,9 +383,10 @@ def prune() -> None:
             try:
                 conn = _database(path)
                 try:
-                    expiry = metadata(conn)["expires_at"]
+                    current = metadata(conn)
+                    expiry = current["expires_at"]
                     if time.time() < expiry:
-                        expiry = min(expiry, _fallback_expiry(path))
+                        expiry = min(expiry, _fallback_expiry(path, current.get("created_at")))
                 finally:
                     conn.close()
                 reason = "vin_job_expired"
