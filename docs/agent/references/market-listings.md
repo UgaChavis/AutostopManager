@@ -45,6 +45,8 @@ Webbee: create → start → ограниченное чтение статус�
 
 Если результат в этих пределах не готов, дай полезный предварительный ответ, используй доступную альтернативу либо согласованную передачу человеку по клиентскому скиллу. После завершения хода не создавай цели, таймеры или polling; задержка не разрешает новый start. Лимит обычного ожидания не отменяет сверку неизвестного исхода исходного действия по его объекту, эффекту и ключу; до разрешения unknown guard новые отправки запрещены. `elementCountLimit`/`pageCountLimit` ограничивают запуск, а не длительность vendor job; фактическая pagination робота проверяется live sample. Новый robot alias/export требует fixture update и свежего sample.
 
+У Дрома числовая цена в рублях извлекается только из однозначной записи одной суммы. Сохраняются копейки и пометки «от», «до», «за штуку». Для диапазона, другой валюты, платежа за период или нескольких сумм ориентируйся на очищенный текст и ссылку. Не принимай количество за цену.
+
 ### Native dispatch Drom
 
 `drom_start_parts_search` и `drom_get_parts_search` выполняют весь исходный callback вне native MCP loop, включая validation, disabled guard и dry-run. Для каждого свой process-global pool: один worker и один ожидающий вызов; soft caller wait вместе с очередью — 90 секунд START и 50 секунд GET. Capacity не делится между ними, J1, публичными reads/web или automation. Это не общий порядок vendor jobs, приоритет через locks или гарантия provider-wide deadline. Существующие 20 секунд на HTTP request и 8 МБ response cap не меняются и не образуют hard 80/40-second budgets. Cold `load_runtime_env` вызывается enabled guard до dry-run и может читать файл/пополнять process env; чистого inline dry-run fast path нет. Disabled dry-run по-прежнему возвращает disabled.

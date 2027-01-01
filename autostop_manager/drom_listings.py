@@ -41,9 +41,14 @@ MAX_LISTINGS = 1_000
 _REGION_RE = re.compile(r"[a-z0-9-]{1,64}\Z")
 _ROBOT_ALIAS_RE = re.compile(r"[A-Za-z0-9._-]{1,128}\Z")
 _UID_RE = re.compile(r"[A-Za-z0-9._-]{1,128}\Z")
-_NUMERIC_RE = re.compile(r"\d[\d\s\u00a0\u202f]*(?:[,.]\d{1,2})?")
-_PRICE_RANGE_RE = re.compile(rf"{_NUMERIC_RE.pattern}\s*(?:[-–—]|\bдо\b|\bto\b)\s*{_NUMERIC_RE.pattern}", re.I)
-_NEGATIVE_PRICE_RE = re.compile(r"^(?:(?:цена|price)\s*:\s*)?(?:(?:от|до|from|up\s+to)\s+)?[-−](?=\d)", re.I)
+_SINGLE_PRICE_RE = re.compile(
+    r"(?:(?:цена|price) *(?:[:–—-] *)?)?"
+    r"(?:(?:от|до|from|up to) +)?\+? *"
+    r"(?P<amount>(?:[0-9]{1,12}|[0-9]{1,3}(?: [0-9]{3}){1,3})(?:[,.][0-9]{1,2})?)"
+    r" *(?:₽|р\.?|руб\.?|рубль|рубля|рублей|rub)?"
+    r"(?: *(?:за |/ *)(?:шт\.?|штуку)| per item)?",
+    re.IGNORECASE,
+)
 _URL_RE = re.compile(r"(?i)(?:\b[a-z][a-z0-9+.-]*://|\bwww\.)")
 
 
@@ -460,19 +465,14 @@ def _parse_price(value: Any) -> tuple[int | float | None, str | None, str | None
         qualifier = "from"
     elif re.search(r"\bдо\b|\bup to\b", folded):
         qualifier = "up_to"
-    elif "за шт" in folded or "за штуку" in folded or "per item" in folded:
+    elif re.search(r"(?:\bза |/ *)шт(?:уку)?\b|\bper item\b", folded):
         qualifier = "per_item"
-    if _PRICE_RANGE_RE.search(price_text) or _NEGATIVE_PRICE_RE.search(price_text):
-        return None, price_text, qualifier
-    match = _NUMERIC_RE.search(price_text)
+    # Do not turn the first number in a range, payment plan or quantity into a part price.
+    match = _SINGLE_PRICE_RE.fullmatch(price_text)
     if not match:
         return None, price_text, qualifier
-    number = re.sub(r"[\s\u00a0\u202f]", "", match.group()).replace(",", ".")
-    try:
-        parsed = float(number) if "." in number else int(number)
-    except ValueError:
-        parsed = None
-    return parsed, price_text, qualifier
+    number = match["amount"].replace(" ", "").replace(",", ".")
+    return (float(number) if "." in number else int(number)), price_text, qualifier
 
 
 def _normalise_listing(row: Mapping[str, Any], *, observed_at: str) -> dict[str, Any] | None:
