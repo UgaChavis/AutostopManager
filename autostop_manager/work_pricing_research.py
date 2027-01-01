@@ -42,14 +42,20 @@ _BOUND_PREFIX = re.compile(
     re.I,
 )
 _ObservationSignature = tuple[int, int, tuple[bool | None, bool]]
-LABOR_ONLY_MARKERS = (
-    "без запчаст",
-    "без учета запчаст",
-    "запчасти не включ",
-    "работа без материал",
-    "материалы не включ",
-    "только работа",
-    "только за работу",
+_IN_PRICE = r"в\s+(?:цену|стоимость)"
+_LABOR_ONLY = re.compile(
+    rf"(?<!\w)(?:без\s+(?:уч[её]та\s+)?запчастей|работа\s+без\s+материалов|только\s+(?:за\s+работу|работа)"
+    rf"|(?:запчасти|материалы)\s+не\s+включены(?:\s+{_IN_PRICE})?)(?!\w)",
+    re.I,
+)
+# Extra scope statements may veto an explicit price. Never use them to infer
+# an operation from a heading or to make a time or a second price eligible.
+_PARTS_LIST = r"(?:запчасти|материалы)(?:(?:\s+и\s+|\s*[,/+]\s*)(?:запчасти|материалы))?"
+_PARTS_VETO = re.compile(
+    rf"(?<!\w)(?<!\bне\s)(?:не\s+только\s+за\s+работу|включая\s+материалы"
+    rf"|{_PARTS_LIST}\s+(?:включены(?:\s+{_IN_PRICE})?|входят\s+{_IN_PRICE})"
+    rf"|(?:(?:{_IN_PRICE}\s+)?(?:включены|входят)|(?:цена|стоимость)\s+включает)\s+{_PARTS_LIST})(?!\w)",
+    re.I,
 )
 PARTS_INCLUDED_MARKERS = (
     "включая запчаст",
@@ -61,6 +67,8 @@ PARTS_INCLUDED_MARKERS = (
     "с запчастями",
     "с материалами",
 )
+# Search on whitespace-normalized text so "не включая" cannot become "включая".
+_PARTS_INCLUDED = re.compile(r"(?<!\w)(?<!\bне )(?:" + "|".join(map(re.escape, PARTS_INCLUDED_MARKERS)) + r")")
 
 
 def _normalize_price_spaces(value: str) -> str:
@@ -311,9 +319,15 @@ def _prices_from_text(text: str) -> list[int]:
 
 def _labor_only_flags(text: str) -> tuple[bool | None, bool]:
     normalized = _clean_text(text).casefold()
-    if any(marker in normalized for marker in PARTS_INCLUDED_MARKERS):
+    if _PARTS_INCLUDED.search(normalized):
         return True, False
-    if any(marker in normalized for marker in LABOR_ONLY_MARKERS):
+    exclusions = [match.span() for match in _LABOR_ONLY.finditer(normalized)]
+    if exclusions:
+        # A question or supplement after the whole exclusion disqualifies it.
+        # A plus sign within "без запчастей + материалов" is a list separator.
+        for _, end in _extend_scope_lists(normalized, exclusions):
+            if _UNCERTAIN_MEASUREMENT_TAIL.match(normalized, end):
+                return None, False
         return False, True
     return None, False
 
@@ -437,9 +451,9 @@ def parse_public_work_evidence(
     # A rejected title amount can still veto parts on an explicitly named caption.
     can_inherit_title = _measurements_are_unambiguous(title, kind, expected_count=0)
     title_operation = _title_operation_for_caption(title, description, operations, kind, matcher)
-    title_veto_operation = title_operation
-    if kind == "labor_prices" and not title_veto_operation and _labor_only_flags(title)[0] is True:
-        title_veto_operation = _title_parts_veto_operation(title, description, operations, matcher)
+    title_veto_operation = ""
+    if kind == "labor_prices" and (_labor_only_flags(title)[0] is True or _PARTS_VETO.search(_clean_text(title))):
+        title_veto_operation = title_operation or _title_parts_veto_operation(title, description, operations, matcher)
     # The title can supply scope only for an unambiguous measurement caption.
     for field, text in (("title", title), ("snippet", description)):
         segments = _observed_operation_segments(text, operations)
@@ -471,11 +485,9 @@ def parse_public_work_evidence(
                 if bindable and not operation_name and len(segments) == 1:
                     flags_text = snippet
                 includes_parts, labor_only = _labor_only_flags(flags_text)
-                # Keep parts-inclusive evidence from the same unambiguous caption.
-                if (
-                    title_veto_operation
-                    and matcher.matches(operation_name, title_veto_operation)
-                    and _labor_only_flags(title)[0] is True
+                # Additional vetoes apply within one segment or to the same explicit operation.
+                if _PARTS_VETO.search(_clean_text(segment)) or (
+                    title_veto_operation and matcher.matches(operation_name, title_veto_operation)
                 ):
                     includes_parts, labor_only = True, False
                 for item in items:
@@ -924,7 +936,7 @@ def _title_operation_for_caption(
 def _title_parts_veto_operation(
     title: str, snippet: str, operations: list[dict[str, Any]], matcher: OperationMatcher
 ) -> str:
-    """An unsupported title amount may only veto an independently bound price."""
+    """A parts statement or unsupported title amount may veto an independently bound price."""
     if (
         _prices_from_text(title)
         or not _measurements_are_unambiguous(snippet, "labor_prices")
@@ -949,7 +961,10 @@ def _title_parts_veto_operation(
             flags=re.I,
         )
     ]
-    if len(annotations) != 1:
+    if len(annotations) > 1:
+        return ""
+    annotations.extend(match.span() for match in _PARTS_VETO.finditer(title))
+    if not annotations:
         return ""
     captured = _operation_text(title, operations, matcher, veto_annotations=annotations)
     name = _resolve_operation(captured, operations, matcher) if captured is not None else ""
@@ -975,6 +990,20 @@ def _metadata_spans(text: str) -> list[tuple[int, int]]:
             flags=re.I,
         )
     )
+    scopes = [match.span() for match in _LABOR_ONLY.finditer(text)]
+    for marker in PARTS_INCLUDED_MARKERS:
+        pattern = r"\s+".join(re.escape(word) for word in marker.split())
+        if marker.endswith("запчаст"):
+            pattern += r"\w*"
+        scopes.extend(match.span() for match in re.finditer(rf"(?<!\w){pattern}(?!\w)", text, flags=re.I))
+    spans.extend(_extend_scope_lists(text, scopes))
+    return spans
+
+
+def _extend_scope_lists(text: str, scopes: list[tuple[int, int]]) -> list[tuple[int, int]]:
+    if not scopes:
+        return []
+    spans = []
     noun = r"(?:запчаст\w*|материал\w*)"
     connector = r"(?:\s+(?:и|плюс)\s+|\s*[,+/]\s*)"
     noun_lists = [
@@ -982,22 +1011,14 @@ def _metadata_spans(text: str) -> list[tuple[int, int]]:
     ]
     starts = [start for start, _ in noun_lists]
     # Locate noun lists separately: a failed suffix must not rescan every prefix.
-    for marker in (*LABOR_ONLY_MARKERS, *PARTS_INCLUDED_MARKERS):
-        words = marker.split()
-        pattern = r"\s+".join(re.escape(word) for word in words)
-        if words[-1] in {"запчаст", "материал", "включ"}:
-            pattern += r"\w*"
-        for match in re.finditer(rf"(?<!\w){pattern}(?!\w)", text, flags=re.I):
-            start, end = match.span()
-            if words[0] in {"запчасти", "материалы"}:
-                index = bisect_left(starts, start + 1) - 1
-                if index >= 0 and start < noun_lists[index][1]:
-                    start = noun_lists[index][0]
-            if words[-1].startswith(("запчаст", "материал")):
-                index = bisect_left(starts, end) - 1
-                if index >= 0 and end <= noun_lists[index][1]:
-                    end = noun_lists[index][1]
-            spans.append((start, end))
+    for start, end in scopes:
+        left = bisect_left(starts, start + 1) - 1
+        right = bisect_left(starts, end) - 1
+        if left >= 0 and start < noun_lists[left][1]:
+            start = noun_lists[left][0]
+        if right >= 0 and end <= noun_lists[right][1]:
+            end = noun_lists[right][1]
+        spans.append((start, end))
     return spans
 
 

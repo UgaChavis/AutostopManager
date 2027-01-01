@@ -213,3 +213,124 @@ def test_price_after_work_label_does_not_move_a_qualification_between_subjects()
         (OPERATION, 1500, False, True),
         (other, 2500, True, False),
     ]
+
+
+@pytest.mark.parametrize(
+    "scope",
+    [
+        "запчасти включены",
+        "Запчасти и материалы включены",
+        "материалы включены в цену",
+        "запчасти входят в стоимость",
+        "в стоимость входят запчасти",
+        "включая материалы",
+        "включены запчасти",
+        "В\u202fЦЕНУ\u00a0ВКЛЮЧЕНЫ МАТЕРИАЛЫ",
+        "стоимость включает материалы",
+        "не только за работу",
+    ],
+)
+def test_title_inclusion_veto_requires_same_explicit_operation(scope):
+    title = "Смена масла, " + scope
+    snippet = "Замена масла: 1 500 ₽, только работа"
+    row = parse(title, snippet)[0]
+    assert (row["operation_name"], row["price_rub"]) == (OPERATION, 1500)
+    assert (row["includes_parts"], row["labor_only"]) == (True, False)
+    # The veto cannot supply an operation, infer a time, or travel to a different service.
+    assert not parse(title, "1 500 ₽, только работа")[0]["operation_name"]
+    assert not parse(title, "2 часа", "labor_times")[0]["operation_name"]
+    for unrelated in ("Замена свечей, " + scope, title + " 9 000 ₽"):
+        quote = next(row for row in parse(unrelated, snippet) if row["price_rub"] == 1500)
+        assert (quote["operation_name"], quote["includes_parts"], quote["labor_only"]) == (OPERATION, False, True)
+
+
+@pytest.mark.parametrize(
+    "scope",
+    [
+        "запчасти не включены",
+        "запчасти не включены в стоимость",
+        "без учёта запчастей",
+        "БЕЗ\u202fУЧЁТА\u00a0ЗАПЧАСТЕЙ И МАТЕРИАЛОВ",
+        "только за работу",
+        "материалы не включены в цену",
+    ],
+)
+def test_complete_exclusion_needs_to_be_attached_to_the_price(scope):
+    row = parse("Смена масла", "1 500 ₽ за работу, " + scope)[0]
+    assert (row["operation_name"], row["includes_parts"], row["labor_only"]) == (OPERATION, False, True)
+    neutral = parse("Смена масла " + scope, "1 500 ₽")[0]
+    assert (neutral["operation_name"], neutral["includes_parts"], neutral["labor_only"]) == (OPERATION, None, False)
+
+
+@pytest.mark.parametrize(
+    "scope",
+    [
+        "без запчаст",
+        "без запчаст...",
+        "без учета запчаст",
+        "работа без материал",
+        "запчасти не включ",
+        "материалы не включ...",
+        "только работающий",
+        "небез запчастей",
+        "запчасти не включать",
+    ],
+)
+def test_incomplete_exclusion_is_not_labor_evidence(scope):
+    row = parse("Замена масла", "1 500 ₽ " + scope)[0]
+    assert row["price_rub"] == 1500
+    assert not row["labor_only"] and row["includes_parts"] is None
+
+
+@pytest.mark.parametrize(
+    "scope",
+    ["запчасти не включены в цену", "включены материалы клиента", "запчасти входят в стоимость другой операции"],
+)
+def test_unrelated_or_negated_title_statement_cannot_veto_a_separate_price(scope):
+    row = parse("Замена масла, " + scope, "Смена масла: 1 500 ₽, без запчастей")[0]
+    assert (row["operation_name"], row["includes_parts"], row["labor_only"]) == (OPERATION, False, True)
+
+
+@pytest.mark.parametrize(
+    "scope",
+    [
+        "без учёта запчастей?",
+        "только работа?",
+        "материалы не включены в цену?",
+        "без запчастей и материалов...",
+        "только за работу (?)",
+        "запчасти не включены!?",
+        "без запчастей + 2 часа",
+    ],
+)
+def test_uncertain_exclusion_does_not_confirm_the_price(scope):
+    row = parse("Замена масла", "1 500 ₽ " + scope)[0]
+    assert row["price_rub"] == 1500
+    assert not row["labor_only"]
+
+
+@pytest.mark.parametrize("scope", ["без запчастей + материалов", "без учёта запчастей.", "только работа, 2 часа?"])
+def test_question_on_duration_or_separator_in_excluded_list_keeps_price(scope):
+    row = parse("Замена масла", "1 500 ₽ " + scope)[0]
+    assert (row["operation_name"], row["includes_parts"], row["labor_only"]) == (OPERATION, False, True)
+
+
+@pytest.mark.parametrize(
+    "scope",
+    [
+        "не включены запчасти",
+        "не входят материалы",
+        "в стоимость не включены материалы",
+        "в цену не входят запчасти",
+        "не включая материалы",
+        "не включая запчасти",
+        "не\u202fвключены\u00a0материалы",
+        "цена не включает запчасти",
+        "НЕ\t\tВХОДЯТ ЗАПЧАСТИ",
+    ],
+)
+def test_negated_inclusion_cannot_flip_to_a_parts_bundle(scope):
+    unknown = parse("Замена масла", "1 500 ₽, " + scope)[0]
+    assert (unknown["includes_parts"], unknown["labor_only"]) == (None, False)
+    separate = parse("Замена масла, " + scope, "Смена масла: только работа 1 500 ₽")[0]
+    assert (separate["operation_name"], separate["includes_parts"], separate["labor_only"]) == (OPERATION, False, True)
