@@ -83,7 +83,7 @@ def _observed_at(value: Any) -> tuple[str, datetime] | None:
     return display, observed
 
 
-def _candidate(row: Any, *, index: int, part_number: str, condition: str | None, city: str | None):
+def _candidate(row: Any, *, index: int, part_number: str):
     if not isinstance(row, Mapping):
         return None, {"listing_index": index, "code": "listing_not_object"}
     listing_id = row.get("listing_id")
@@ -122,13 +122,9 @@ def _candidate(row: Any, *, index: int, part_number: str, condition: str | None,
     listing_condition = _condition_key(row.get("condition"))
     if listing_condition is None:
         return None, {"listing_index": index, "code": "condition_unknown"}
-    if condition is not None and listing_condition != condition:
-        return None, {"listing_index": index, "code": "condition_mismatch"}
     listing_city = _compact(row.get("city"), limit=120)
     if not listing_city or contains_sensitive(listing_city):
         return None, {"listing_index": index, "code": "city_unknown"}
-    if city is not None and _city_key(listing_city) != city:
-        return None, {"listing_index": index, "code": "city_mismatch"}
     observed = _observed_at(row.get("observed_at"))
     if observed is None:
         return None, {"listing_index": index, "code": "observed_at_invalid"}
@@ -186,9 +182,7 @@ def assess_avito_price_sample(
     candidates = []
     excluded = []
     for index, row in enumerate(listings):
-        candidate, rejection = _candidate(
-            row, index=index, part_number=normalized_part, condition=condition_filter, city=city_filter
-        )
+        candidate, rejection = _candidate(row, index=index, part_number=normalized_part)
         if candidate is not None:
             candidates.append(candidate)
         elif rejection is not None:
@@ -209,7 +203,13 @@ def assess_avito_price_sample(
             continue
         seen_ids.add(row["listing_id"])
         seen_urls.add(row["url"])
-        selected.append(row)
+        # Filtering earlier would bring back the old price of a listing that moved or changed condition.
+        if condition_filter is not None and row["condition"] != condition_filter:
+            excluded.append({"listing_index": row["listing_index"], "code": "condition_mismatch"})
+        elif city_filter is not None and _city_key(row["city"]) != city_filter:
+            excluded.append({"listing_index": row["listing_index"], "code": "city_mismatch"})
+        else:
+            selected.append(row)
     selected.sort(key=lambda row: row["listing_index"])
     excluded.sort(key=lambda row: row["listing_index"])
 

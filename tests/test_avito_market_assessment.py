@@ -144,6 +144,45 @@ def test_newer_read_detail_replaces_search_row_for_the_same_ad():
     assert next(row for row in result["accepted_listings"] if row["listing_id"] == "12345678")["price_rub"] == 5_500
 
 
+@pytest.mark.parametrize(
+    ("changed", "filters", "reason"),
+    [
+        ({"condition": "б/у"}, {"condition": "new"}, "condition_mismatch"),
+        ({"city": "Москва"}, {"city": "krasnoyarsk"}, "city_mismatch"),
+        ({"condition": "б/у", "city": "Москва"}, {"city": "Красноярск"}, "city_mismatch"),
+    ],
+)
+def test_filter_cannot_revive_an_older_city_or_condition_for_the_same_listing(changed, filters, reason):
+    rows = [
+        _listing("12345678", 5000, observed_at="2026-01-01"),
+        _listing("12345679", 6800, observed_at="2026-01-02"),
+        _listing("12345680", 7400, observed_at="2026-01-02"),
+        _listing("12345678", 8700, description="Фильтр", observed_at="2026-01-02", **changed),
+    ]
+
+    result = assess_avito_price_sample(part_number="1712024", listings=rows, **filters)
+
+    assert result["status"] == "insufficient_sample"
+    assert [row["price_rub"] for row in result["accepted_listings"]] == [6800, 7400]
+    assert result["segments"][0]["sample_median_price_rub"] is None
+    assert result["excluded_listings"] == [
+        {"listing_index": 0, "code": "duplicate_listing_id"},
+        {"listing_index": 3, "code": reason},
+    ]
+
+
+def test_invalid_observation_does_not_displace_the_last_valid_filtered_listing():
+    rows = [
+        _listing("12345678", 5000, observed_at="2026-01-01"),
+        _listing("12345678", 8700, city="Москва", observed_at="invalid"),
+    ]
+
+    result = assess_avito_price_sample(part_number="1712024", listings=rows, city="Красноярск")
+
+    assert [row["price_rub"] for row in result["accepted_listings"]] == [5000]
+    assert result["excluded_listings"] == [{"listing_index": 1, "code": "observed_at_invalid"}]
+
+
 def test_listing_slug_and_numeric_identity_are_not_mistaken_for_a_vin():
     listing_id = "8386499447"
     url = f"https://www.avito.ru/krasnoyarsk/zapchasti_i_aksessuary/bamper_toyota_camry_{listing_id}"
