@@ -8,7 +8,7 @@ does not configure or mount filesystems and never writes customer memory.
 from __future__ import annotations
 
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from datetime import datetime
 import fcntl
 import json
@@ -35,6 +35,7 @@ MAX_OCR_PAGES = 12
 MAX_SECONDS = 300.0
 MAX_STORE_BYTES = 128 * 1024 * 1024
 RETENTION_SECONDS = 24 * 60 * 60
+PRIVATE_STATE_ERRORS = ("vin_job_expired", "vin_ephemeral_state_lost")
 ENGINES = ("bing", "yahoo", "duckduckgo")
 DEFAULT_FIELDS = (
     "make",
@@ -160,13 +161,20 @@ def is_vin_job(job_id: str) -> bool:
         raise VinJobError("vin_store_unavailable") from exc
 
 
-def set_stub(job_id: str, status: str, reason: str = "") -> None:
+def set_stub(job_id: str, status: str, reason: str = "") -> str:
+    """Keep the first recorded cleanup outcome even if an older operation finishes later."""
     with general._db() as conn:
-        conn.execute(
-            "UPDATE jobs SET status=?,error=?,updated_at=? WHERE id=? AND profile=?",
-            (status, reason, general._utcnow(), job_id, PROFILE),
-        )
+        changed = conn.execute(
+            """UPDATE jobs SET status=?,error=?,updated_at=? WHERE id=? AND profile=?
+               AND NOT (status='failed' AND error IN (?,?))""",
+            (status, reason, general._utcnow(), job_id, PROFILE, *PRIVATE_STATE_ERRORS),
+        ).rowcount
+        if not changed:
+            row = conn.execute("SELECT error FROM jobs WHERE id=? AND profile=?", (job_id, PROFILE)).fetchone()
+            if row is not None:
+                return str(row["error"])
         conn.commit()
+        return reason
 
 
 def job_directory(job_id: str) -> Path:
@@ -218,6 +226,11 @@ def metadata(conn: sqlite3.Connection) -> dict[str, Any]:
             raise VinJobError("vin_ephemeral_state_lost")
         return value
     except (sqlite3.Error, ValueError, TypeError, OverflowError) as exc:
+        if isinstance(exc, sqlite3.Error) and getattr(exc, "sqlite_errorcode", 0) & 0xFF in (
+            sqlite3.SQLITE_BUSY,
+            sqlite3.SQLITE_LOCKED,
+        ):
+            raise
         raise VinJobError("vin_ephemeral_state_lost") from exc
 
 
@@ -304,7 +317,7 @@ def reconcile_failed_job(job_id: str) -> str | None:
         return None
     # Cleanup already recorded the outcome. Opening the missing store would
     # recreate its root and turn a known expiry into an apparent data loss.
-    if failure[0] in {"vin_job_expired", "vin_ephemeral_state_lost"}:
+    if failure[0] in PRIVATE_STATE_ERRORS:
         return failure[0]
     with start_lock():
         _reconcile_failed_worker(job_id)
@@ -318,8 +331,8 @@ def fail_worker(job_id: str, reason: str) -> None:
         with start_lock():
             # Exclude enqueue while publishing failure and reconciling. Keep
             # this pointer if the private transaction cannot commit on tmpfs.
-            set_stub(job_id, "failed", reason)
-            _reconcile_failed_worker(job_id)
+            if set_stub(job_id, "failed", reason) not in PRIVATE_STATE_ERRORS:
+                _reconcile_failed_worker(job_id)
     except (OSError, ValueError, sqlite3.Error, VinJobError):
         set_stub(job_id, "failed", reason)
 
@@ -338,6 +351,17 @@ def _fallback_expiry(path: Path) -> float:
     return path.stat().st_mtime + RETENTION_SECONDS
 
 
+def _retire(root: Path, job_id: str, reason: str) -> None:
+    # Publish expiry before readers can mistake an absent directory for data loss.
+    # Remove private data even if the queue is unavailable or another pruner raced.
+    try:
+        if general._db_path().is_file():
+            set_stub(job_id, "failed", reason)
+    finally:
+        with suppress(FileNotFoundError):
+            _delete_job(root, job_id)
+
+
 def prune() -> None:
     try:
         root = runtime_root()
@@ -351,7 +375,9 @@ def prune() -> None:
             try:
                 conn = _database(path)
                 try:
-                    expiry = min(metadata(conn)["expires_at"], _fallback_expiry(path))
+                    expiry = metadata(conn)["expires_at"]
+                    if time.time() < expiry:
+                        expiry = min(expiry, _fallback_expiry(path))
                 finally:
                     conn.close()
                 reason = "vin_job_expired"
@@ -360,9 +386,7 @@ def prune() -> None:
                 reason = "vin_ephemeral_state_lost"
             if time.time() < expiry:
                 continue
-            _delete_job(root, path.name)
-            if general._db_path().is_file():
-                set_stub(path.name, "failed", reason)
+            _retire(root, path.name, reason)
         except (OSError, sqlite3.Error, ValueError, VinJobError):
             # Fail closed; never include the damaged state's contents in logs.
             continue
@@ -383,6 +407,10 @@ def find_receipt(root: Path, key: str, vin: str) -> str:
                     raise VinJobError("vin_ephemeral_state_lost")
                 return path.name
         except VinJobError as exc:
+            if exc.code == "vin_job_expired":
+                # A different job can expire between prune and the receipt scan.
+                _retire(root, path.name, exc.code)
+                continue
             if exc.code != "vin_ephemeral_state_lost":
                 raise
             if is_vin_job(path.name):

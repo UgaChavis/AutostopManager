@@ -71,18 +71,15 @@ def _safe_api(function: Callable[..., dict[str, Any]]) -> Callable[..., dict[str
                 return store.error(reason, job_id)
             return function(*args, **kwargs)
         except store.VinJobError as exc:
-            if job_id and exc.code in {"vin_job_expired", "vin_ephemeral_state_lost"}:
-                _mark_lost(job_id, exc.code)
-            return store.error(exc.code, job_id)
+            code = exc.code
+            if job_id and code in store.PRIVATE_STATE_ERRORS:
+                with suppress(OSError, sqlite3.Error):
+                    code = store.set_stub(job_id, "failed", code)
+            return store.error(code, job_id)
         except (OSError, sqlite3.Error, ValueError, TypeError, KeyError):
             return store.error("vin_store_unavailable", job_id)
 
     return call
-
-
-def _mark_lost(job_id: str, code: str) -> None:
-    with suppress(OSError, sqlite3.Error):
-        store.set_stub(job_id, "failed", code)
 
 
 def _check_key(key: str) -> None:

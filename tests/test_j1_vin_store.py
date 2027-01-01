@@ -552,6 +552,128 @@ def test_lost_database_does_not_create_empty_replacement(private_stores) -> None
     assert_disk_deidentified(disk)
 
 
+@pytest.mark.parametrize("actor", ["worker", "reader"])
+def test_private_expiry_survives_an_operation_already_in_progress(private_stores, monkeypatch, actor) -> None:
+    from autostop_manager import j1_vin_worker as worker
+
+    root, disk = private_stores
+    job = start()
+    with store.connect(job) as db:
+        expires = store.metadata(db)["expires_at"]
+    markers = []
+
+    def expire() -> None:
+        monkeypatch.setattr(store.time, "time", lambda: expires)
+        store.prune()
+        assert not (root / job).exists()
+        markers.append(queue_rows()[0])
+        assert markers[0]["error"] == "vin_job_expired"
+
+    if actor == "worker":
+        with general._db() as db:
+            assert general._claim_job(db) == job
+        monkeypatch.setattr(worker, "_collect_search", lambda *_: expire())
+        worker.run_job(job)
+    else:
+        original = store.job_directory
+
+        def open_after_expiry(job_id: str) -> Path:
+            expire()
+            return original(job_id)
+
+        monkeypatch.setattr(store, "job_directory", open_after_expiry)
+        assert api.research_status(job) == store.error("vin_job_expired", job)
+    assert len(markers) == 1 and queue_rows() == markers
+    assert general.research_status(job) == store.error("vin_job_expired", job)
+    assert not (root / job).exists()
+    assert_disk_deidentified(disk)
+
+
+def test_cleanup_records_expiry_before_missing_files_can_be_read_as_loss(private_stores, monkeypatch) -> None:
+    root, disk = private_stores
+    job = start()
+    with store.connect(job) as db:
+        expires = store.metadata(db)["expires_at"]
+    monkeypatch.setattr(store.time, "time", lambda: expires)
+    remove = store._delete_job
+    reads = []
+
+    def remove_and_read(parent: Path, job_id: str) -> None:
+        remove(parent, job_id)
+        reads.append(api.research_status(job_id))
+
+    monkeypatch.setattr(store, "_delete_job", remove_and_read)
+    store.prune()
+    assert reads == [store.error("vin_job_expired", job)]
+    assert queue_rows()[0]["error"] == "vin_job_expired"
+    assert not (root / job).exists()
+    assert_disk_deidentified(disk)
+
+
+@pytest.mark.parametrize("queue_failure", ["write", "read"])
+def test_expired_files_are_removed_even_if_the_queue_is_unavailable(private_stores, monkeypatch, queue_failure) -> None:
+    root, disk = private_stores
+    job = start()
+    finish(job)
+    fresh = start("another-synthetic-key", OTHER)
+    with store.connect(job) as db:
+        expires = store.metadata(db)["expires_at"]
+    monkeypatch.setattr(store.time, "time", lambda: expires)
+
+    def busy(*_args, **_kwargs) -> None:
+        raise sqlite3.OperationalError("temporary lock")
+
+    with monkeypatch.context() as outage:
+        if queue_failure == "write":
+            outage.setattr(store, "set_stub", busy)
+        else:
+            outage.setattr(general, "_db", busy)
+        store.prune()
+    assert not (root / job).exists()
+    assert (root / fresh / "research.sqlite3").is_file()
+    assert_disk_deidentified(disk)
+
+
+@pytest.mark.parametrize("status", ["queued", "completed"])
+def test_receipt_scan_skips_a_different_job_that_just_expired(private_stores, monkeypatch, status) -> None:
+    root, disk = private_stores
+    job = start()
+    if status == "completed":
+        finish(job)
+    with store.connect(job) as db:
+        expires = store.metadata(db)["expires_at"]
+    scan = store.find_receipt
+
+    def scan_later(*args) -> str:
+        monkeypatch.setattr(store.time, "time", lambda: expires)
+        return scan(*args)
+
+    monkeypatch.setattr(store, "find_receipt", scan_later)
+    fresh = start("another-synthetic-key", OTHER)
+    assert fresh != job and (root / fresh / "research.sqlite3").is_file()
+    assert not (root / job).exists()
+    assert general.research_status(job) == store.error("vin_job_expired", job)
+    assert start("another-synthetic-key", OTHER) == fresh
+    assert_disk_deidentified(disk)
+
+
+def test_busy_metadata_does_not_imply_private_state_loss(private_stores) -> None:
+    root, disk = private_stores
+    job = start()
+    before = queue_rows()
+    with store.connect(job) as reader, closing(store._database(root / job)) as writer:
+        reader.execute("PRAGMA busy_timeout=0")
+        writer.execute("BEGIN EXCLUSIVE")
+        with pytest.raises(sqlite3.OperationalError) as busy:
+            store.metadata(reader)
+        assert busy.value.sqlite_errorcode == sqlite3.SQLITE_BUSY
+        writer.rollback()
+        assert store.metadata(reader)["vin"] == VIN
+    assert queue_rows() == before
+    assert api.research_status(job)["ok"]
+    assert_disk_deidentified(disk)
+
+
 def test_expiry_removes_database_fts_journals_and_nested_outputs(private_stores) -> None:
     root, disk = private_stores
     job_id = start()
