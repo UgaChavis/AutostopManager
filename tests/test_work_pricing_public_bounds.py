@@ -121,3 +121,44 @@ def test_disjoint_duration_and_price_can_still_describe_one_operation(kind, line
     else:
         assert all(row["hours"] == 2 for row in rows)
         assert operation["labor_time_analysis"]["valid_count"] == 2
+
+
+@pytest.mark.parametrize("kind", ["labor_prices", "labor_times"])
+@pytest.mark.parametrize(
+    "rate",
+    [
+        "1 500 ₽/1 ч.",
+        "1 500 ₽ / 1 н/ч",
+        "1\u202f500 руб./1 нормо-час",
+        "1500р./1час",
+        "1.500 рублей / 1,5 часа",
+        "1 500 ₽/1–2 часа",
+    ],
+)
+@pytest.mark.parametrize("caption", [True, False])
+def test_rate_per_duration_cannot_supply_job_price_or_labor_time(kind, rate, caption):
+    title = "Замена масла" if caption else "Прайс"
+    snippet = rate if caption else f"Замена масла: {rate}"
+    rows, operation = estimate_snippets(snippet + ", только работа, Красноярск", title=title, kind=kind)
+    if kind == "labor_prices":
+        assert rows and all(not row["operation_name"] and row["price_rub"] == 1500 for row in rows)
+    else:
+        assert rows == []
+    assert operation["sample"]["valid_count"] == 0
+    assert operation["labor_time_analysis"]["valid_count"] == 0
+    assert operation["autostop_price_rub"] is None
+
+
+@pytest.mark.parametrize("kind", ["labor_prices", "labor_times"])
+def test_rate_per_duration_does_not_drop_separate_operation(kind):
+    operations = [{"normalized_name": "замена масла"}, {"normalized_name": "замена свечей"}]
+    row = {
+        "source": "work.example",
+        "url": "https://work.example/list",
+        "title": "Прайс",
+        "snippet": "Замена масла: 1500 ₽/1 ч., только работа; замена свечей: 2 н/ч — 3000 ₽, только работа",
+    }
+    rows, _ = research.parse_public_work_evidence(row, "работы", operations, kind)
+    field = "price_rub" if kind == "labor_prices" else "hours"
+    expected = 3000 if kind == "labor_prices" else 2
+    assert [(r["operation_name"], r[field]) for r in rows if r["operation_name"]] == [("замена свечей", expected)]

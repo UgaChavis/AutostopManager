@@ -21,6 +21,7 @@ PUBLIC_RESEARCH_TIMEOUT_SECONDS = 4
 MAX_PUBLIC_SEARCHES = 4
 MAX_PUBLIC_RESPONSE_BYTES = 250_000
 _PRICE_PATTERN = r"(?<![\d,.])((?:[-+−]\s*)?(?:\d{3,6}(?:[ .]\d{3})?|\d{1,3}(?:[ .]\d{3})+))\s*(?:₽|руб|р\.)"
+_PRICE_DENOMINATOR = re.compile(r"(?:лей|ля|ль)?\.?\s*/\s*", re.I)
 _OPEN_PRICE_RANGE = re.compile(r"(?:лей|ля|ль)?\.?\s*(?:[-–—]|до\b)\s*(?:\?|\.{2}|…|$)", re.I)
 _DECIMAL_PATTERN = r"(?<![\d,.])(?:[-+−]\s*)?\d+(?:[,.]\d+)?(?!\d|[,.][\d,.])"
 _HOUR_PATTERNS = (
@@ -326,14 +327,19 @@ def _hours_from_text(text: str) -> list[tuple[float, float]]:
     observed_spans: list[tuple[int, int]] = []
     one_sided = _one_sided_prefixes(text)
     # A time prefix can reach the first group of a price ("н/ч 1 500 ₽").
-    price_starts = {match.start(1) for match in re.finditer(_PRICE_PATTERN, text, flags=re.I)}
+    price_starts: set[int] = set()
+    rate_denominators: set[int] = set()
+    for price in re.finditer(_PRICE_PATTERN, text, flags=re.I):
+        price_starts.add(price.start(1))
+        if separator := _PRICE_DENOMINATOR.match(text, price.end()):
+            rate_denominators.add(separator.end())
     for pattern_index, pattern in enumerate(_HOUR_PATTERNS):
         for match in re.finditer(pattern, text, flags=re.I):
             if pattern_index == 0:
                 range_spans.append(match.span())
             elif any(match.start() < end and match.end() > start for start, end in range_spans):
                 continue
-            if match.start(1) in one_sided or match.start(1) in price_starts:
+            if match.start() in rate_denominators or match.start(1) in one_sided or match.start(1) in price_starts:
                 continue
             # Do not turn a truncated range into a precise time. The range
             # pattern can stop before the inflection in "часа" or "часов".
@@ -672,9 +678,12 @@ def _measurements_are_unambiguous(text: str, kind: str, *, expected_count: int =
     own_kind = "price" if kind == "labor_prices" else "hours"
     if kinds.count(own_kind) != expected_count or len(kinds) != len(set(kinds)):
         return False
-    # One number shared by a time label and a currency is not a fixed job price.
-    if any(left[1] > right[0] for left, right in pairwise(measurements)):
-        return False
+    for (_, end, unit), (start, _, next_unit) in pairwise(measurements):
+        if end > start:
+            return False
+        # The duration after a price slash is the rate unit, not the time needed for the job.
+        if unit == "price" and next_unit == "hours" and _PRICE_DENOMINATOR.fullmatch(text, end, start):
+            return False
     # Keep one-sided or truncated prices as evidence without binding a fixed quote.
     if own_kind == "price" and expected_count:
         bounds = _one_sided_prefixes(text)

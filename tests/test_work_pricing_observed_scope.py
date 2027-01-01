@@ -675,3 +675,17 @@ def test_full_numbered_label_from_html_reaches_collectors_and_consumers(monkeypa
     assert estimate(route, requested, acquired)["recommended_total_works_rub"] == 7300
     assert pure_price(requested, observations) == 5000
     assert acquired == snapshot and len(calls) == 4
+
+
+@pytest.mark.parametrize("route", ["legacy", "new"])
+def test_rate_per_duration_remains_unbound_in_collectors_and_consumers(monkeypatch, route):
+    calls = install_html(monkeypatch, "Замена масла", "Красноярск. 1 500 ₽ / 1 нормо-час, только работа")
+    acquired = collect(route, OIL)
+    snapshot = deepcopy(acquired)
+    observations, hours = evidence_rows(route, acquired)
+    assert observations and all(not row["operation_name"] for row in observations)
+    assert hours == []
+    result = estimate(route, OIL, acquired)
+    assert result["recommended_total_works_rub"] is None
+    assert pure_price(OIL, observations) is None
+    assert acquired == snapshot and len(calls) == 4
