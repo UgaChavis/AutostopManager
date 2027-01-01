@@ -184,6 +184,36 @@ def _labor_time(source: str, hours: float, operation: str = "замена рул
     }
 
 
+@pytest.mark.parametrize(
+    ("hours", "expected_hours", "expected_price"),
+    [
+        ([1, 1, 1.2, 1.66], 1.22, 4900),
+        ([1, 1.1, 1.3, 1.66], 1.26, 5000),
+        ([1, 1.23], 1.12, 4500),
+        ([1, 1.33], 1.16, 4600),
+        ([3.75, 4.5], 4.12, 16500),
+    ],
+)
+def test_hourly_estimate_uses_decimal_hundredths_in_any_input_order(hours, expected_hours, expected_price):
+    rows = [_labor_time(f"synthetic-{i}", value, operation="замена свечей") for i, value in enumerate(hours)]
+    for sample in (rows, rows[::-1], rows[1:] + rows[:1]):
+        result = estimate_repair_work_cost(
+            vehicle="SYNTHETIC sedan",
+            work_items=["замена свечей"],
+            quotes_json={"labor_time_sample": sample},
+            auto_research=False,
+            use_internal_experience=False,
+        )
+        assert result["labor_time_average_hours"] == expected_hours
+        assert result["operation_estimates"][0]["pricing_formula"]["average_hours"] == expected_hours
+        assert result["recommended_total_works_rub"] == expected_price
+
+
+@pytest.mark.parametrize("value", [[1, 1.23], "1–1,23 ч", "от 1 до 1,23 ч"])
+def test_labor_range_uses_the_same_rounding_as_two_endpoints(value):
+    assert work_pricing._coerce_hours(value, range_field=True) == (1.12, [1.0, 1.23])
+
+
 @pytest.mark.parametrize("envelope", [False, True])
 @pytest.mark.parametrize(
     "observed_year,requested_year,accepted",

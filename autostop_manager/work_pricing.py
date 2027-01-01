@@ -13,6 +13,7 @@ from .work_operation_matching import OperationMatcher
 from .work_pricing_location import city_identity, pricing_region as _pricing_region
 from .work_pricing_research import (
     _legacy_city,
+    _mean_hours,
     _dedupe_quote_rows,
     _normalize_price_spaces,
     _observation_location,
@@ -441,7 +442,7 @@ def _coerce_hours(value: Any, *, range_field: bool = False) -> tuple[float | Non
             return None, None
         start, end = round(low, 2), round(high, 2)
         if 0 < start <= end <= 80:
-            return round((start + end) / 2, 2), [start, end]
+            return _mean_hours([start, end]), [start, end]
         return None, None
 
     text = str(value).replace(",", ".").replace("−", "-")
@@ -460,7 +461,7 @@ def _coerce_hours(value: Any, *, range_field: bool = False) -> tuple[float | Non
             return None, None
         start, end = round(low, 2), round(high, 2)
         if 0 < start <= end <= 80:
-            return round((start + end) / 2, 2), [start, end]
+            return _mean_hours([start, end]), [start, end]
         return None, None
 
     match = re.search(number_pattern, text)
@@ -853,7 +854,7 @@ def _operation_labor_time_analysis(
     ranges = [row["range_hours"] for row in matched if row.get("range_hours")]
     hours = [float(row["hours"]) for row in matched if row.get("hours") is not None]
     source_count = _source_count(matched)
-    average_hours = round(sum(hours) / len(hours), 2) if hours else None
+    average_hours = _mean_hours(hours) if hours else None
     range_hours = [min(row[0] for row in ranges), max(row[1] for row in ranges)] if ranges else None
 
     if not matched:

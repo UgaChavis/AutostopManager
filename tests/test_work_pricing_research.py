@@ -326,3 +326,15 @@ def test_public_hours_do_not_match_fragments_of_out_of_range_numbers(excerpt):
 def test_public_hours_preserve_decimal_and_range_observations():
     assert (2.5, 2.5) in research._hours_from_text("2,5 часа")
     assert (2.5, 3.0) in research._hours_from_text("2,5–3,0 нормо-часа")
+
+
+def test_public_time_midpoint_preserves_decimal_half_step():
+    rows, _ = research.parse_public_work_evidence(
+        {"source": "synthetic", "snippet": "Замена масла 1–1,23 часа.", "url": "https://synthetic.example/"},
+        "норма времени",
+        [{"normalized_name": "замена масла"}],
+        "labor_times",
+    )
+    assert len(rows) == 1
+    assert rows[0]["range_hours"] == [1.0, 1.23]
+    assert rows[0]["hours"] == 1.12

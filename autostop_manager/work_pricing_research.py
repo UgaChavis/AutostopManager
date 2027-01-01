@@ -314,6 +314,12 @@ def _one_sided_prefixes(text: str) -> dict[int, tuple[int, int]]:
     return {match.start(1): match.span() for match in _BOUND_PREFIX.finditer(text)}
 
 
+def _mean_hours(values: list[float]) -> float:
+    """Average normalized hundredths without losing half steps to binary addition."""
+    hundredths = sum(round(value * 100) for value in values)
+    return round(hundredths / len(values)) / 100
+
+
 def _hours_from_text(text: str) -> list[tuple[float, float]]:
     values: list[tuple[float, float]] = []
     range_spans: list[tuple[int, int]] = []
@@ -431,7 +437,7 @@ def parse_public_work_evidence(
                 items = [{"price_rub": price} for price in dict.fromkeys(_prices_from_text(segment))]
             else:
                 items = [
-                    {"hours": round((low + high) / 2, 2), "range_hours": [low, high]}
+                    {"hours": _mean_hours([low, high]), "range_hours": [low, high]}
                     for low, high in dict.fromkeys(_hours_from_text(segment))
                 ]
             operation_name = (
