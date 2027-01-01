@@ -20,10 +20,13 @@ PUBLIC_RESEARCH_USER_AGENT = "AutostopManager/0.1 public labor research"
 PUBLIC_RESEARCH_TIMEOUT_SECONDS = 4
 MAX_PUBLIC_SEARCHES = 4
 MAX_PUBLIC_RESPONSE_BYTES = 250_000
-_PRICE_PATTERN = r"(?<![\d,.])((?:[-+−]\s*)?(?:\d{3,6}(?:[ .]\d{3})?|\d{1,3}(?:[ .]\d{3})+))\s*(?:₽|руб|р\.)"
-_PRICE_DENOMINATOR = re.compile(r"(?:лей|ля|ль)?\.?\s*/\s*", re.I)
+# Keep a trailing labor label inside the measurement so a following question,
+# rate or additional charge still qualifies that price. It cannot establish scope.
+_RUBLE_UNIT = r"(?:₽|руб(?:лей|ля|ль)?|р\.)(?:\.? +(?:за +работу\b|\(за +работу\)))?"
+_PRICE_PATTERN = r"(?<![\d,.])((?:[-+−]\s*)?(?:\d{3,6}(?:[ .]\d{3})?|\d{1,3}(?:[ .]\d{3})+))\s*" + _RUBLE_UNIT
+_PRICE_DENOMINATOR = re.compile(r"\.?\s*/\s*")
 _UNCERTAIN_MEASUREMENT_TAIL = re.compile(
-    r"(?:лей|ля|ль|а|ы|ов)?\.?\s*(?:(?P<addition>\+)|!*\?|\(\s*\?|\.{2}|…|(?:[-–—]|до\b)\s*(?:\?|\.{2}|…|,|$))",
+    r"(?:а|ы|ов)?\.?\s*(?:(?P<addition>\+)|!*\?|\(\s*\?|\.{2}|…|(?:[-–—]|до\b)\s*(?:\?|\.{2}|…|,|$))",
     re.I,
 )
 _DECIMAL_PATTERN = r"(?<![\d,.])(?:[-+−]\s*)?\d+(?:[,.]\d+)?(?!\d|[,.][\d,.])"
@@ -1003,13 +1006,12 @@ def _measurement_metadata_spans(text: str) -> list[tuple[int, int]]:
     # hours, arbitrary intervening text. Only numeric captures and proved units
     # are metadata; an intervening "не" or another object must survive.
     spans: list[tuple[int, int]] = []
-    currency = r"\s*(?:₽|руб(?:лей|ля|ль)?\.?|р\.)(?!\w)"
     unit = r"\s*(?:н/?ч|нормо[- ]?час(?:а|ов)?|час(?:а|ов)?|ч\.)(?!\w)"
     header = rf"{_TIME_LABEL}(?!\w)"
+    unit_end = re.compile(r"(?!\w)")
     for match in re.finditer(_PRICE_PATTERN, text, flags=re.I):
-        suffix = re.match(currency, text[match.end(1) :], flags=re.I)
-        if suffix:
-            spans.append((match.start(1), match.end(1) + suffix.end()))
+        if unit_end.match(text, match.end()):
+            spans.append(match.span())
     for index, pattern in enumerate(_HOUR_PATTERNS):
         for match in re.finditer(pattern, text, flags=re.I):
             if index == 1:

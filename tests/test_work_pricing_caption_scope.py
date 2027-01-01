@@ -151,3 +151,65 @@ def test_caption_scope_reaches_actual_price_and_time_consumers(bad_caption, kind
     else:
         assert legacy["recommended_total_works_rub"] == (None if bad_caption else 8000)
         assert legacy["operation_estimates"][0]["labor_time_analysis"]["valid_count"] == (0 if bad_caption else 3)
+
+
+@pytest.mark.parametrize(
+    "caption",
+    [
+        "1 500 ₽ за работу без запчастей",
+        "1 500 рублей за работу, без учета запчастей",
+        "цена 1.500 руб за работу без запчастей",
+        "без запчастей 1 500 руб. за работу",
+        "1\u202f500 РУБЛЕЙ ЗА РАБОТУ, МАТЕРИАЛЫ НЕ ВКЛЮЧЕНЫ",
+        "1 500 р. за работу, запчасти не включены",
+        "1 500 ₽ (за работу), без запчастей",
+        "1 500 ₽ за работу, 2 н/ч, без запчастей",
+    ],
+)
+@pytest.mark.parametrize("placement", ["caption", "inline", "title"])
+def test_price_after_work_label_keeps_explicit_labor_scope(caption, placement):
+    title, snippet = {
+        "caption": ("Замена масла", caption),
+        "inline": ("Прайс", f"Замена масла: {caption}"),
+        "title": (f"Замена масла: {caption}", ""),
+    }[placement]
+    [price] = parse(title, snippet)
+    assert (price["operation_name"], price["price_rub"]) == (OPERATION, 1500)
+    assert (price["includes_parts"], price["labor_only"]) == (False, True)
+
+
+@pytest.mark.parametrize(
+    "caption",
+    [
+        "1 500 ₽ за работу",
+        "1 500 ₽ за работу с материалами",
+        "1 500 ₽ за работу и запчасти, только работа",
+        "1 500 ₽ за работу по замене свечей, только работа",
+        "1 500 ₽ за работу в час, только работа",
+        "1 500 ₽ за работу/час, только работа",
+        "1 500 ₽ за работу?, только работа",
+        "1 500 руб. за работу..., только работа",
+        "1 500 руб. (за работу)?, только работа",
+        "до 1500 руб. за работу, без запчастей",
+        "1 500 ₽ за работу + 2 часа, только работа",
+        "1 500 ₽ за работу/1 ч., без запчастей",
+        "1 500 руб.. только работа",
+        "1 500 рублей.., без запчастей",
+    ],
+)
+def test_price_after_work_label_cannot_prove_scope_or_cancel_uncertainty(caption):
+    [price] = parse("Замена масла", caption)
+    assert price["price_rub"] == 1500
+    assert not (price["operation_name"] and price["labor_only"] and price["includes_parts"] is False)
+    times = parse("Замена масла", caption, "labor_times")
+    assert not any(row["operation_name"] for row in times)
+
+
+def test_price_after_work_label_does_not_move_a_qualification_between_subjects():
+    other = "замена свечей"
+    row = "Замена масла: 1 500 ₽ за работу с запчастями\nЗамена свечей: 2 500 ₽ за работу без запчастей"
+    prices = parse("Прайс", row, operations=[*OPERATIONS, {"normalized_name": other}])
+    assert [(p["operation_name"], p["price_rub"], p["labor_only"], p["includes_parts"]) for p in prices] == [
+        (OPERATION, 1500, False, True),
+        (other, 2500, True, False),
+    ]
