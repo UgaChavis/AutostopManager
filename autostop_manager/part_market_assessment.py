@@ -79,7 +79,7 @@ _CONDITION_MODIFIER = re.compile(
     r"действительно|really|quite|entirely|totally|как|like|as))*[\s\-‐‑‒–—−\"'«»()\[\]:]+\Z",
     re.IGNORECASE,
 )
-_CONDITION_CLAUSE = re.compile(r"[^;|!?]+")
+_OFFER_CLAUSE = re.compile(r"[^;|!?]+")
 _PACKAGING_SUBJECT = r"(?:упаковк|коробк)(?:а|и|е|у|ой|ою|ам|ами|ах)|packaging|packages?|box(?:es)?"
 _PACKAGING_BEFORE = re.compile(rf"(?<!\w)(?:{_PACKAGING_SUBJECT})(?!\w)[\s:–—-]*\Z", re.IGNORECASE)
 _PACKAGING_AFTER = re.compile(rf"\A[\s:–—-]*(?:{_PACKAGING_SUBJECT})(?!\w)", re.IGNORECASE)
@@ -129,9 +129,28 @@ def _brand_pattern(raw_brand: Any) -> str:
     return r"(?<![^\W_])" + r"[\s._/\\-]*".join(re.escape(token) for token in tokens) + r"(?![^\W_])"
 
 
-def _contains_brand(excerpt: str, raw_brand: Any) -> bool:
+def _brand_labels_reference(brand: re.Match[str], reference: re.Match[str]) -> bool:
+    separators = " :№#=()[]«»–—-"
+    if brand.end() <= reference.start():
+        gap = brand.string[brand.end() : reference.start()].lstrip(separators)
+        return not gap or bool(_EXPLICIT_ARTICLE_LABEL.fullmatch(gap))
+    if reference.end() <= brand.start():
+        return not brand.string[reference.end() : brand.start()].strip(separators)
+    return True
+
+
+def _contains_brand(excerpt: str, raw_brand: Any, *, reference: str | None = None) -> bool:
     pattern = _brand_pattern(raw_brand)
-    return bool(pattern and re.search(pattern, excerpt, re.IGNORECASE))
+    if not pattern:
+        return False
+    # In "Brembo P111 для Ford 1712024", Ford identifies only the reference.
+    references = (
+        [m for m in _ARTICLE_TOKEN.finditer(excerpt) if _normalize_article(m[0]) == reference] if reference else []
+    )
+    return any(
+        not any(_brand_labels_reference(brand, ref) for ref in references)
+        for brand in re.finditer(pattern, excerpt, re.IGNORECASE)
+    )
 
 
 def _integer_ruble_amount(amount: str) -> int | None:
@@ -310,7 +329,7 @@ def _condition(value: Any) -> str:
     return _CONDITION_ALIASES.get(_compact(value, limit=30).casefold(), "")
 
 
-def _condition_foreign_spans(excerpt: str, articles: set[str], brands: tuple[Any, ...]) -> list[tuple[int, int]]:
+def _foreign_article_spans(excerpt: str, articles: set[str], brands: tuple[Any, ...]) -> list[tuple[int, int]]:
     tokens = list(_ARTICLE_TOKEN.finditer(excerpt))
     known_spans = [token.span() for token in tokens if _normalize_article(token[0]) in articles]
     for brand in brands:
@@ -334,14 +353,18 @@ def _condition_foreign_spans(excerpt: str, articles: set[str], brands: tuple[Any
     return foreign
 
 
-def _condition_scope_text(excerpt: str, *, article: str, articles: set[str], brands: tuple[Any, ...]) -> str:
-    foreign_spans = _condition_foreign_spans(excerpt, articles, brands)
+def _offer_scope(excerpt: str, *, article: str, articles: set[str], brands: tuple[Any, ...]) -> tuple[str, str]:
+    foreign_spans = _foreign_article_spans(excerpt, articles, brands)
     scoped = list(excerpt)
-    target_scope = False
-    for clause in _CONDITION_CLAUSE.finditer(excerpt):
+    target_scope = None
+    heading_end = 0
+    for clause in _OFFER_CLAUSE.finditer(excerpt):
         if any(clause.start() <= start < clause.end() for start, _end in foreign_spans):
             target_scope = False
         elif _contains_article(clause[0], article):
+            # A separate heading ("Ford; 1712024") belongs only to the first product.
+            if target_scope is None:
+                heading_end = clause.start()
             target_scope = True
         elif any(_contains_article(clause[0], reference) for reference in articles):
             target_scope = False
@@ -350,12 +373,11 @@ def _condition_scope_text(excerpt: str, *, article: str, articles: set[str], bra
         # article is stated again. Cross references alone cannot start it.
         if not target_scope:
             scoped[clause.start() : clause.end()] = "\0" * len(clause[0])
-    return "".join(scoped)
+    own_text = "".join(scoped)
+    return excerpt[:heading_end] + own_text[heading_end:], own_text
 
 
-def _condition_supported(
-    excerpt: str, condition: str, *, article: str, articles: set[str], brands: tuple[Any, ...]
-) -> bool:
+def _condition_supported(excerpt: str, condition: str, *, articles: set[str], brands: tuple[Any, ...]) -> bool:
     if condition == "unknown":
         return True
     # Mask known identity spans using a non-whitespace separator, so a SKU or
@@ -365,7 +387,7 @@ def _condition_supported(
         brand_pattern = _brand_pattern(raw_brand)
         if brand_pattern:
             spans.extend(marker.span() for marker in re.finditer(brand_pattern, excerpt, re.IGNORECASE))
-    condition_text = list(_condition_scope_text(excerpt, article=article, articles=articles, brands=brands))
+    condition_text = list(excerpt)
     for start, end in spans:
         condition_text[start:end] = "\0" * (end - start)
     evidence_text = "".join(condition_text)
@@ -468,13 +490,12 @@ def _validated_observation(
         money_tokens=money_tokens,
     ):
         return None, _reject(index, "price_not_tied_to_article_in_source_excerpt")
-    if not _condition_supported(
-        excerpt,
-        condition,
-        article=article,
-        articles={article, target_article},
-        brands=(row.get("brand"), target_brand_name),
-    ):
+    articles = {article, target_article}
+    brands = (row.get("brand"), target_brand_name)
+    brand_text, condition_text = _offer_scope(excerpt, article=article, articles=articles, brands=brands)
+    if not _contains_brand(brand_text, brands[0], reference=target_article if kind == "analog" else None):
+        return None, _reject(index, "brand_not_in_source_excerpt")
+    if not _condition_supported(condition_text, condition, articles=articles, brands=brands):
         return None, _reject(index, "condition_not_in_source_excerpt")
     if kind == "original" and (article != target_article or (target_brand and brand != target_brand)):
         return None, _reject(index, "original_not_exact_target_match")
