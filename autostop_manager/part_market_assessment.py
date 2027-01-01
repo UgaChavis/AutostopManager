@@ -535,6 +535,11 @@ def _median_or_none(values: list[int]) -> int | float | None:
     return int(result) if isinstance(result, float) and result.is_integer() else result
 
 
+def _published_after_view(offer: dict[str, Any]) -> bool:
+    age = offer["page_age_days"]
+    return age is not None and age < offer["observed_age_days"]
+
+
 def _segments(offers: list[dict[str, Any]]) -> list[dict[str, Any]]:
     by_segment: dict[tuple[str, str, str], list[dict[str, Any]]] = defaultdict(list)
     for offer in offers:
@@ -551,7 +556,12 @@ def _segments(offers: list[dict[str, Any]]) -> list[dict[str, Any]]:
         median_eligible = condition != "unknown" and not mixed_skus
         median_offers = current_offers if median_eligible else []
         median_price = _median_or_none([int(offer["price_rub"]) for offer in median_offers])
-        freshness = {(str(offer["price_freshness"]), str(offer["observation_freshness"])) for offer in current_offers}
+        dates_reliable = all(
+            offer["price_freshness"] == "fresh"
+            and offer["observation_freshness"] == "recent"
+            and not _published_after_view(offer)
+            for offer in median_offers
+        )
         exclusion_reasons: dict[str, int] = {}
         if condition == "unknown" and segment_offers:
             exclusion_reasons["unknown_condition"] = len(segment_offers)
@@ -574,9 +584,7 @@ def _segments(offers: list[dict[str, Any]]) -> list[dict[str, Any]]:
                 "median_exclusion_reasons": exclusion_reasons,
                 "median_price_rub": median_price,
                 "median_available": median_price is not None,
-                "median_confidence": (
-                    "unavailable" if median_price is None else "medium" if freshness == {("fresh", "recent")} else "low"
-                ),
+                "median_confidence": "unavailable" if median_price is None else "medium" if dates_reliable else "low",
                 "min_price_rub": prices[0] if prices else None,
                 "max_price_rub": prices[-1] if prices else None,
                 "offers": segment_offers,
@@ -637,6 +645,14 @@ def assess_part_market(
     selected.sort(key=lambda row: int(row["observation_index"]))
     rejected.sort(key=lambda row: int(row["observation_index"]))
     segments = _segments(selected)
+    warnings = [
+        "Медиана показана только при трёх независимых источниках для одного артикула и бренда в одном сегменте.",
+        "Оценка не подтверждает применимость детали, наличие, закупочную стоимость или цену продажи.",
+    ]
+    conflicts = [str(row["observation_index"]) for row in selected if _published_after_view(row)]
+    if conflicts:
+        indices = ", ".join(conflicts)
+        warnings.append(f"Дата публикации позже даты просмотра. Сверьте даты в строках с индексами {indices}.")
     median_count = sum(1 for segment in segments if segment["median_available"])
     return {
         "ok": bool(selected) or not observations,
@@ -652,10 +668,7 @@ def assess_part_market(
         "rejected_observation_count": len(rejected),
         "segments": segments,
         "rejected_observations": rejected,
-        "warnings": [
-            "Медиана показана только при трёх независимых источниках для одного артикула и бренда в одном сегменте.",
-            "Оценка не подтверждает применимость детали, наличие, закупочную стоимость или цену продажи.",
-        ],
+        "warnings": warnings,
     }
 
 

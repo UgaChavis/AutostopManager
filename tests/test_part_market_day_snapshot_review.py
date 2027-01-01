@@ -143,3 +143,40 @@ def test_assessment_matches_a_single_utc_day(monkeypatch, after_calls):
         "published_ages": [offer["page_age_days"] for offer in segment["offers"]],
     }
     assert result == before or result == after, evidence
+
+
+@pytest.mark.parametrize(
+    ("published_age", "expect_conflict"),
+    [(0, True), (5, True), (6, False), (7, False), (None, False)],
+)
+def test_publication_after_view_warns_and_cannot_support_medium_confidence(monkeypatch, published_age, expect_conflict):
+    offers = _offers(observed_age=6, published_age=7)
+    offers[1]["published_at"] = (
+        (_BEFORE.date() - timedelta(days=published_age)).isoformat() if published_age is not None else None
+    )
+    result = _assess(monkeypatch, offers, _Clock(_BEFORE))
+    segment = _segment(result)
+    assert segment["median_price_rub"] == 2500
+    assert segment["median_input_offer_count"] == 4
+    assert segment["median_confidence"] == ("low" if expect_conflict or published_age is None else "medium")
+    conflicts = [s for s in result["warnings"] if "позже даты просмотра" in s]
+    assert bool(conflicts) is expect_conflict
+    if expect_conflict:
+        assert len(conflicts) == 1 and "1" in conflicts[0]
+
+
+def test_conflicting_dates_only_affect_selected_sources_in_their_segment(monkeypatch):
+    local = _offers(observed_age=1, published_age=1)
+    other = _offers(observed_age=1, published_age=1)
+    for row in other:
+        row["region"] = "Москва, Россия"
+    old = dict(local[0], observed_at=(_BEFORE.date() - timedelta(days=2)).isoformat())
+    other[0]["published_at"] = other[3]["published_at"] = _BEFORE.date().isoformat()
+    monkeypatch.setattr(market, "datetime", _Clock(_BEFORE))
+    result = market.assess_part_market(article="1712024", brand="Ford", observations=[old, *other, *local])
+    assert result["rejected_observations"] == [{"observation_index": 0, "code": "duplicate_source_in_segment"}]
+    assert _segment(result)["median_confidence"] == "medium"
+    national = next(s for s in result["segments"] if s["region_scope"] == "rf" and s["median_available"])
+    assert national["median_confidence"] == "low"
+    conflicts = [s for s in result["warnings"] if "позже даты просмотра" in s]
+    assert len(conflicts) == 1 and conflicts[0].endswith("1, 4.")
