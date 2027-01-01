@@ -64,6 +64,16 @@ _SIMPLE_OBJECTS = {
 }
 
 
+def operation_label(value: str) -> str:
+    """Use only whole-name aliases that preserve the action, part and qualifiers."""
+    text = " ".join(value.casefold().split())
+    if text in {"диагностика ходовой", "диагностика ходовой части"}:
+        return "диагностика подвески"
+    if text in {"поменять рулевую рейку", "заменить рулевую рейку"}:
+        return "замена рулевой рейки"
+    return text
+
+
 def _tokens(value: str) -> tuple[str, ...]:
     value = re.sub(r"[,/+&]", " и ", value.casefold().replace("ё", "е"))
     return tuple(_WORDS.get(word, word) for word in re.findall(r"[^\W_]+", value))
@@ -113,7 +123,7 @@ class OperationMatcher:
         cached = self._profiles.get(value)
         if cached is not None:
             return cached
-        tokens = _tokens(value)
+        tokens = _tokens(operation_label(value))
         # These phrases describe a labor-only price, not an excluded operation.
         text = " ".join(tokens)
         text = re.sub(r"\bбез (?:запчастей|деталей)\b|\bтолько работа\b", "", text)
@@ -155,6 +165,16 @@ class OperationMatcher:
         """Strict equality key retaining explicit qualifiers and complete scope."""
         profile = self._profile(value)
         return repr((profile.core, tuple(sorted(profile.qualifiers))) if profile.simple else profile.identity)
+
+    def may_include_removal_or_installation(self, work: str, step: str) -> bool:
+        """Flag a separate remove/install step on the same part for human review."""
+        main = self._profile(work).identity
+        extra = self._profile(step).identity
+        if len(main) < 2 or main[0] not in {"замена", "ремонт"} or not extra:
+            return False
+        if extra[:3] == ("снятие", "и", "установка"):
+            return main[1:] == extra[3:]
+        return extra[0] in {"снятие", "установка"} and main[1:] == extra[1:]
 
     def matches(self, requested: str, observed: str) -> bool:
         left, right = self._profile(requested), self._profile(observed)

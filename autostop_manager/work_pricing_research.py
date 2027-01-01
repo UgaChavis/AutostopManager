@@ -485,6 +485,34 @@ def legacy_work_evidence_row(row: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _price_list_label(raw: str) -> str:
+    """Recognize familiar price-list entries without changing the work being requested."""
+    text = _clean_text(raw).casefold()
+    if "опорн" in text and any(token in text for token in ("подшип", "стойк", "амортиз")):
+        return "замена опорных подшипников передних стоек"
+    if "рычаг" in text and any(token in text for token in ("перед", "сайлент", "перепресс")):
+        return "замена передних рычагов с перепрессовкой сайлентблоков"
+    if "вентил" in text and any(token in text for token in ("радиатор", "кассет", "охлажд")):
+        return "замена кассеты вентиляторов радиатора"
+    if "пыльник" in text and "шрус" in text:
+        return "замена пыльника переднего ШРУС"
+    if "мехатрон" in text and any(token in text for token in ("dsg", "s tronic", "0am", "0cw", "02e", "0d9", "0gc")):
+        return "замена мехатроника DSG"
+    if "мехатрон" in text:
+        return "замена мехатроника КПП"
+    if "рейк" in text and any(token in text for token in ("рулев", "руль", "rack")):
+        return "замена рулевой рейки"
+    if "рейк" in text and any(token in text for token in ("помен", "замен", "сня", "установ")):
+        return "замена рулевой рейки"
+    if any(token in text for token in ("диагност", "провер", "scan", "скан")):
+        if any(token in text for token in ("ходов", "подвес")):
+            return "диагностика подвески"
+        if any(token in text for token in ("акпп", "кпп", "dsg", "короб", "transmission")):
+            return "диагностика трансмиссии"
+        return "диагностика"
+    return ""
+
+
 def collect_public_work_pricing_research(
     *,
     vehicle_context: dict[str, Any],
@@ -517,6 +545,10 @@ def collect_public_work_pricing_research(
     if labor_time_policy != "public_only":
         result["warnings"].append("Only public_only labor-time policy is supported in this implementation.")
 
+    # A shorter or different job can occur in a result. Keep its own label for
+    # comparison, without sending it as a query or pricing it as the user's work.
+    labels = dict.fromkeys(_price_list_label(op["input"]) for op in operations if op.get("input"))
+    observed_operations = [*operations, *({"normalized_name": label} for label in labels if label)]
     operation_matcher = OperationMatcher(vehicle_context)
     searches = 0
     for query_type, query_list in (("labor_prices", queries["labor_prices"]), ("labor_times", queries["labor_times"])):
@@ -547,7 +579,7 @@ def collect_public_work_pricing_research(
             rows_found = 0
             for row in search["results"]:
                 parsed, _ = parse_public_work_evidence(
-                    row, query, operations, query_type, operation_matcher=operation_matcher
+                    row, query, observed_operations, query_type, operation_matcher=operation_matcher
                 )
                 target = "quotes" if query_type == "labor_prices" else "labor_time_sample"
                 result[target].extend(legacy_work_evidence_row(item) for item in parsed)

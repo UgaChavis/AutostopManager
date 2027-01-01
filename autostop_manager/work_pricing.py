@@ -9,7 +9,7 @@ from typing import Any
 
 from .automotive_contracts import finite_number
 from .config import get_db_path
-from .work_operation_matching import OperationMatcher
+from .work_operation_matching import OperationMatcher, operation_label
 from .work_pricing_location import city_identity, pricing_region as _pricing_region
 from .work_pricing_research import (
     _legacy_city,
@@ -34,31 +34,6 @@ MAX_WORK_ITEM_CHARS = 240
 MAX_QUOTE_ROWS = 100
 MAX_LABOR_TIME_ROWS = 100
 LABOR_EXPERIENCE_SCHEMA = "autostop_service_labor_experience_v1"
-
-COMMON_OPERATION_WORDS = {
-    "замена",
-    "поменять",
-    "поменял",
-    "снять",
-    "снятие",
-    "установка",
-    "установить",
-    "ремонт",
-    "работа",
-    "работы",
-    "работ",
-    "по",
-    "и",
-    "или",
-    "перед",
-    "зад",
-    "лев",
-    "прав",
-    "передний",
-    "передняя",
-    "задний",
-    "задняя",
-}
 
 SAFETY_CONTEXT_BY_CATEGORY: dict[str, list[str]] = {
     "steering": ["vin_or_chassis", "exact_operation", "labor_only_public_quotes"],
@@ -190,40 +165,6 @@ def _operation_category(text: str) -> str:
     return "general"
 
 
-def _canonical_operation(raw: str) -> str:
-    text = _clean_text(raw)
-    if not text:
-        return ""
-    if "опорн" in text and any(token in text for token in ("подшип", "стойк", "амортиз")):
-        return "замена опорных подшипников передних стоек"
-    if "рычаг" in text and any(token in text for token in ("перед", "сайлент", "перепресс")):
-        return "замена передних рычагов с перепрессовкой сайлентблоков"
-    if "вентил" in text and any(token in text for token in ("радиатор", "кассет", "охлажд")):
-        return "замена кассеты вентиляторов радиатора"
-    if "пыльник" in text and "шрус" in text:
-        return "замена пыльника переднего ШРУС"
-    if "мехатрон" in text and any(token in text for token in ("dsg", "s tronic", "0am", "0cw", "02e", "0d9", "0gc")):
-        return "замена мехатроника DSG"
-    if "мехатрон" in text:
-        return "замена мехатроника КПП"
-    if "рейк" in text and any(token in text for token in ("рулев", "руль", "rack")):
-        return "замена рулевой рейки"
-    if "рейк" in text and any(token in text for token in ("помен", "замен", "сня", "установ")):
-        return "замена рулевой рейки"
-    if any(token in text for token in ("диагност", "провер", "scan", "скан")):
-        if any(token in text for token in ("ходов", "подвес")):
-            return "диагностика подвески"
-        if any(token in text for token in ("акпп", "кпп", "dsg", "короб", "transmission")):
-            return "диагностика трансмиссии"
-        return "диагностика"
-    return text
-
-
-def _significant_tokens(value: str) -> set[str]:
-    tokens = set(re.findall(r"[a-z0-9а-яё]{3,}", _clean_text(value)))
-    return {token for token in tokens if token not in COMMON_OPERATION_WORDS}
-
-
 def _load_labor_experience(path: Path | None = None) -> dict[str, Any] | None:
     """Read optional aggregates beside the persistent Manager database."""
 
@@ -251,33 +192,30 @@ def _find_labor_experience(
     operation_name: str,
     snapshot: dict[str, Any] | None,
     *,
+    matcher: OperationMatcher,
     limit: int = 3,
 ) -> list[dict[str, Any]]:
     if not snapshot:
         return []
-    canonical = _canonical_operation(operation_name)
-    operation_key = _normalize_key(canonical)
-    query_tokens = _significant_tokens(canonical)
-    matches: list[tuple[float, dict[str, Any]]] = []
+    operation_key = _normalize_key(operation_label(operation_name))
+    if not operation_key:
+        return []
+    identity = matcher.identity(operation_name)
+    matches: list[dict[str, Any]] = []
     for row in snapshot.get("labor_baselines") or []:
         if not isinstance(row, dict):
             continue
-        row_name = str(row.get("operation_name") or "")
-        row_canonical = _canonical_operation(row_name)
-        if row.get("operation_key") == operation_key or row_canonical == canonical:
-            score = 1.0
-        else:
-            row_tokens = _significant_tokens(row_canonical)
-            union = query_tokens | row_tokens
-            score = len(query_tokens & row_tokens) / len(union) if union else 0.0
-            if row.get("category") == _operation_category(canonical):
-                score += 0.1
-        if score >= 0.45:
-            match = dict(row)
-            match["match_score"] = round(min(score, 1.0), 3)
-            matches.append((score, match))
-    matches.sort(key=lambda item: (-item[0], -int(item[1].get("sample_count") or 0)))
-    return [row for _, row in matches[: max(0, limit)]]
+        # Aggregates may combine many jobs. Only the same work can influence a price.
+        # A legacy key can stand in for a missing label, never override a different job.
+        name = row.get("operation_name")
+        if name is None or name == "":
+            if row.get("operation_key") != operation_key:
+                continue
+        elif not isinstance(name, str) or matcher.identity(name) != identity:
+            continue
+        matches.append({**row, "match_score": 1.0})
+    matches.sort(key=lambda item: -int(item.get("sample_count") or 0))
+    return matches[: max(0, limit)]
 
 
 def _number_text_pattern(text: str, legacy_pattern: str) -> str | None:
@@ -388,7 +326,7 @@ def _normalize_quote(row: dict[str, Any]) -> dict[str, Any]:
         "source": source,
         "city_region": city_region,
         "operation_name": operation_name,
-        "normalized_operation": _canonical_operation(operation_name),
+        "normalized_operation": operation_label(operation_name),
         "price_rub": price,
         "includes_parts": includes_parts is True,
         "captured_at": captured_at,
@@ -530,7 +468,7 @@ def _normalize_labor_time_row(row: dict[str, Any]) -> dict[str, Any]:
         "source": source,
         "city_region": city_region,
         "operation_name": operation_name,
-        "normalized_operation": _canonical_operation(operation_name),
+        "normalized_operation": operation_label(operation_name),
         "hours": hours,
         "range_hours": hours_range,
         "captured_at": captured_at,
@@ -677,7 +615,7 @@ def _normalize_operations(work_items: list[str], complaint: str | None) -> tuple
         if identity in seen:
             continue
         seen.add(identity)
-        normalized_name = _canonical_operation(item)
+        normalized_name = operation_label(item)
         category = _operation_category(normalized_name or item)
         safety_flags = []
         if category in SAFETY_CONTEXT_BY_CATEGORY:
@@ -950,10 +888,11 @@ def _attach_internal_experience(
     estimate: dict[str, Any],
     operation: dict[str, Any],
     experience_snapshot: dict[str, Any] | None,
+    matcher: OperationMatcher,
 ) -> None:
-    operation_name = str(operation.get("normalized_name") or operation.get("input") or "")
-    matches = _find_labor_experience(operation_name, experience_snapshot, limit=3)
-    exact = matches[0] if matches and float(matches[0].get("match_score") or 0) >= 0.8 else None
+    operation_name = str(operation.get("input") or operation.get("normalized_name") or "")
+    matches = _find_labor_experience(operation_name, experience_snapshot, matcher=matcher)
+    exact = matches[0] if matches else None
     estimate["internal_experience"] = {
         "available": exact is not None,
         "matches": matches,
@@ -1049,7 +988,9 @@ def _finalize_evidence_confidence(
     }
 
 
-def _detect_overlap_adjustments(normalized_operations: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def _detect_overlap_adjustments(
+    normalized_operations: list[dict[str, Any]], matcher: OperationMatcher
+) -> list[dict[str, Any]]:
     adjustments: list[dict[str, Any]] = []
     seen: dict[str, str] = {}
     for operation in normalized_operations:
@@ -1075,6 +1016,15 @@ def _detect_overlap_adjustments(normalized_operations: list[dict[str, Any]]) -> 
             if left == right:
                 continue
             right_text = _clean_text(right)
+            if matcher.may_include_removal_or_installation(left, right):
+                adjustments.append(
+                    {
+                        "type": "possible_included_remove_install",
+                        "operations": [left, right],
+                        "action": "verify_remove_install_is_not_counted_twice",
+                    }
+                )
+                continue
             if "опорн" in left_text and any(token in right_text for token in ("стойк", "амортиз")):
                 adjustments.append(
                     {
@@ -1471,6 +1421,7 @@ def estimate_repair_work_cost(
                 estimate=estimate,
                 operation=operation,
                 experience_snapshot=experience_snapshot,
+                matcher=matcher,
             )
         except (TypeError, ValueError, OverflowError):
             if not ready_aggregate_used:
@@ -1501,7 +1452,7 @@ def estimate_repair_work_cost(
     ]
     invalid_quotes = [quote for quote in quote_sample if not quote.get("valid_input")]
     labor_summary = _labor_time_summary(normalized_operations, labor_time_sample, labor_time_analysis)
-    overlap_adjustments = _detect_overlap_adjustments(normalized_operations)
+    overlap_adjustments = _detect_overlap_adjustments(normalized_operations, matcher)
     next_actions = _pricing_next_actions(
         complaint_only=complaint_only,
         complaint=complaint,

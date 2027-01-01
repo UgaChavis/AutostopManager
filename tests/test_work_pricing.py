@@ -883,3 +883,119 @@ def test_restored_labor_quote_independence_prevents_single_source_price():
     assert result["russia_average_rub"] is None
     assert result["autostop_price_rub"] is None
     assert result["confidence"] == "low"
+
+
+@pytest.mark.parametrize(
+    ("requested", "historical"),
+    [
+        ("диагностика рулевой рейки", "замена рулевой рейки"),
+        ("снятие рулевой рейки", "замена рулевой рейки"),
+        ("замена пыльника заднего ШРУС", "замена пыльника переднего ШРУС"),
+        ("замена пыльника левого ШРУС", "замена пыльника правого ШРУС"),
+        ("замена переднего рычага", "замена передних рычагов с перепрессовкой сайлентблоков"),
+        ("замена мехатроника 0AM", "замена мехатроника 0GC"),
+        ("диагностика двигателя", "диагностика кондиционера"),
+        ("замена масляного насоса", "ремонт масляного насоса"),
+        ("замена передних колодок", "замена задних колодок"),
+        ("замена передних колодок", "замена колодок"),
+    ],
+)
+def test_history_must_match_the_requested_work_before_pricing(requested, historical):
+    row = {"operation_name": historical, "sample_count": 7, "recommended_anchor_rub": 8000}
+    result = estimate_repair_work_cost(
+        vehicle="DEMO",
+        work_items=[requested],
+        auto_research=False,
+        internal_experience_json={"labor_baselines": [row]},
+    )
+    estimate = result["operation_estimates"][0]
+    assert not estimate["internal_experience"]["matches"]
+    assert not estimate["internal_experience"]["applied_to_price"]
+    assert result["recommended_total_works_rub"] is None
+    assert result["normalized_operations"][0]["normalized_name"].casefold() == requested.casefold()
+    queries = result["research"]["search_queries"]
+    for group in ("labor_prices", "labor_times"):
+        assert queries[group] and all(
+            query.casefold().startswith(requested.casefold() + " ") for query in queries[group]
+        )
+
+
+def test_history_name_takes_priority_over_a_conflicting_key_and_larger_sample():
+    requested = "ремонт рулевой рейки"
+    wrong = {
+        "operation_name": "замена рулевой рейки",
+        "operation_key": "ремонт_рулевой_рейки",
+        "sample_count": 30,
+        "recommended_anchor_rub": 8000,
+    }
+    right = {"operation_name": "отремонтировать рулевую рейку", "sample_count": 3, "recommended_anchor_rub": 2300}
+    evidence = {
+        "work_items": [requested],
+        "vehicle_context": {"make": "DEMO"},
+        "observations": [],
+        "provided_aggregate": {"labor_baselines": [wrong, right]},
+    }
+    result = estimate_repair_work_cost(make="DEMO", work_items=[requested], price_evidence=evidence)
+    assert result["ok"] is True
+    history = result["operation_estimates"][0]["internal_experience"]
+    assert history["matches"] == [{**right, "match_score": 1.0}]
+    assert history["selected"] == {**right, "match_score": 1.0}
+    assert result["recommended_total_works_rub"] == 2300
+    assert "match_score" not in right
+
+
+def test_historical_price_cannot_turn_removal_into_replacement_or_change_market_price():
+    items = ["снятие рулевой рейки", "замена рулевой рейки"]
+    prices = [_quote(f"demo-{i}", 1000, operation=items[0]) for i in range(3)]
+    row = {"operation_name": items[1], "sample_count": 5, "recommended_anchor_rub": 8000}
+    result = estimate_repair_work_cost(
+        vehicle="DEMO",
+        work_items=items,
+        quotes_json=prices,
+        auto_research=False,
+        internal_experience_json={"labor_baselines": [row]},
+    )
+    assert [o["normalized_name"] for o in result["normalized_operations"]] == items
+    assert [change["type"] for change in result["overlap_adjustments"]] == ["possible_included_remove_install"]
+    assert any("пересечения" in action for action in result["next_actions"])
+    first, second = result["operation_estimates"]
+    assert first["recommended_price_rub"] == first["autostop_price_rub"] == 1500
+    assert first["recommendation_basis"] == "public_market_only"
+    assert not first["internal_experience"]["available"]
+    assert second["recommended_price_rub"] == 8000
+
+
+def test_matching_historical_aliases_stay_single_and_key_only_requires_exact_name():
+    data = {
+        "labor_baselines": [
+            {"operation_name": "диагностика подвески", "sample_count": 4, "recommended_anchor_rub": 1000},
+            {"operation_key": "замена_рулевой_рейки", "sample_count": 4, "recommended_anchor_rub": 7200},
+        ]
+    }
+    result = estimate_repair_work_cost(
+        vehicle="DEMO",
+        work_items=["диагностика ходовой", "диагностика подвески", "поменять рулевую рейку"],
+        auto_research=False,
+        internal_experience_json=data,
+    )
+    assert len(result["normalized_operations"]) == 2
+    assert result["recommended_total_works_rub"] == 8200
+    assert not result["overlap_adjustments"]
+
+
+@pytest.mark.parametrize(
+    ("extra", "warn"),
+    [
+        ("снятие и установка рулевой рейки", True),
+        ("демонтаж рулевой рейки", True),
+        ("установка рулевой рейки", True),
+        ("установка рулевой колонки", False),
+        ("проверка рулевой рейки", False),
+    ],
+)
+def test_preserving_work_scope_keeps_the_remove_install_warning(extra, warn):
+    result = estimate_repair_work_cost(
+        vehicle="DEMO", work_items=[extra, "ремонт рулевой рейки"], auto_research=False, use_internal_experience=False
+    )
+    assert len(result["normalized_operations"]) == 2
+    assert bool(result["overlap_adjustments"]) is warn
