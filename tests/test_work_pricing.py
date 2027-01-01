@@ -486,6 +486,38 @@ def test_public_labor_time_layer_adds_cross_check_without_changing_price_formula
     assert result["operation_estimates"][0]["labor_time_analysis"]["average_hours"] == 3.75
 
 
+@pytest.mark.parametrize(
+    ("city", "average", "multiplier", "expected"),
+    [
+        ("Санкт-Петербург", 2999, 1.15, 3400),
+        ("Санкт-Петербург", 3000, 1.15, 3500),
+        ("Санкт-Петербург", 3001, 1.15, 3500),
+        ("Санкт-Петербург", 7000, 1.15, 8100),
+        ("Санкт-Петербург", 11000, 1.15, 12700),
+        ("Красноярск", 2999, 1.45, 4300),
+        ("Красноярск", 3000, 1.45, 4400),
+        ("Красноярск", 3001, 1.45, 4400),
+    ],
+)
+def test_regional_markup_rounds_exact_half_steps_up(city, average, multiplier, expected):
+    result = estimate_repair_work_cost(
+        vehicle="SYNTHETIC sedan",
+        city=city,
+        work_items=["замена свечей"],
+        quotes_json=[
+            _quote(f"synthetic-{i}", average + delta, operation="замена свечей", city=city)
+            for i, delta in enumerate((-100, 0, 100))
+        ],
+        auto_research=False,
+        use_internal_experience=False,
+    )
+    operation = result["operation_estimates"][0]
+    assert operation["market_average_rub"] == average
+    assert operation["pricing_formula"]["multiplier"] == multiplier
+    assert operation["autostop_price_rub"] == result["autostop_price_rub"] == expected
+    assert result["recommended_total_works_rub"] == expected
+
+
 def test_saint_petersburg_market_is_used_only_when_krasnoyarsk_has_fewer_than_three_quotes():
     result = estimate_repair_work_cost(
         vehicle="Toyota Camry",

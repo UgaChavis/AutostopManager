@@ -23,8 +23,8 @@ from .work_pricing_research import (
 )
 
 ROUNDING_STEP_RUB = 100
-KRASNOYARSK_MARKUP = 1.45
-SAINT_PETERSBURG_MARKUP = 1.15
+KRASNOYARSK_PRICE_PERCENT = 145
+SAINT_PETERSBURG_PRICE_PERCENT = 115
 AUTOSTOP_LABOR_RATE_RUB_PER_HOUR = 4_000
 MIN_CONFIDENT_QUOTES = 3
 MIN_INDEPENDENT_QUOTE_SOURCES = 2
@@ -578,6 +578,15 @@ def _round_to_100(value: float | int | None) -> int | None:
     return int(rounded) if rounded is not None else None
 
 
+def _market_price(average_rub: int, price_percent: int) -> int | None:
+    # Keep the markup in whole kopecks until rounding. 3000 * 1.15 in binary
+    # falls just below 3450 and would round down instead of up.
+    kopecks = average_rub * price_percent
+    step = 100 * ROUNDING_STEP_RUB
+    rounded = ((kopecks + step // 2) // step) * ROUNDING_STEP_RUB
+    return rounded if finite_number(rounded) is not None else None
+
+
 def _outlier_filter(quotes: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     if len(quotes) < 5:
         return quotes, []
@@ -725,13 +734,13 @@ def _operation_estimate(
     alternate_region = "saint_petersburg" if target_region == "krasnoyarsk" else "krasnoyarsk"
     region_preference = (target_region, alternate_region)
     regional_methods = {
-        "krasnoyarsk": ("krasnoyarsk_market_mean", KRASNOYARSK_MARKUP),
-        "saint_petersburg": ("saint_petersburg_market_mean", SAINT_PETERSBURG_MARKUP),
+        "krasnoyarsk": ("krasnoyarsk_market_mean", KRASNOYARSK_PRICE_PERCENT),
+        "saint_petersburg": ("saint_petersburg_market_mean", SAINT_PETERSBURG_PRICE_PERCENT),
     }
 
     selected_region: str | None = None
     selected_method: str | None = None
-    selected_multiplier: float | None = None
+    selected_percent: int | None = None
     for region in region_preference:
         source_count = _source_count(regional_samples[region]["valid_quotes"])
         if (
@@ -739,7 +748,7 @@ def _operation_estimate(
             and source_count >= MIN_INDEPENDENT_QUOTE_SOURCES
         ):
             selected_region = region
-            selected_method, selected_multiplier = regional_methods[region]
+            selected_method, selected_percent = regional_methods[region]
             break
 
     selected_quotes = regional_samples[selected_region]["valid_quotes"] if selected_region else []
@@ -753,8 +762,8 @@ def _operation_estimate(
     weak_average = round(sum(weak_prices) / len(weak_prices)) if weak_prices else None
     market_average = round(sum(selected_prices) / len(selected_prices)) if selected_prices else None
     autostop_price = (
-        _round_to_100(market_average * selected_multiplier)
-        if market_average is not None and selected_multiplier is not None
+        _market_price(market_average, selected_percent)
+        if market_average is not None and selected_percent is not None
         else None
     )
 
@@ -802,7 +811,7 @@ def _operation_estimate(
         "price_qualifier": "estimate" if autostop_price is not None else None,
         "pricing_formula": {
             "basis": "arithmetic_mean(selected_city_labor_only_quotes_after_outlier_filter)",
-            "multiplier": selected_multiplier,
+            "multiplier": selected_percent / 100 if selected_percent is not None else None,
             "methods_combined": False,
         },
         "russia_average_rub": market_average,
@@ -1642,11 +1651,11 @@ def estimate_repair_work_cost(
             "methods_combined": False,
             "krasnoyarsk_market": {
                 "basis": "arithmetic_mean(3+_comparable_labor_only_quotes_after_outlier_filter)",
-                "markup_multiplier": KRASNOYARSK_MARKUP,
+                "markup_multiplier": KRASNOYARSK_PRICE_PERCENT / 100,
             },
             "saint_petersburg_market": {
                 "basis": "arithmetic_mean(3+_comparable_labor_only_quotes_after_outlier_filter)",
-                "markup_multiplier": SAINT_PETERSBURG_MARKUP,
+                "markup_multiplier": SAINT_PETERSBURG_PRICE_PERCENT / 100,
             },
             "public_labor_hours": {
                 "basis": "valid_public_labor_hours",
