@@ -355,13 +355,30 @@ def _hours_from_text(text: str) -> list[tuple[float, float]]:
     return values[:3]
 
 
+_CITY_NAME = r"(?:красноярск[еау]?|санкт[ ‐‑–-]петербург[еау]?|спб)"
+_CITY_MENTION = re.compile(rf"(?<![\w‐‑-]){_CITY_NAME}(?![\w‐‑-])", re.I)
+_CITY_EXCLUSION = re.compile(
+    r"\b(?:не(?: (?:обслуживаем|работаем|действует))?|кроме|исключая|без|за исключением|вне|за пределами"
+    r"|вблизи|возле|около|рядом с|под) (?:(?:в|по|для|из) )?(?:г\. *|г |город(?:[аеу])? )?$",
+    re.I,
+)
+_LIST_BEFORE_CITY = re.compile(r"(?:/ *|\b[А-ЯЁ][а-яёА-ЯЁ-]+ (?:и|или) (?:в )?)$")
+_LIST_AFTER_CITY = re.compile(r" */| (?:и|или) (?:в )?(?:[А-ЯЁ]|кра[йея]\b|област[ьи]\b)")
+
+
 def _observed_city(snippet: str) -> str:
-    cities = []
-    if re.search(r"\bкрасноярск\w*", snippet, re.I):
-        cities.append("Красноярск")
-    if re.search(r"\b(?:санкт[- ]петербург\w*|спб)\b", snippet, re.I):
-        cities.append("Санкт-Петербург")
-    return cities[0] if len(cities) == 1 else ""
+    """Keep a single positive city mention. A list cannot locate a shared price."""
+    cities = set()
+    for match in _CITY_MENTION.finditer(snippet):
+        start = match.start()
+        before = snippet[max(0, start - 80) : start]
+        if _LIST_BEFORE_CITY.search(before) or _LIST_AFTER_CITY.match(snippet, match.end()):
+            return ""
+        if _CITY_EXCLUSION.search(before):
+            continue
+        name = match.group().casefold()
+        cities.add("Красноярск" if name.startswith("красноярск") else "Санкт-Петербург")
+    return cities.pop() if len(cities) == 1 else ""
 
 
 def parse_public_work_evidence(
@@ -877,7 +894,7 @@ def _metadata_spans(text: str) -> list[tuple[int, int]]:
     spans.extend(
         match.span()
         for match in re.finditer(
-            r"(?<!\w)(?:(?:г\.?\s+)?(?:красноярск(?:е|а|у|ом)?|санкт[- ]петербург(?:е|а|у|ом)?|спб)"
+            rf"(?<!\w)(?:(?:г\.?\s+)?{_CITY_NAME}"
             r"|(?:стоимость|цена)(?:\s+работы)?|норматив\s+времени)(?!\w)",
             text,
             flags=re.I,

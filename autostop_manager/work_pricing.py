@@ -90,11 +90,18 @@ def _normalize_key(value: str | None) -> str:
 
 
 def _pricing_region(value: str | None) -> str | None:
-    text = _clean_text(value)
-    if "краснояр" in text or "krasnoyarsk" in text:
+    """Require a city label. A street, a region or a list is not a local quote."""
+    labels = [part.strip() for part in _clean_text(value).split(",")]
+    countries = {"рф", "россия", "российская федерация", "russia", "ru"}
+    places = [part for part in labels if part not in countries]
+    territory = {"красноярский край", "krasnoyarsk krai"}
+    cities = [part for part in places if part not in territory]
+    if len(cities) != 1:
+        return None
+    city = re.sub(r"^(?:г\. *|г |город )", "", cities[0])
+    if city in {"красноярск", "krasnoyarsk"}:
         return "krasnoyarsk"
-    compact = re.sub(r"[^a-zа-яё]+", "", text)
-    if "санктпетербург" in compact or compact == "спб" or "saintpetersburg" in compact or "stpetersburg" in compact:
+    if len(places) == 1 and re.fullmatch(r"спб|санкт[ _‐‑–-]?петербург|(?:saint|st\.?)[ _‐‑–-]?petersburg", city):
         return "saint_petersburg"
     return None
 
