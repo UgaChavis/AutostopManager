@@ -446,6 +446,50 @@ def test_assessment_never_uses_a_money_suffix_as_the_full_ruble_price(money_text
 
 
 @pytest.mark.parametrize(
+    "price_label",
+    [
+        "Первый взнос 1 500 ₽",
+        "Аванс: «1 500 руб.»",
+        "Предоплата в размере 1500 руб.",
+        "Задаток — 1500 ₽",
+        "Доплата 1500 ₽",
+        "4 платежа по 1 500 ₽",
+        "Рассрочка по 1500₽",
+        "Скидка 1 500 рублей",
+        "Сэкономьте 1500 ₽",
+        "Стоимость доставки: 1 500 ₽",
+        "Цена доставки — 1 500 ₽",
+        "1 500 ₽ за работу без запчастей",
+        "1 500 ₽ раз в неделю",
+        "Установка 1 500 ₽",
+        "1 500 ₽ (первоначальный взнос)",
+        "1500 ₽ за доставку",
+        "1 500 ₽/нед.",
+        "1 500 ₽ в день",
+        "примерно 1 500 ₽",
+        "Ориентировочная цена 1500 ₽",
+        "1 500 ₽ и выше",
+        "Цена 1 500 ₽?",
+        "Цена (1 500 ₽)?",
+    ],
+)
+def test_partial_or_uncertain_price_cannot_supply_third_market_offer(price_label):
+    rows = [
+        _observation(source=f"Synthetic {i}", host=f"parts-{i}.example", price_rub=price)
+        for i, price in enumerate((8900, 12300, 1500))
+    ]
+    rows[2]["source_excerpt"] = f"Ford 1712024 новый, {price_label}"
+
+    result = assess_part_market(article="1712024", brand="Ford", observations=rows)
+
+    assert result["accepted_offer_count"] == 2
+    assert result["rejected_observations"] == [{"observation_index": 2, "code": "price_not_in_source_excerpt"}]
+    segment = _segment(result, "original", "new", "krasnoyarsk")
+    assert segment["median_price_rub"] is None
+    assert (segment["min_price_rub"], segment["max_price_rub"]) == (8900, 12300)
+
+
+@pytest.mark.parametrize(
     "other_money",
     [
         "99,50 ₽",
@@ -460,6 +504,10 @@ def test_assessment_never_uses_a_money_suffix_as_the_full_ruble_price(money_text
         "1 рубль",
         "от 50 ₽",
         "50 ₽ в месяц",
+        "Аванс 50 ₽",
+        "50 ₽ (доставка)",
+        "около 50 ₽",
+        "50 ₽?",
         "99:50 ₽",
     ],
 )
@@ -489,6 +537,16 @@ def test_assessment_does_not_hide_an_unsupported_money_amount_beside_a_valid_pri
         "Ford 1712024 новый цена 5\u202f000 RUB",
         "Ford 1712024 новый цена 5000,00 ₽",
         "Ford 1712024 новый цена 5000 ₽/шт.",
+        "Ford 1712024 новый, цена со скидкой 5000 ₽",
+        "Ford 1712024 новый, после скидки 5000 ₽",
+        "Ford 1712024 новый, без предоплаты 5000 ₽",
+        "Ford 1712024 новый, без залога 5000 ₽",
+        "Ford 1712024 новый с доставкой 5000 ₽",
+        "Ford 1712024 новый цена 5000 ₽, доставка завтра",
+        "Ford 1712024 новый, цена 5000 ₽ в день заказа",
+        "Ford 1712024 новый цена 5000 ₽, предоплата 20%",
+        "Ford 1712024 новый цена 5000 ₽ + доставка",
+        "Ford 1712024 новый цена 5000 ₽. Есть в наличии?",
         "Ford 1712024 новый цена 5000 ₽ до конца месяца",
         "Ford 1712024 новый от производителя цена 5000 руб.",
         "Ford 1712024 новый цена 5 000.00 р.",

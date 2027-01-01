@@ -24,13 +24,37 @@ _PRICE_IN_RUB = re.compile(
     r"(?:[\s.,:/'’‘\\\-−–—]+\d[\w]*)*[.,]?)\s*(?:₽|руб(?:\.|лей|ля|ль)?|р\.?|rub)(?!\w)",
     re.IGNORECASE,
 )
+# Match the label next to this amount only. A discount, instalment or delivery
+# charge can look like a complete price even when it is the only sum on the page.
+_PRICE_PERIOD = r"(?:день|сут(?:ки)?|нед(?:елю)?|мес(?:яц)?|квартал|год|day|week|mo(?:nth)?|year)"
+_PRICE_ESTIMATE = r"(?:примерно|приблизительно|прибл\.|около|порядка|ориентир|ориентировочно)"
+_SERVICE_CHARGE = r"за\s+(?:доставку|монтаж|установку|работу)"
+_PARTIAL_PRICE_LABEL = (
+    r"(?:аванс|предоплата|задаток|залог|доплата|(?:(?:первый|первоначальный)\s+)?взнос"
+    r"|(?:первый\s+)?плат[её]ж|рассрочка|скидка|экономия|выгода|бонус|к[еэ]шб[еэ]к"
+    r"|доставка|монтаж|установка|работа)"
+)
 _NON_EXACT_PRICE_BEFORE = re.compile(
-    r"(?:[<>≤≥≈~]=?|(?<!\w)(?:от|до|начиная\s+с|не\s+(?:менее|более)|from|up\s+to|"
-    r"ежемесячный\s+плат[её]ж|в\s+месяц)\s*[:=]?)\s*[(«\[]?\s*\Z",
+    r"(?:[<>≤≥≈~]=?|(?<!\w)(?:от|до|начиная\s+с|не\s+(?:менее|более|дороже|дешевле)|менее|более|меньше|больше"
+    rf"|from|up\s+to|{_PRICE_ESTIMATE}|в\s+районе|в\s+{_PRICE_PERIOD}|{_SERVICE_CHARGE}"
+    r"|(?:примерная|ориентировочная|приблизительная|предварительная)\s+(?:цена|стоимость)"
+    r"|(?:плат[её]ж(?:а|ей|и)|частями|в\s+рассрочку)\s+по"
+    r"|(?:сумма|размер)\s+(?:аванса|предоплаты|задатка|залога|доплаты|скидки)"
+    r"|(?:цена|стоимость)\s+(?:доставки|монтажа|установки|работы)"
+    r"|доставка\s+(?:по\s+городу|курьером|за)|сэкономьте|доплатить(?:\s+ещ[её])?"
+    rf"|{_PARTIAL_PRICE_LABEL}(?:\s+(?:в\s+размере|по|на|за\s+комплект))?)\s*[:=–—-]?)\s*[(«\[]?\s*\Z",
     re.IGNORECASE,
 )
-_MONTHLY_PRICE_AFTER = re.compile(
-    r"\.?\s*(?:(?:/|в\s+|за\s+)\s*(?:мес(?:яц)?|mo(?:nth)?)|ежемесячно|per\s+month)(?!\w)",
+_NON_EXACT_PRICE_AFTER = re.compile(
+    r"\.?\s*(?:"
+    rf"(?:(?:(?:в\s+рассрочку|раз)\s+)?(?:/|в\s+|за\s+|per\s+)\s*{_PRICE_PERIOD}"
+    r"(?!\s+(?:заказа|покупки|оплаты|распродажи|доставки|получения)\b)"
+    r"|ежедневно|еженедельно|ежемесячно|ежеквартально|ежегодно"
+    r"|каждый\s+(?:день|месяц|год)|каждые\s+\d+\s+(?:дня|дней|недели|недель|месяца|месяцев)"
+    rf"|{_SERVICE_CHARGE}|или\s+дешевле|и\s+выше)(?!\w)"
+    r"|(?:/\s*шт\.?\s*)?[)»\](]?\s*\?"
+    rf"|(?:[(\[–—-]\s*)?(?:{_PARTIAL_PRICE_LABEL}|скидки|{_PRICE_ESTIMATE}"
+    r"|в\s+качестве\s+(?:аванса|задатка|залога|предоплаты))(?=\s*(?:[)\],.;!?]|\Z)))",
     re.IGNORECASE,
 )
 _WHOLE_RUBLE_AMOUNT = re.compile(r"(?P<whole>\d{1,3}(?: \d{3})+|\d+)(?:[.,](?P<fraction>\d{1,2}))?\Z")
@@ -184,7 +208,7 @@ def _money_tokens(excerpt: str, *, allowed_articles: set[str]) -> list[tuple[int
                     price = remainder_price
         # Unsupported amounts remain evidence of ambiguity next to a valid
         # price; never silently discard a fractional or negative money token.
-        if _NON_EXACT_PRICE_BEFORE.search(excerpt[:start]) or _MONTHLY_PRICE_AFTER.match(excerpt, match.end()):
+        if _NON_EXACT_PRICE_BEFORE.search(excerpt[:start]) or _NON_EXACT_PRICE_AFTER.match(excerpt, match.end()):
             price = None
         prices.append((start, price))
     return prices
