@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
-from contextlib import closing
+from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -1390,15 +1390,10 @@ def test_progress_extends_only_the_unexpired_running_lease(inbox: TelegramInbox,
         inbox.progress(job_id=job["job_id"], lease=job["lease"])
 
 
-@pytest.mark.parametrize("action", ["progress", "intent"])
-def test_lease_expiring_while_waiting_to_write_blocks_progress_and_intent(
-    inbox: TelegramInbox, clock: Clock, action: str
-) -> None:
-    inbox.record(1, 1)
-    job = running(inbox)
-    if action == "intent":
-        key = inbox.reserve_effect(**guard(job), kind="result", text_sha256="a" * 64, peer_id=1, reply_to_message_id=1)
+@contextmanager
+def deadline_during_write(inbox: TelegramInbox, clock: Clock, job: dict[str, Any]):
     before = inbox.read_job(job["job_id"])
+    thread = inbox.read_peer_thread(job["job_id"])
     generation = inbox.generation
     clock.value = datetime.fromisoformat(job["deadline_at"]) - timedelta(seconds=1)
 
@@ -1409,14 +1404,58 @@ def test_lease_expiring_while_waiting_to_write_blocks_progress_and_intent(
     inbox._db.set_trace_callback(reach_deadline)
     try:
         with pytest.raises(InboxError, match="inbox_execution_deadline"):
-            if action == "intent":
-                inbox.mark_effect_intent(key)
-            else:
-                inbox.progress(job_id=job["job_id"], lease=job["lease"])
+            yield
     finally:
         inbox._db.set_trace_callback(None)
     assert inbox.generation == generation
     assert inbox.read_job(job["job_id"]) == before
+    assert inbox.read_peer_thread(job["job_id"]) == thread
+
+
+@pytest.mark.parametrize("action", ["prepare", "bind", "start"])
+def test_expiring_lease_cannot_prepare_or_start_peer_thread(inbox: TelegramInbox, clock: Clock, action: str) -> None:
+    inbox.record(1, 1)
+    job = claim(inbox)
+    arguments = guard(job)
+    if action == "prepare":
+        with deadline_during_write(inbox, clock, job):
+            inbox.prepare_peer_thread(**arguments)
+        return
+    mapping = inbox.prepare_peer_thread(**arguments)
+    bind = {**arguments, "thread_id": "thread-1", "creation_key": mapping["creation_key"]}
+    if action == "bind":
+        with deadline_during_write(inbox, clock, job):
+            inbox.bind_peer_thread(**bind)
+        return
+    inbox.bind_peer_thread(**bind)
+    with deadline_during_write(inbox, clock, job):
+        inbox.start_intent(**arguments, thread_id="thread-1")
+
+
+@pytest.mark.parametrize("action", ["progress", "intent", "refresh", "reserve", "history", "reconcile"])
+def test_lease_expiring_while_waiting_to_write_blocks_job_changes(
+    inbox: TelegramInbox, clock: Clock, action: str
+) -> None:
+    inbox.record(1, 10)
+    job = running(inbox)
+    effect = {**guard(job), "kind": "result", "text_sha256": "a" * 64, "peer_id": 1, "reply_to_message_id": 10}
+    if action in {"intent", "refresh"}:
+        key = inbox.reserve_effect(**effect)
+    if action == "reconcile":
+        inbox.observe_outgoing(1, 5, native_origin="unresolved")
+    with deadline_during_write(inbox, clock, job):
+        if action == "intent":
+            inbox.mark_effect_intent(key)
+        elif action == "progress":
+            inbox.progress(job_id=job["job_id"], lease=job["lease"])
+        elif action == "refresh":
+            inbox.refresh_job(**guard(job))
+        elif action == "reserve":
+            inbox.reserve_effect(**effect)
+        else:
+            inbox.observe_outgoing(
+                1, 5, history_job_id=job["job_id"], history_lease=job["lease"], history_revision=job["revision"]
+            )
 
 
 def test_schema7_migrates_active_slot_and_rejects_old_writer(tmp_path: Path, clock: Clock, monkeypatch) -> None:

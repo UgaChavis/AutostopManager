@@ -634,13 +634,24 @@ class TelegramInbox:
         return int(self._meta("generation"))
 
     @contextmanager
-    def _write(self, *, changed_only: bool = False, startup: bool = False, verify_only: bool = False) -> Iterator[None]:
+    def _write(
+        self,
+        *,
+        changed_only: bool = False,
+        startup: bool = False,
+        verify_only: bool = False,
+        execution_job: sqlite3.Row | None = None,
+    ) -> Iterator[None]:
         if self._startup_writing:
             yield
             return
         try:
             with self._db:
                 self._db.execute("BEGIN IMMEDIATE")
+                # The single writer already checked the job. Time can still advance
+                # while SQLite waits for the lock. Delivery readback is independent.
+                if execution_job is not None:
+                    self._require_execution_deadline(execution_job)
                 before = self._db.total_changes
                 self._startup_writing = startup
                 try:
@@ -1605,6 +1616,7 @@ class TelegramInbox:
         """
         _positive(peer_id, "inbound_peer_invalid")
         _positive(message_id, "inbound_message_invalid")
+        job = None
         historical = False
         if any(value is not None for value in (history_job_id, history_lease, history_revision)):
             if (
@@ -1650,7 +1662,7 @@ class TelegramInbox:
             # A new pending send cannot change an already known human message.
             if existing[0] == origin or (existing[0] == "human" and origin != "agent"):
                 return str(existing[0])
-            with self._write():
+            with self._write(execution_job=job):
                 self._db.execute(
                     "UPDATE outgoing_observations SET origin=? WHERE peer_id=? AND message_id=?",
                     (origin, peer_id, message_id),
@@ -1658,7 +1670,7 @@ class TelegramInbox:
                 if (origin == "human" or changes_context) and not historical:
                     self._db.execute("UPDATE peers SET context_revision=context_revision+1 WHERE peer_id=?", (peer_id,))
             return origin
-        with self._write():
+        with self._write(execution_job=job):
             self._db.execute("INSERT OR IGNORE INTO peers(peer_id) VALUES (?)", (peer_id,))
             self._db.execute(
                 "INSERT INTO outgoing_observations VALUES (?,?,?,?)", (peer_id, message_id, self._now(), origin)
@@ -1819,6 +1831,9 @@ class TelegramInbox:
             raise InboxError("inbox_execution_paused")
         if job["execution_revision"] != int(self._meta("execution_revision")):
             raise InboxError("inbox_execution_stale")
+        return self._require_execution_deadline(job)
+
+    def _require_execution_deadline(self, job: sqlite3.Row) -> datetime:
         now = datetime.fromisoformat(self._now())
         if not job["manual_recovery"] and (
             job["deadline_at"] is None or datetime.fromisoformat(job["deadline_at"]) <= now
@@ -1941,7 +1956,7 @@ class TelegramInbox:
         if existing is not None:
             return {**existing, "created": False}
         key = secrets.token_urlsafe(32)
-        with self._write():
+        with self._write(execution_job=job):
             self._db.execute(
                 "INSERT INTO peer_threads(peer_id,thread_id,creation_key,state,revision) VALUES (?,NULL,?,'creating',1)",
                 (job["peer_id"], key),
@@ -2042,7 +2057,7 @@ class TelegramInbox:
             "SELECT 1 FROM peer_threads WHERE thread_id=? AND peer_id<>?", (thread_id, job["peer_id"])
         ).fetchone():
             raise InboxError("inbox_peer_thread_conflict")
-        with self._write():
+        with self._write(execution_job=None if effects_reviewed is True else job):
             self._db.execute(
                 "UPDATE peer_threads SET state=?,thread_id=?,revision=revision+1 WHERE peer_id=?",
                 ("ready" if materialized else "creating", thread_id, job["peer_id"]),
@@ -2242,7 +2257,7 @@ class TelegramInbox:
             or job["execution_proof"] is not None
         ):
             raise InboxError("inbox_peer_thread_conflict")
-        with self._write():
+        with self._write(execution_job=job):
             self._transition(job_id, "start_intent")
             self._db.execute("UPDATE jobs SET thread_id=? WHERE job_id=?", (thread_id, job_id))
             self._db.execute("UPDATE global_slot SET phase='start_intent' WHERE job_id=?", (job_id,))
@@ -2388,7 +2403,7 @@ class TelegramInbox:
                 if row["peer_id"] != job["peer_id"] or row["state"] != "open" or row["job_id"] not in {None, job_id}:
                     raise InboxError("inbox_context_coverage_invalid")
                 extra.append(row)
-        with self._write():
+        with self._write(execution_job=job):
             # A dry-run reservation is not an attempted external effect.  Once
             # the context is reread, retire only those harmless preparations;
             # attempted sends keep their original keys and uncertainty gates.
@@ -2461,7 +2476,7 @@ class TelegramInbox:
             return str(old["effect_key"])
         self._require_no_other_unknown_effects(job_id)
         key = "tgjob-" + hashlib.sha256(f"{job_id}:{kind}:{job['context_revision']}:{effect_slot}".encode()).hexdigest()
-        with self._write():
+        with self._write(execution_job=job):
             self._db.execute(
                 "INSERT INTO effects(effect_key,job_id,kind,context_revision,effect_slot,text_sha256,peer_id,"
                 "reply_to_message_id,created_at,event_coverage_sha256) VALUES (?,?,?,?,?,?,?,?,?,?)",
