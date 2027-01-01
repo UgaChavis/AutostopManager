@@ -473,16 +473,26 @@ def parse_public_work_evidence(
 
 def legacy_work_evidence_row(row: dict[str, Any]) -> dict[str, Any]:
     """Keep structured provenance while adapting the legacy source-string contract."""
-    source = row.get("source")
-    if not isinstance(source, dict):
+    origin = row.get("source")
+    if isinstance(origin, str) and origin:
         return row
-    return {
-        **row,
-        "source": source.get("primary_lineage") or source.get("provider") or "",
-        "evidence_source": source,
-        "captured_at": row.get("captured_at") or source.get("fetched_at"),
-        "public_source": row.get("public_source", source.get("provider") == "public_web"),
-    }
+    adapted = dict(row)
+    label = origin
+    if isinstance(origin, dict):
+        label = origin.get("primary_lineage")
+        if label is None or label == "":
+            label = origin.get("provider")
+        adapted["evidence_source"] = origin
+        adapted["captured_at"] = row.get("captured_at") or origin.get("fetched_at")
+        adapted["public_source"] = row.get("public_source", origin.get("provider") == "public_web")
+    if label is None or label == "":
+        label = row.get("source_name")
+    # Adapting twice must not turn a malformed label into a provider or an alias.
+    if not isinstance(label, str):
+        adapted.pop("source_name", None)
+        label = ""
+    adapted["source"] = label
+    return adapted
 
 
 def _price_list_label(raw: str) -> str:

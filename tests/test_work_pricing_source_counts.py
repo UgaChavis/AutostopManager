@@ -303,3 +303,84 @@ def test_public_collectors_keep_source_identity_when_values_differ(monkeypatch, 
     assert operation["labor_time_analysis"]["valid_count"] == 2
     assert actual["recommended_total_works_rub"] == 8000
     assert actual["autostop_price_rub"] is None
+
+
+@pytest.mark.parametrize("route", ROUTES)
+@pytest.mark.parametrize("form", ["source", "source_name", "lineage", "provider"])
+@pytest.mark.parametrize(
+    "values",
+    [
+        [123, 456, 789],
+        [True, False, True],
+        [["station-a"], ["station-b"], ["station-c"]],
+        [0.5, 1.5, 2.5],
+    ],
+)
+def test_non_text_source_cannot_supply_a_price_or_labor_sample(route, form, values):
+    prices = source_form([quote(value, 1000 + i * 100) for i, value in enumerate(values)], form)
+    times = source_form([time_row(value, 1 + i) for i, value in enumerate(values)], form)
+    before = deepcopy((prices, times))
+    result = estimate(quotes=prices, times=times, route=route)
+    assert before == (prices, times)
+    operation = result["operation_estimates"][0]
+    assert operation["sample"]["matched_valid_count"] == 0
+    assert len(operation["sample"]["invalid_quotes"]) == 3
+    assert all("missing_source" in row["reasons"] for row in operation["sample"]["invalid_quotes"])
+    assert result["autostop_price_rub"] is None and operation["market_region"] is None
+    hours = operation["labor_time_analysis"]
+    assert (hours["valid_count"], hours["invalid_count"], hours["source_count"]) == (0, 3, 0)
+    assert hours["average_hours"] is None
+
+
+@pytest.mark.parametrize("route", ROUTES)
+@pytest.mark.parametrize("form", ["lineage", "provider", "source_name"])
+def test_malformed_nested_source_cannot_become_a_new_provider(route, form):
+    values = [{"provider": f"ghost-{i}"} for i in range(2)]
+    prices = [quote("station", 900), *source_form([quote(v, 1000 + 100 * i) for i, v in enumerate(values)], form)]
+    times = [time_row("station", 1), *source_form([time_row(v, i + 2) for i, v in enumerate(values)], form)]
+    actual = estimate(quotes=prices, times=times, route=route)["operation_estimates"][0]
+    assert actual["sample"]["matched_valid_count"] == 1
+    assert actual["market_region"] is None
+    assert actual["weak_average_rub"] == 900
+    hours = actual["labor_time_analysis"]
+    assert (hours["source_count"], hours["valid_count"], hours["average_hours"]) == (1, 1, 1)
+
+
+@pytest.mark.parametrize("route", ROUTES)
+def test_string_source_and_missing_lineage_fallback_remain_available(route):
+    sources = [{"provider": "Station", "primary_lineage": None}, "123", "HTTP://example.test/Price"]
+    prices = [quote(source, 1100) for source in sources]
+    times = [time_row(source, 1) for source in sources]
+    actual = estimate(times=times, quotes=prices, route=route)["operation_estimates"][0]
+    assert actual["sample"]["source_count"] == 3
+    assert actual["labor_time_analysis"]["source_count"] == 3
+    assert actual["labor_time_analysis"]["confidence"] == "high"
+
+
+def test_wrong_source_type_does_not_overwrite_valid_textual_evidence():
+    prices = [quote("123", 1000), quote("a", 1100), quote("b", 1200), quote(123, 1000, includes_parts=True)]
+    for rows in (prices, prices[::-1]):
+        actual = estimate(quotes=rows, route="ready")["operation_estimates"][0]
+        assert actual["sample"]["matched_valid_count"] == 3
+        assert actual["sample"]["source_count"] == 3
+        assert actual["market_average_rub"] == 1100
+
+
+@pytest.mark.parametrize(
+    "origin",
+    [False, 0, 1, [], {"primary_lineage": 0, "provider": "fallback"}, {"provider": {"provider": "nested"}}],
+)
+def test_invalid_source_cannot_resurface_on_a_second_adaptation(origin):
+    row = quote(origin, 1000, source_name="fallback")
+    before = deepcopy(row)
+    adapted = research.legacy_work_evidence_row(row)
+    assert adapted["source"] == ""
+    assert research.legacy_work_evidence_row(adapted) == adapted
+    assert pricing._normalize_quote(adapted)["reasons"] == ["missing_source"]
+    assert row == before
+
+
+@pytest.mark.parametrize("origin", ["", None])
+def test_missing_source_can_use_a_textual_alias(origin):
+    row = quote(origin, 1000, source_name="Station")
+    assert pricing._normalize_quote(row)["source"] == "Station"

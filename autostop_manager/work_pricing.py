@@ -56,8 +56,8 @@ def _source_count(rows: list[dict[str, Any]]) -> int:
     """Fold source labels while preserving explicit scheme:// URI identities."""
     sources: set[str] = set()
     for row in rows:
-        source = str(row.get("source") or "").strip()
-        if source:
+        source = row.get("source")
+        if isinstance(source, str) and source.strip():
             sources.add(_source_identity(source, normalize_whitespace=True))
     return len(sources)
 
@@ -310,7 +310,7 @@ def _labor_time_rows(source_json: Any) -> list[dict[str, Any]]:
 
 def _normalize_quote(row: dict[str, Any]) -> dict[str, Any]:
     row = legacy_work_evidence_row(row)
-    source = str(row.get("source") or row.get("source_name") or "").strip()
+    source = row["source"].strip()
     city_region = _legacy_city(row)
     operation_name = str(row.get("operation_name") or row.get("operation") or row.get("work_item") or "").strip()
     includes_parts = _parse_bool(row.get("includes_parts"))
@@ -453,7 +453,7 @@ def _coerce_first_hours(*values: Any) -> tuple[float | None, list[float] | None]
 
 def _normalize_labor_time_row(row: dict[str, Any]) -> dict[str, Any]:
     row = legacy_work_evidence_row(row)
-    source = str(row.get("source") or row.get("source_name") or "").strip()
+    source = row["source"].strip()
     city_region = _legacy_city(row)
     operation_name = str(row.get("operation_name") or row.get("operation") or row.get("work_item") or "").strip()
     captured_at = str(row.get("captured_at") or datetime.now(UTC).date().isoformat())
