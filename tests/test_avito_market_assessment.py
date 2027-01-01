@@ -74,6 +74,12 @@ def test_normalized_search_row_can_be_assessed_without_additional_fields():
     assert result["status"] == "insufficient_sample"
 
 
+def test_empty_caption_does_not_discard_a_fixed_numeric_price():
+    rows = [_listing("12345678", 6_300, price_text=""), _listing("12345679", 8_200, price_text="  ")]
+    result = assess_avito_price_sample(part_number="1712024", listings=rows)
+    assert result["accepted_count"] == 2
+
+
 def test_conditions_and_cities_never_share_a_sample_median():
     rows = [
         _listing("12345678", 5_000),
@@ -125,6 +131,61 @@ def test_only_visible_exact_article_and_fixed_positive_prices_enter_the_sample()
         "city_unknown",
     ]
     assert result["segments"][0]["sample_median_price_rub"] is None
+
+
+@pytest.mark.parametrize(
+    "label",
+    [
+        "15 000 ₽",
+        "1 500 ₽/мес.",
+        "до 1500 руб.",
+        "Аванс 1 500 ₽",
+        "1500 ₽ за доставку",
+        "1500–2000 руб.",
+        "1 500,50 ₽",
+        "1 500 $",
+        "1 500 ₽ " + "комментарий " * 10 + "в месяц",
+        {"price": "1500 ₽"},
+    ],
+)
+def test_sample_rechecks_legacy_fixed_caption_before_computing_a_median(label):
+    rows = [
+        _listing("12345678", 6_300),
+        _listing("12345679", 8_200),
+        _listing("12345680", 1_500, price_text=label),
+    ]
+    result = assess_avito_price_sample(part_number="1712024", listings=rows)
+
+    assert result["status"] == "insufficient_sample"
+    assert result["accepted_count"] == 2
+    assert result["segments"][0]["sample_median_price_rub"] is None
+    assert result["excluded_listings"] == [{"listing_index": 2, "code": "fixed_price_missing"}]
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"price_text": "Платёж 1500 ₽"},
+        {"price_qualifier": "unpublished", "price_rub": None},
+        {"price_qualifier": "from", "price_text": "от 1 500 ₽"},
+    ],
+)
+def test_newer_nonfixed_observation_cannot_revive_an_old_price(changes):
+    rows = [
+        _listing("12345678", 1_500, observed_at="2026-09-16", **changes),
+        _listing("12345679", 6_300),
+        _listing("12345680", 8_200),
+        _listing("12345678", 5_000, observed_at="2026-09-15"),
+    ]
+
+    result = assess_avito_price_sample(part_number="1712024", listings=rows)
+
+    assert result["accepted_count"] == 2
+    assert result["segments"][0]["sample_median_price_rub"] is None
+    assert result["excluded_listings"] == [
+        {"listing_index": 0, "code": "fixed_price_missing"},
+        {"listing_index": 3, "code": "duplicate_listing_id"},
+    ]
 
 
 def test_newer_read_detail_replaces_search_row_for_the_same_ad():

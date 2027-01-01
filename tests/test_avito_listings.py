@@ -300,6 +300,11 @@ def test_search_dry_run_marks_configuration_only_and_does_not_need_key(monkeypat
         ({"price_is_from": True, "price": 500, "price_text": None}, 500, "от 500 ₽", "from"),
         ({"price_min": 100, "price_max": 250, "price": 100, "price_text": None}, None, "100–250 ₽", "range"),
         ({"price": 500, "price_text": "от 500 ₽"}, 500, "от 500 ₽", "from"),
+        ({"price": 500, "price_text": "от 5 000 ₽"}, None, "от 5 000 ₽", "from"),
+        ({"price": 500, "price_text": "от 500 ₽/мес."}, None, "от 500 ₽/мес.", "from"),
+        ({"price": 500, "price_text": "500 ₽ доставка бесплатно"}, None, "500 ₽ доставка бесплатно", "unknown"),
+        ({"price": 500, "price_text": "не даром"}, None, "не даром", "unknown"),
+        ({"price": 0, "price_text": "Отдам даром"}, 0, "Отдам даром", "free"),
         ({"price": 0, "price_text": "Бесплатно"}, 0, "Бесплатно", "free"),
         ({"price": 100, "price_text": "Цена не указана"}, None, "Цена не указана", "unpublished"),
     ],
@@ -313,6 +318,44 @@ def test_search_preserves_price_qualifier(monkeypatch, override, expected_price,
     assert listing["price_rub"] == expected_price
     assert listing["price_text"] == expected_text
     assert listing["price_qualifier"] == expected_qualifier
+
+
+@pytest.mark.parametrize(
+    "label",
+    ["15 000 ₽", "до 1 500 ₽", "1500 ₽/мес.", "1 500,50 ₽", "Залог 1500", "1500 ₽?", "1500 ₽ вместо 5000 ₽", []],
+)
+def test_search_preserves_the_lead_but_not_a_conflicting_fixed_price(monkeypatch, label):
+    ad = _listing(price=1_500, price_text=label)
+    _install_response(monkeypatch, {"ok": True, "data": {"listings": [ad]}})
+
+    row = avito_listings.avito_search_listings("part")["listings"][0]
+
+    assert row["status"] == "lead"
+    assert (row["price_rub"], row["price_qualifier"]) == (None, "unknown")
+    assert row["price_text"] == (label or None)
+
+
+@pytest.mark.parametrize(
+    "label",
+    [
+        "1 500 ₽",
+        "1\u202f500,00 руб.",
+        "1500",
+        "1&nbsp;500 <b>₽</b>",
+        "1 500 ₽/шт.",
+        "Цена: 1 500 рублей",
+        None,
+        "",
+        "  ",
+    ],
+)
+def test_search_retains_matching_ruble_captions_or_absent_text(monkeypatch, label):
+    ad = _listing(price=1_500, price_text=label)
+    _install_response(monkeypatch, {"ok": True, "data": {"listings": [ad]}})
+
+    row = avito_listings.avito_search_listings("part")["listings"][0]
+
+    assert (row["price_rub"], row["price_qualifier"]) == (1_500, "fixed")
 
 
 def test_search_empty_results_are_a_valid_live_response(monkeypatch):

@@ -10,6 +10,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from .avito_listing_identity import clean_avito_listing_url
+from .avito_listings import matches_avito_price_text
 from .j1_fetch import contains_sensitive
 
 
@@ -117,8 +118,10 @@ def _candidate(row: Any, *, index: int, part_number: str):
         or isinstance(price, bool)
         or not isinstance(price, int)
         or not 1 <= price <= _MAX_PRICE_RUB
+        or not matches_avito_price_text(price, row.get("price_text"))
     ):
-        return None, {"listing_index": index, "code": "fixed_price_missing"}
+        # Keep the observation for deduplication. A newer detail read can withdraw the search price.
+        price = None
     listing_condition = _condition_key(row.get("condition"))
     if listing_condition is None:
         return None, {"listing_index": index, "code": "condition_unknown"}
@@ -204,7 +207,9 @@ def assess_avito_price_sample(
         seen_ids.add(row["listing_id"])
         seen_urls.add(row["url"])
         # Filtering earlier would bring back the old price of a listing that moved or changed condition.
-        if condition_filter is not None and row["condition"] != condition_filter:
+        if row["price_rub"] is None:
+            excluded.append({"listing_index": row["listing_index"], "code": "fixed_price_missing"})
+        elif condition_filter is not None and row["condition"] != condition_filter:
             excluded.append({"listing_index": row["listing_index"], "code": "condition_mismatch"})
         elif city_filter is not None and _city_key(row["city"]) != city_filter:
             excluded.append({"listing_index": row["listing_index"], "code": "city_mismatch"})

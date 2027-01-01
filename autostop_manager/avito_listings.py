@@ -30,6 +30,14 @@ _MAX_PROVIDER_ROWS = 50
 _MAX_QUERY_CHARS = 256
 _MAX_TEXT_CHARS = 8_000
 _AD_ID = re.compile(r"^[0-9]{6,20}$")
+_PRICE_TEXT_LIMIT = 100
+_FIXED_PRICE_TEXT = re.compile(
+    r"(?:(?:цена|за деталь) *:? *)?"
+    r"(?P<amount>[0-9]{1,12}|[0-9]{1,3}(?: [0-9]{3}){1,3})(?:[,.]00)?"
+    r" *(?:₽|р\.?|руб\.?|рубль|рубля|рублей|rub)?"
+    r"(?: *(?:/ *|за +)(?:шт\.?|штуку|деталь))?",
+    re.IGNORECASE,
+)
 _PROVIDER_ERRORS = {
     "MISSING_PARAM": ("request_rejected", False),
     "INVALID_PARAM": ("request_rejected", False),
@@ -493,15 +501,31 @@ def _clean_avito_url(value: Any) -> str | None:
     return clean_avito_listing_url(value, allow_http=True, allow_tracking=True)
 
 
+def matches_avito_price_text(price: int, text: object) -> bool:
+    """Optional caption must describe the same whole-ruble amount, in full."""
+    if text is None:
+        return True
+    if not isinstance(text, str) or len(text) > _PRICE_TEXT_LIMIT:
+        return False
+    if not text.strip():
+        return True
+    match = _FIXED_PRICE_TEXT.fullmatch(" ".join(text.split()))
+    return bool(match and int(match["amount"].replace(" ", "")) == price)
+
+
 def _normalize_price(raw: dict[str, Any]) -> tuple[int | None, str | None, str]:
     price = _nonnegative_integer(raw.get("price"))
     minimum = _nonnegative_integer(raw.get("price_min"))
     maximum = _nonnegative_integer(raw.get("price_max"))
-    price_text = _clean_text(raw.get("price_text"), limit=100) or None
+    raw_text = raw.get("price_text")
+    caption = _clean_text(raw_text, limit=_PRICE_TEXT_LIMIT + 1)
+    price_text = caption[:_PRICE_TEXT_LIMIT] or None
     price_text_lower = (price_text or "").casefold()
-    text_says_free = "бесплатно" in price_text_lower or "даром" in price_text_lower
+    # A free delivery or a discount does not make the part free.
+    text_says_free = re.fullmatch(r"(?:бесплатно|(?:отдам )?даром)[.!]?", caption.casefold())
     text_says_unpublished = bool(re.search(r"не\s*(?:указан|опубликован)|по\s+запросу", price_text_lower))
-    text_says_from = bool(re.match(r"^(?:от|from)\b", price_text_lower))
+    from_prefix = re.match(r"^(?:от|from)\b", caption, re.IGNORECASE)
+    amount_text = caption[from_prefix.end() :] if from_prefix else caption or raw_text
     text_says_range = bool(re.search(r"\d\s*[-–—]\s*\d", price_text_lower))
     if raw.get("is_free") is True or text_says_free:
         qualifier = "free"
@@ -512,12 +536,13 @@ def _normalize_price(raw: dict[str, Any]) -> tuple[int | None, str | None, str]:
     elif minimum is not None or maximum is not None or text_says_range:
         qualifier = "range"
         price = None
-    elif raw.get("price_is_from") is True or text_says_from:
-        qualifier = "from"
-    elif price is not None:
-        qualifier = "fixed"
     else:
-        qualifier = "unknown"
+        if price is not None and not matches_avito_price_text(price, amount_text):
+            price = None
+        if raw.get("price_is_from") is True or from_prefix:
+            qualifier = "from"
+        else:
+            qualifier = "fixed" if price is not None else "unknown"
 
     if price_text is None:
         if qualifier == "free":

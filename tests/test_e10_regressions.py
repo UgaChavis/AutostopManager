@@ -82,3 +82,30 @@ def test_provider_search_detail_and_price_sample_preserve_useful_rows(monkeypatc
     assert sample["fitment_confirmed"] is False
     assert sample["availability_confirmed"] is False
     assert len(calls) == 2
+
+
+def test_read_with_a_monthly_payment_displaces_search_price_without_reviving_a_median(monkeypatch):
+    monkeypatch.setenv("REEFAPI_API_KEY", "synthetic-regression-key")
+    rows = [_search_row(str(8386499447 + i), price) for i, price in enumerate((5_000, 6_000, 7_000))]
+    detail = {**rows[1], "price": 1_500, "price_text": "1 500 ₽ в месяц"}
+
+    def respond(request, *, timeout):
+        if request.full_url.endswith("/search"):
+            return _Response({"ok": True, "data": {"listings": rows}})
+        assert request.full_url.endswith("/listing")
+        return _Response({"ok": True, "data": detail})
+
+    monkeypatch.setattr(avito_listings, "_open_request", respond)
+    search = avito_listings.avito_search_listings("1712024 бампер", limit=3)
+    listing = avito_listings.avito_read_listing(rows[1]["url"])["listing"]
+    assert listing["price_text"] == detail["price_text"]
+    assert (listing["price_rub"], listing["price_qualifier"]) == (None, "unknown")
+
+    sample = assess_avito_price_sample(part_number="1712024", listings=[*search["listings"], listing])
+
+    assert sample["accepted_count"] == 2
+    assert sample["segments"][0]["sample_median_price_rub"] is None
+    assert sample["excluded_listings"] == [
+        {"listing_index": 1, "code": "duplicate_listing_id"},
+        {"listing_index": 3, "code": "fixed_price_missing"},
+    ]
