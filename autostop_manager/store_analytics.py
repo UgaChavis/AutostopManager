@@ -3,6 +3,7 @@ from __future__ import annotations
 from datetime import UTC, date, datetime, time, timedelta
 import json
 import math
+import re
 from time import monotonic
 from typing import Any
 from urllib.error import HTTPError, URLError
@@ -155,8 +156,15 @@ def _build_request(
     normalized_period = str(period or "auto").strip().casefold()
     if normalized_period not in STORE_ANALYTICS_PERIODS:
         raise ValueError("store_analytics_period_invalid")
+    window = None
     if normalized_period == "auto":
-        normalized_period = _period_from_query(query)
+        if date_from is not None or date_to is not None:
+            raise ValueError("store_analytics_dates_only_for_custom")
+        selected = _period_from_query(query)
+        if isinstance(selected, tuple):
+            normalized_period, window = "custom", selected
+        else:
+            normalized_period = selected
     try:
         limit = max(1, min(int(top_limit), 20))
     except (TypeError, ValueError) as exc:
@@ -166,7 +174,9 @@ def _build_request(
         "comparePrevious": True,
         "topLimit": limit,
     }
-    if normalized_period == "custom":
+    if window is not None:
+        result.update({"startAt": window[0].isoformat(), "endAt": window[1].isoformat()})
+    elif normalized_period == "custom":
         if not date_from or not date_to:
             raise ValueError("store_analytics_custom_dates_required")
         try:
@@ -189,14 +199,53 @@ def _build_request(
     return result
 
 
-def _period_from_query(query: str) -> str:
-    lowered = str(query or "").casefold()
-    if "вчера" in lowered:
+def _period_from_query(query: str) -> str | tuple[datetime, datetime]:
+    text = " ".join(str(query or "").casefold().split())
+    # A named date or several periods require explicit bounds, never a best-effort preset.
+    dates = (
+        r"\b(?:\d{1,4}[./-]\d{1,2}|(?:январ|феврал|апрел|июн|июл|сентябр|октябр|ноябр|декабр)[ьяе]"
+        r"|(?:март|август)[ае]?|ма[йяе]|год[ау]?|лет)\b"
+    )
+    markers = re.findall(r"\b(?:сегодня|вчера|позавчера|недел|месяц|\d+\s*(?:дн|сут|день))", text)
+    if re.search(dates, text) or len(markers) > 1:
+        raise ValueError("store_analytics_custom_dates_required")
+
+    now = datetime.now(STORE_ANALYTICS_TIMEZONE)
+    today = datetime.combine(now.date(), time.min, tzinfo=STORE_ANALYTICS_TIMEZONE)
+    if re.search(r"\bпозавчера", text):
+        return today - timedelta(days=2), today - timedelta(days=1)
+    if re.search(r"\bвчера", text):
         return "yesterday"
-    if any(term in lowered for term in ("недел", "7 дней", "семь дней")):
+
+    calendar = re.search(r"\b(прошл\w+|предыдущ\w+|текущ\w+|этот|эту|с начала) (недел\w+|месяц\w*)\b", text)
+    if calendar:
+        week = calendar[2].startswith("недел")
+        start = today - timedelta(days=today.weekday()) if week else today.replace(day=1)
+        if calendar[1].startswith(("прошл", "предыдущ")):
+            previous = start - timedelta(days=7) if week else (start - timedelta(days=1)).replace(day=1)
+            return previous, start
+        if start == now:
+            raise ValueError("store_analytics_custom_range_invalid")
+        return start, now
+
+    count = re.search(r"\b(\d+|два|две|семь|тридцать)\s*(день|дня|дней|дн|сутки|суток|недел[яиюь])\b", text)
+    if count:
+        days = {"две": 2, "два": 2, "семь": 7, "тридцать": 30}.get(count[1])
+        if days is None:
+            days = int(count[1]) if len(count[1]) <= 2 else 0
+        if count[2].startswith("недел"):
+            days *= 7
+        if not 1 <= days <= 62:
+            raise ValueError("store_analytics_custom_range_invalid")
+        if days not in (7, 30):
+            return now - timedelta(days=days), now
+        return f"last_{days}_days"
+    if re.search(r"\bнедел[яюе]\b", text):
         return "last_7_days"
-    if any(term in lowered for term in ("месяц", "30 дней", "тридцать дней")):
+    if re.search(r"\bмесяц\b", text):
         return "last_30_days"
+    if re.search(r"\b(?:недел\w+|месяц\w+|суток|дней)\b", text):
+        raise ValueError("store_analytics_custom_dates_required")
     return "today"
 
 

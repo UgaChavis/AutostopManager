@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from datetime import UTC, datetime
 import json
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import threading
@@ -134,6 +135,8 @@ def test_report_posts_bounded_custom_period_and_returns_only_aggregates(monkeypa
         ("сколько посетителей сегодня", "today"),
         ("какие товары смотрели за неделю", "last_7_days"),
         ("куда чаще нажимают", "today"),
+        ("просмотры бренда Маяк", "today"),
+        ("за 7\u00a0дней", "last_7_days"),
         ("сколько времени проводят на сайте", "today"),
         ("какая конверсия в корзину и заказ", "today"),
     ],
@@ -371,3 +374,62 @@ def test_unconfigured_invalid_range_http_network_and_oversize_errors_do_not_leak
         max_response_bytes=2048,
     )
     assert oversize["error"]["code"] == "store_analytics_response_too_large"
+
+
+@pytest.mark.parametrize(
+    ("query", "start", "end"),
+    [
+        ("Сколько посетителей позавчера?", "2026-12-30T00:00", "2026-12-31T00:00"),
+        ("Посещения за прошлую неделю", "2026-12-21T00:00", "2026-12-28T00:00"),
+        ("Оформления за предыдущий месяц", "2026-12-01T00:00", "2027-01-01T00:00"),
+        ("С начала месяца", "2027-01-01T00:00", "2027-01-01T01:40"),
+        ("За последние 17 дней", "2026-12-15T01:40", "2027-01-01T01:40"),
+        ("За 2 недели", "2026-12-18T01:40", "2027-01-01T01:40"),
+        ("За две недели", "2026-12-18T01:40", "2027-01-01T01:40"),
+        ("за 14 суток", "2026-12-18T01:40", "2027-01-01T01:40"),
+    ],
+)
+def test_auto_period_uses_local_calendar_and_whole_day_counts(monkeypatch, query, start, end):
+    class FixedTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls(2026, 12, 31, 18, 40, tzinfo=UTC).astimezone(tz)
+
+    def respond(request, timeout, *, maximum):
+        body = json.loads(request.data)
+        assert body["period"] == "custom"
+        assert body["startAt"] == start + ":00+07:00"
+        assert body["endAt"] == end + ":00+07:00"
+        left, right = datetime.fromisoformat(body["startAt"]), datetime.fromisoformat(body["endAt"])
+        payload = _payload()
+        payload.update(
+            periodPreset="custom",
+            period={"start": left.isoformat(), "end": right.isoformat()},
+            previousPeriod={"start": (left - (right - left)).isoformat(), "end": left.isoformat()},
+        )
+        return _Response(payload)
+
+    monkeypatch.setattr(store_analytics, "datetime", FixedTime)
+    monkeypatch.setattr(store_analytics, "urlopen", respond)
+    result = get_store_analytics_report(api_url="http://autostop-app:8000", read_token="test", query=query)
+    assert result["ok"] and result["periodPreset"] == "custom"
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "за 130 дней",
+        "за 0 дней",
+        "за 2 месяца",
+        "за прошлый год",
+        "за 9 недель",
+        "за декабрь 2026",
+        "за 31.12.2026",
+        "сегодня и вчера",
+    ],
+)
+def test_auto_period_never_silently_shortens_or_substitutes_dates(monkeypatch, query):
+    monkeypatch.setattr(store_analytics, "urlopen", lambda *a, **kw: pytest.fail("unexpected analytics request"))
+    result = get_store_analytics_report(api_url="http://autostop-app:8000", read_token="test", query=query)
+    assert not result["ok"] and result["status"] == "blocked"
+    assert result["error"]["code"] in {"store_analytics_custom_range_invalid", "store_analytics_custom_dates_required"}
