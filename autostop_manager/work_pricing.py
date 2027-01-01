@@ -188,11 +188,22 @@ def _load_labor_experience(path: Path | None = None) -> dict[str, Any] | None:
     return payload
 
 
+def _experience_count(row: dict[str, Any], *, strict: bool = False) -> int:
+    count = row.get("sample_count")
+    try:
+        return 0 if isinstance(count, bool) else int(count or 0)
+    except (TypeError, ValueError, OverflowError):
+        if strict:
+            raise
+        return 0
+
+
 def _find_labor_experience(
     operation_name: str,
     snapshot: dict[str, Any] | None,
     *,
     matcher: OperationMatcher,
+    strict: bool,
     limit: int = 3,
 ) -> list[dict[str, Any]]:
     if not snapshot:
@@ -202,7 +213,10 @@ def _find_labor_experience(
         return []
     identity = matcher.identity(operation_name)
     matches: list[dict[str, Any]] = []
-    for row in snapshot.get("labor_baselines") or []:
+    rows = snapshot.get("labor_baselines") or []
+    if not strict and not isinstance(rows, (list, tuple)):
+        return []
+    for row in rows:
         if not isinstance(row, dict):
             continue
         # Aggregates may combine many jobs. Only the same work can influence a price.
@@ -214,7 +228,7 @@ def _find_labor_experience(
         elif not isinstance(name, str) or matcher.identity(name) != identity:
             continue
         matches.append({**row, "match_score": 1.0})
-    matches.sort(key=lambda item: -int(item.get("sample_count") or 0))
+    matches.sort(key=lambda row: _experience_count(row, strict=strict), reverse=True)
     return matches[: max(0, limit)]
 
 
@@ -883,15 +897,34 @@ def _apply_labor_hour_fallback(
     labor_analysis["rule"] = "selected as the exclusive fallback because no regional quote basis qualified"
 
 
+def _history_prices(row: dict[str, Any], *, weighted: bool) -> list[float]:
+    # Include the actual anchor even if one or both quartiles are missing.
+    values = [row["recommended_anchor_rub"]]
+    for key in ("p25_rub", "p75_rub"):
+        value = row.get(key)
+        if value is not None and (weighted or value):
+            values.append(value)
+    prices = []
+    for value in values:
+        price = float(value)
+        if isinstance(value, bool) or finite_number(price) is None:
+            raise ValueError("invalid historical price")
+        prices.append(price)
+    if not prices[0]:
+        raise ValueError("empty historical price")
+    return prices
+
+
 def _attach_internal_experience(
     *,
     estimate: dict[str, Any],
     operation: dict[str, Any],
     experience_snapshot: dict[str, Any] | None,
     matcher: OperationMatcher,
+    ready_aggregate_used: bool,
 ) -> None:
     operation_name = str(operation.get("input") or operation.get("normalized_name") or "")
-    matches = _find_labor_experience(operation_name, experience_snapshot, matcher=matcher)
+    matches = _find_labor_experience(operation_name, experience_snapshot, matcher=matcher, strict=ready_aggregate_used)
     exact = matches[0] if matches else None
     estimate["internal_experience"] = {
         "available": exact is not None,
@@ -901,8 +934,7 @@ def _attach_internal_experience(
     }
 
     public_price = estimate.get("autostop_price_rub")
-    internal_price = exact.get("recommended_anchor_rub") if exact else None
-    internal_count = int(exact.get("sample_count") or 0) if exact else 0
+    internal_count = _experience_count(exact) if exact else 0
     recommended: int | None
     recommended_range: list[int | None] | None
     basis: str
@@ -910,37 +942,37 @@ def _attach_internal_experience(
     hourly_fallback = estimate.get("pricing_method") == "public_labor_hours"
     if public_price is not None and not hourly_fallback:
         source_families.append("public_regional_sto_market")
-    if internal_price is not None and not hourly_fallback:
+    history = []
+    if (
+        not hourly_fallback
+        and exact
+        and internal_count >= (1 if public_price is not None else 3)
+        and exact.get("recommended_anchor_rub") is not None
+    ):
+        try:
+            history = _history_prices(exact, weighted=public_price is not None)
+        except (TypeError, ValueError, OverflowError):
+            if ready_aggregate_used:
+                raise
+    if history:
         source_families.append("internal_closed_repair_order_experience")
 
     if hourly_fallback:
         recommended = public_price
         recommended_range = [public_price, public_price] if public_price is not None else None
         basis = "public_labor_hours_exclusive"
-    elif public_price is not None and internal_price is not None:
-        assert exact is not None
-        public_weight = max(1, min(5, int(estimate.get("sample", {}).get("valid_count") or 1)))
-        internal_weight = max(1, min(10, internal_count))
-        recommended = _round_to_100(
-            (float(public_price) * public_weight + float(internal_price) * internal_weight)
-            / (public_weight + internal_weight)
-        )
-        range_values = [
-            float(value) for value in (exact.get("p25_rub"), exact.get("p75_rub"), public_price) if value is not None
-        ]
-        recommended_range = [
-            _round_to_100(min(range_values)),
-            _round_to_100(max(range_values)),
-        ]
-        basis = "weighted_public_market_and_internal_experience"
-    elif internal_price is not None and internal_count >= 3:
-        assert exact is not None
-        recommended = _round_to_100(float(internal_price))
-        recommended_range = [
-            _round_to_100(float(exact.get("p25_rub") or internal_price)),
-            _round_to_100(float(exact.get("p75_rub") or internal_price)),
-        ]
-        basis = "internal_experience_provisional"
+    elif history:
+        price = history[0]
+        if public_price is not None:
+            public_weight = max(1, min(5, int(estimate.get("sample", {}).get("valid_count") or 1)))
+            internal_weight = min(10, internal_count)
+            price = (public_price * public_weight + price * internal_weight) / (public_weight + internal_weight)
+            history.append(public_price)
+            basis = "weighted_public_market_and_internal_experience"
+        else:
+            basis = "internal_experience_provisional"
+        recommended = _round_to_100(price)
+        recommended_range = [_round_to_100(min(history)), _round_to_100(max(history))]
     else:
         recommended = public_price
         recommended_range = [public_price, public_price] if public_price is not None else None
@@ -1422,6 +1454,7 @@ def estimate_repair_work_cost(
                 operation=operation,
                 experience_snapshot=experience_snapshot,
                 matcher=matcher,
+                ready_aggregate_used=ready_aggregate_used,
             )
         except (TypeError, ValueError, OverflowError):
             if not ready_aggregate_used:

@@ -207,3 +207,80 @@ def test_unrelated_internal_failure_is_not_disguised_as_invalid_ready_input(monk
     monkeypatch.setattr(pricing, "_attach_internal_experience", broken)
     with pytest.raises(RuntimeError, match="synthetic implementation failure"):
         estimate({"labor_baselines": [baseline()]})
+
+
+@pytest.mark.parametrize("count", [None, False, True, 0, -1, "0", [], {}])
+def test_history_without_orders_cannot_change_market_price_or_confidence(count):
+    row = baseline(sample_count=count, recommended_anchor_rub=8000)
+    actual = estimate({"labor_baselines": [row]}, observations=public_quotes())
+    operation = actual["operation_estimates"][0]
+    assert operation["internal_experience"]["selected"] == {**row, "match_score": 1.0}
+    assert operation["internal_experience"]["applied_to_price"] is False
+    assert operation["evidence_source_families"] == ["public_regional_sto_market"]
+    assert operation["decision_confidence"] == "low"
+    assert operation["recommendation_basis"] == "public_market_only"
+    assert actual["recommended_total_works_rub"] == 1500
+    assert operation["recommended_range_rub"] == [1500, 1500]
+
+
+@pytest.mark.parametrize(
+    "count,price,limits,total,band",
+    [
+        (3, 8000, {}, 4800, [1500, 8000]),
+        ("1", 8000, {"p25_rub": 7000}, 3100, [1500, 8000]),
+        (3, 500, {"p75_rub": 700}, 1000, [500, 1500]),
+    ],
+)
+def test_missing_quartiles_keep_both_prices_in_weighted_range(count, price, limits, total, band):
+    row = baseline(sample_count=count, recommended_anchor_rub=price, **limits)
+    actual = estimate({"labor_baselines": [row]}, observations=public_quotes())
+    operation = actual["operation_estimates"][0]
+    assert operation["recommended_price_rub"] == total == actual["recommended_total_works_rub"]
+    assert operation["recommended_range_rub"] == band
+    assert actual["manager_summary"]["lines"][0]["recommended_range_rub"] == band
+
+
+def test_history_range_is_ordered_and_always_includes_its_price():
+    row = baseline(recommended_anchor_rub=8000, p25_rub=7000, p75_rub=6000)
+    operation = estimate({"labor_baselines": [row]})["operation_estimates"][0]
+    assert operation["recommended_range_rub"] == [6000, 8000]
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("recommended_anchor_rub", True),
+        ("recommended_anchor_rub", -500),
+        ("recommended_anchor_rub", "nan"),
+        ("recommended_anchor_rub", "inf"),
+        ("p25_rub", -1),
+        ("p75_rub", "inf"),
+    ],
+)
+def test_invalid_history_amount_cannot_be_converted_into_a_weighted_quote(field, value):
+    row = baseline(recommended_anchor_rub=8000, p25_rub=7000, p75_rub=9000)
+    row[field] = value
+    assert estimate({"labor_baselines": [row]}, observations=public_quotes()) == ERROR
+
+
+def test_legacy_optional_history_cannot_poison_valid_market_prices():
+    row = baseline(recommended_anchor_rub=-500)
+    actual = estimate({}, observations=public_quotes(), internal_experience_json={"labor_baselines": [row]})
+    operation = actual["operation_estimates"][0]
+    assert operation["internal_experience"]["applied_to_price"] is False
+    assert operation["recommended_price_rub"] == 1500
+    assert operation["evidence_source_families"] == ["public_regional_sto_market"]
+
+
+@pytest.mark.parametrize(
+    "bad_rows,expected",
+    [
+        (1, 1500),
+        ([baseline(sample_count="n/a", recommended_anchor_rub=3000)], 1500),
+        ([baseline(sample_count="n/a"), baseline(recommended_anchor_rub=8000)], 4800),
+        ([baseline(recommended_anchor_rub=0)], 1500),
+    ],
+)
+def test_optional_history_only_counts_supported_rows(bad_rows, expected):
+    actual = estimate({}, observations=public_quotes(), internal_experience_json={"labor_baselines": bad_rows})
+    assert actual["recommended_total_works_rub"] == expected
