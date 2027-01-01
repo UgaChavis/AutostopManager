@@ -22,11 +22,15 @@ MAX_PUBLIC_SEARCHES = 4
 MAX_PUBLIC_RESPONSE_BYTES = 250_000
 _PRICE_PATTERN = r"(?<![\d,.])((?:[-+−]\s*)?(?:\d{3,6}(?:[ .]\d{3})?|\d{1,3}(?:[ .]\d{3})+))\s*(?:₽|руб|р\.)"
 _PRICE_DENOMINATOR = re.compile(r"(?:лей|ля|ль)?\.?\s*/\s*", re.I)
-_OPEN_PRICE_RANGE = re.compile(r"(?:лей|ля|ль)?\.?\s*(?:[-–—]|до\b)\s*(?:\?|\.{2}|…|$)", re.I)
+_UNCERTAIN_MEASUREMENT_TAIL = re.compile(
+    r"(?:лей|ля|ль|а|ы|ов)?\.?\s*(?:(?P<addition>\+)|!*\?|\(\s*\?|\.{2}|…|(?:[-–—]|до\b)\s*(?:\?|\.{2}|…|,|$))",
+    re.I,
+)
 _DECIMAL_PATTERN = r"(?<![\d,.])(?:[-+−]\s*)?\d+(?:[,.]\d+)?(?!\d|[,.][\d,.])"
+_TIME_LABEL = r"(?:н/?ч|нормо[- ]?час|норма времени|трудоемкость|время выполнения)"
 _HOUR_PATTERNS = (
     rf"({_DECIMAL_PATTERN})\s*[-–]\s*({_DECIMAL_PATTERN})\s*(?:н/?ч|нормо[- ]?час|час|ч\.)",
-    rf"(?:н/?ч|нормо[- ]?час|норма времени|трудоемкость|время выполнения)[^\d+−-]{{0,24}}({_DECIMAL_PATTERN})",
+    rf"{_TIME_LABEL}[^\d+−-]{{0,24}}({_DECIMAL_PATTERN})",
     rf"({_DECIMAL_PATTERN})\s*(?:н/?ч|нормо[- ]?час|час(?:а|ов)?|ч\.)",
 )
 _BOUND_PREFIX = re.compile(
@@ -684,14 +688,24 @@ def _measurements_are_unambiguous(text: str, kind: str, *, expected_count: int =
         # The duration after a price slash is the rate unit, not the time needed for the job.
         if unit == "price" and next_unit == "hours" and _PRICE_DENOMINATOR.fullmatch(text, end, start):
             return False
-    # Keep one-sided or truncated prices as evidence without binding a fixed quote.
-    if own_kind == "price" and expected_count:
-        bounds = _one_sided_prefixes(text)
-        return not any(
-            start in bounds or _OPEN_PRICE_RANGE.match(text, end)
-            for start, end, unit in measurements
-            if unit == "price"
-        )
+    if not expected_count:
+        return True
+    # Keep uncertain values as evidence. In a combined charge such as
+    # "1500 ₽ + 2 часа", neither component represents the whole job.
+    for start, end, unit in measurements:
+        tail = _UNCERTAIN_MEASUREMENT_TAIL.match(text, end)
+        if tail and (unit == own_kind or tail["addition"]):
+            return False
+        if unit != own_kind:
+            continue
+        if unit == "price" and start in _one_sided_prefixes(text):
+            return False
+        prefix = text[:start].rstrip()
+        if prefix.endswith("?"):
+            return False
+        # A sign following a time label ("норма времени + 2 ч.") is numeric.
+        if text[start] == "+" and not (unit == "hours" and re.search(rf"(?<!\w){_TIME_LABEL}\s*:?$", prefix, re.I)):
+            return False
     return True
 
 
@@ -991,7 +1005,7 @@ def _measurement_metadata_spans(text: str) -> list[tuple[int, int]]:
     spans: list[tuple[int, int]] = []
     currency = r"\s*(?:₽|руб(?:лей|ля|ль)?\.?|р\.)(?!\w)"
     unit = r"\s*(?:н/?ч|нормо[- ]?час(?:а|ов)?|час(?:а|ов)?|ч\.)(?!\w)"
-    header = r"(?:н/?ч|нормо[- ]?час|норма времени|трудоемкость|время выполнения)(?!\w)"
+    header = rf"{_TIME_LABEL}(?!\w)"
     for match in re.finditer(_PRICE_PATTERN, text, flags=re.I):
         suffix = re.match(currency, text[match.end(1) :], flags=re.I)
         if suffix:

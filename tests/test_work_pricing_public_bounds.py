@@ -162,3 +162,82 @@ def test_rate_per_duration_does_not_drop_separate_operation(kind):
     field = "price_rub" if kind == "labor_prices" else "hours"
     expected = 3000 if kind == "labor_prices" else 2
     assert [(r["operation_name"], r[field]) for r in rows if r["operation_name"]] == [("замена свечей", expected)]
+
+
+@pytest.mark.parametrize(
+    "amount",
+    [
+        "1 500 ₽?",
+        "?1500 ₽",
+        "1 500 рублей ?",
+        "1500 руб.?!",
+        "1 500 р. (?)",
+        "1500 ₽ ( ? )",
+        "1 500 ₽!?",
+        "1500 ₽...",
+        "1 500 руб...",
+        "1 500 ₽ –",
+        "+1500 ₽",
+        "+ 1\u202f500 рублей",
+    ],
+)
+@pytest.mark.parametrize("before", [True, False])
+def test_uncertain_amount_cannot_set_the_full_labor_price(amount, before):
+    text = f"только работа {amount}" if before else f"{amount}, только работа"
+    rows, estimate = estimate_snippets(f"Красноярск. {text}", kind="labor_prices")
+    assert len(rows) == 3
+    assert all(row["price_rub"] == 1500 and not row["operation_name"] for row in rows)
+    assert estimate["sample"]["valid_count"] == 0
+    assert estimate["autostop_price_rub"] is None
+
+
+@pytest.mark.parametrize("amount", ["1500 ₽.", "1 500 руб.", "1 500 рублей!", "1500 ₽ — 2 н/ч"])
+def test_sentence_punctuation_and_separate_duration_keep_a_fixed_price(amount):
+    rows, estimate = estimate_snippets(f"Красноярск. Только работа {amount}", kind="labor_prices")
+    assert len(rows) == 3 and all(row["operation_name"] == "замена масла" for row in rows)
+    assert estimate["sample"]["valid_count"] == 3
+    assert estimate["market_average_rub"] == 1500
+
+
+@pytest.mark.parametrize(
+    "amount",
+    ["1 500 ₽ + 2 часа", "2 н/ч + 1 500 руб.", "1 500 рублей + 2 часа", "1 500 ₽ + время выполнения 2 часа"],
+)
+def test_price_plus_duration_does_not_prove_the_full_charge(amount):
+    text = f"Красноярск. Только работа {amount}"
+    prices, estimate = estimate_snippets(text, kind="labor_prices")
+    assert len(prices) == 3 and all(row["price_rub"] == 1500 and not row["operation_name"] for row in prices)
+    assert estimate["sample"]["valid_count"] == 0
+    times, hourly = estimate_snippets(text)
+    assert len(times) == 2 and all(row["hours"] == 2 and not row["operation_name"] for row in times)
+    assert hourly["labor_time_analysis"]["valid_count"] == 0
+    assert hourly["autostop_price_rub"] is None
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "2 часа?",
+        "2 н/ч (?)",
+        "2 нормо-часа?",
+        "1–2 часа?",
+        "2 часа...",
+        "норма времени 2?",
+        "время выполнения 2 ч.?",
+        "+ 2 часа",
+        "+2 н/ч",
+    ],
+)
+def test_uncertain_duration_cannot_supply_a_complete_labor_time(text):
+    times, estimate = estimate_snippets(text)
+    assert len(times) == 2 and all(not row["operation_name"] for row in times)
+    assert estimate["labor_time_analysis"]["valid_count"] == 0
+    assert estimate["autostop_price_rub"] is None
+
+
+@pytest.mark.parametrize("text", ["2 часа!", "норма времени + 2", "норма времени + 2 ч.", "2 часа, работа 1500 ₽?"])
+def test_clear_time_is_independent_of_an_unconfirmed_price(text):
+    times, estimate = estimate_snippets(text)
+    assert len(times) == 2 and all(row["hours"] == 2 and row["operation_name"] == "замена масла" for row in times)
+    assert estimate["labor_time_analysis"]["valid_count"] == 2
+    assert estimate["autostop_price_rub"] == 8000

@@ -451,8 +451,15 @@ def test_price_bound_does_not_hide_time_or_adjacent_exact_price():
 
 @pytest.mark.parametrize("route", ["legacy", "ready"])
 @pytest.mark.parametrize("with_exact", [False, True])
-def test_both_collectors_exclude_price_bounds_from_the_market_sample(monkeypatch, route, with_exact):
-    amounts = ["от 1500 ₽", "до 1500 руб.", "от 1\u202f500 рублей"]
+@pytest.mark.parametrize(
+    "uncertain",
+    [
+        ["от 1500 ₽", "до 1500 руб.", "от 1\u202f500 рублей"],
+        ["+1500 ₽", "1 500 рублей?", "1 500 руб..."],
+    ],
+)
+def test_both_collectors_exclude_unconfirmed_prices_from_the_market_sample(monkeypatch, route, with_exact, uncertain):
+    amounts = list(uncertain)
     if with_exact:
         amounts.extend(["6900 ₽", "7200 ₽", "7500 ₽"])
     rows = [public_row(f"только работа {amount}", source=f"sto-{i}.example") for i, amount in enumerate(amounts)]
