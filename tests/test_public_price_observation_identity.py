@@ -165,3 +165,14 @@ def test_qualified_negative_scope_cannot_veto_a_different_strict_operation_ident
     }
     second = independent_quote(operation_name=operation)
     assert_price(calculate([generic, qualified, second], operation=operation), 2000, [1000, 3000])
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("alias", ["г. Красноярск", "Krasnoyarsk", "Россия, Красноярск"])
+def test_city_aliases_do_not_add_weight_or_bypass_an_explicit_denial(reverse, alias):
+    first = quote(1000, source=SOURCE)
+    copy = quote(1000, source=SOURCE, city=alias)
+    pair = [copy, first] if reverse else [first, copy]
+    assert_price(calculate([*pair, independent_quote()]), 2000, [1000, 3000])
+    copy["includes_parts"] = True
+    assert_price(calculate([*pair, independent_quote()]), 3000, [3000, 3000])

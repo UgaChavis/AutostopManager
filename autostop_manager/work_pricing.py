@@ -10,7 +10,9 @@ from typing import Any
 from .automotive_contracts import finite_number
 from .config import get_db_path
 from .work_operation_matching import OperationMatcher
+from .work_pricing_location import city_identity, pricing_region as _pricing_region
 from .work_pricing_research import (
+    _legacy_city,
     _dedupe_quote_rows,
     _normalize_price_spaces,
     _observation_location,
@@ -87,23 +89,6 @@ def _source_count(rows: list[dict[str, Any]]) -> int:
 def _normalize_key(value: str | None) -> str:
     text = _clean_text(value)
     return re.sub(r"[^a-z0-9а-яё]+", "_", text).strip("_")
-
-
-def _pricing_region(value: str | None) -> str | None:
-    """Require a city label. A street, a region or a list is not a local quote."""
-    labels = [part.strip() for part in _clean_text(value).split(",")]
-    countries = {"рф", "россия", "российская федерация", "russia", "ru"}
-    places = [part for part in labels if part not in countries]
-    territory = {"красноярский край", "krasnoyarsk krai"}
-    cities = [part for part in places if part not in territory]
-    if len(cities) != 1:
-        return None
-    city = re.sub(r"^(?:г\. *|г |город )", "", cities[0])
-    if city in {"красноярск", "krasnoyarsk"}:
-        return "krasnoyarsk"
-    if len(places) == 1 and re.fullmatch(r"спб|санкт[ _‐‑–-]?петербург|(?:saint|st\.?)[ _‐‑–-]?petersburg", city):
-        return "saint_petersburg"
-    return None
 
 
 def _as_text_list(value: str | list[str] | tuple[str, ...] | None) -> list[str]:
@@ -373,7 +358,7 @@ def _labor_time_rows(source_json: Any) -> list[dict[str, Any]]:
 def _normalize_quote(row: dict[str, Any]) -> dict[str, Any]:
     row = legacy_work_evidence_row(row)
     source = str(row.get("source") or row.get("source_name") or "").strip()
-    city_region = str(row.get("city") or row.get("region") or row.get("city_region") or "").strip()
+    city_region = _legacy_city(row)
     operation_name = str(row.get("operation_name") or row.get("operation") or row.get("work_item") or "").strip()
     includes_parts = _parse_bool(row.get("includes_parts"))
     labor_only = _parse_bool(row.get("labor_only"))
@@ -516,7 +501,7 @@ def _coerce_first_hours(*values: Any) -> tuple[float | None, list[float] | None]
 def _normalize_labor_time_row(row: dict[str, Any]) -> dict[str, Any]:
     row = legacy_work_evidence_row(row)
     source = str(row.get("source") or row.get("source_name") or "").strip()
-    city_region = str(row.get("city") or row.get("region") or row.get("city_region") or "").strip()
+    city_region = _legacy_city(row)
     operation_name = str(row.get("operation_name") or row.get("operation") or row.get("work_item") or "").strip()
     captured_at = str(row.get("captured_at") or datetime.now(UTC).date().isoformat())
     confidence = _normalize_key(str(row.get("confidence") or "low"))
@@ -570,7 +555,7 @@ def _normalize_labor_time_sample(rows: list[dict[str, Any]]) -> list[dict[str, A
                 _clean_text(identity["operation_name"]),
                 identity["hours"],
                 tuple(identity["range_hours"]),
-                _clean_text(identity["city_region"]),
+                city_identity(_clean_text(identity["city_region"])),
                 _observation_location(row)[1],
                 identity["confidence"],
                 _parse_bool(row.get("public_source")),

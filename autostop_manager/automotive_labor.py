@@ -13,6 +13,7 @@ from .automotive_contracts import MAX_ROWS, content_digest, finite_number, inval
 from .j1_fetch import contains_sensitive
 from .listing_executor import read_execution_deadline
 from .work_operation_matching import OperationMatcher
+from .work_pricing_location import city_identity
 
 UNITS = {
     "hours": 1.0,
@@ -321,7 +322,7 @@ def _public_observation_key(
         "",
     )
     locator = next((value.strip() for value in locators if isinstance(value, str) and value.strip()), "")
-    city = next((value.strip().casefold() for value in cities if isinstance(value, str) and value.strip()), "")
+    city = next((city_identity(value) for value in cities if isinstance(value, str) and value.strip()), "")
     if not identifier and not locator:
         return None
     return matcher.identity(observed_name), price, identifier, locator, city

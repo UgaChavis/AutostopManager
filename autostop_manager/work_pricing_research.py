@@ -14,6 +14,7 @@ from urllib.request import Request
 from .bounded_http_read import BufferedResponse, urlopen as bounded_urlopen
 from .j1_fetch import contains_sensitive
 from .work_operation_matching import OperationMatcher
+from .work_pricing_location import city_identity
 
 PUBLIC_RESEARCH_USER_AGENT = "AutostopManager/0.1 public labor research"
 PUBLIC_RESEARCH_TIMEOUT_SECONDS = 4
@@ -955,12 +956,17 @@ def _measurement_metadata_spans(text: str) -> list[tuple[int, int]]:
     return spans
 
 
+def _legacy_city(row: dict[str, Any]) -> str:
+    """Use the legacy estimate's field precedence for both replay and price selection."""
+    return str(row.get("city") or row.get("region") or row.get("city_region") or "").strip()
+
+
 def _observation_location(row: dict[str, Any]) -> tuple[str, str]:
     supplied = row.get("evidence_source")
     if not isinstance(supplied, dict):
         supplied = row.get("source")
     source = supplied if isinstance(supplied, dict) else {}
-    city = str(row.get("city") or row.get("city_region") or row.get("region") or "").strip().casefold()
+    city = city_identity(_legacy_city(row))
     locator = str(row.get("locator") or row.get("url") or source.get("locator") or "").strip()
     return city, locator
 
