@@ -269,7 +269,18 @@ def _allowlisted_report(payload: Any, request: dict[str, Any]) -> dict[str, Any]
     previous_period = _period(payload.get("previousPeriod"))
     if payload.get("periodPreset") != request["period"]:
         raise ValueError("unexpected analytics preset")
-    _validate_periods(period, previous_period, request)
+    start, previous_start, end = _validate_periods(period, previous_period, request)
+    retention = meta.get("retentionDays")
+    if type(retention) is not int or retention <= 0:
+        raise ValueError("invalid analytics retention")
+    comparison = _comparison(payload.get("comparison"))
+    # Rolling reports end at Store's own clock. A later read would shorten the 60-day boundary.
+    reference = datetime.now(UTC) if request["period"] in ("custom", "yesterday") else end
+    warning = None
+    if (reference - start).total_seconds() > retention * 86400:
+        warning = "period_starts_before_retention"
+    elif (reference - previous_start).total_seconds() > retention * 86400:
+        warning = "previous_period_starts_before_retention"
     return {
         "ok": bool(payload.get("ok")),
         "format": STORE_ANALYTICS_FORMAT,
@@ -283,11 +294,12 @@ def _allowlisted_report(payload: Any, request: dict[str, Any]) -> dict[str, Any]
         "topProducts": _top_products(payload.get("topProducts")),
         "clicks": _clicks(payload.get("clicks")),
         "funnel": funnel,
-        "comparison": _comparison(payload.get("comparison")),
+        "comparison": {} if warning else comparison,
         "meta": {
             "aggregatedOnly": True,
             "rawEventsIncluded": False,
-            "retentionDays": _integer(meta.get("retentionDays")),
+            "retentionDays": retention,
+            **({"retentionWarning": warning} if warning else {}),
             "engagedTimeUnit": "seconds_per_session",
             "source": "autostop_store_aggregate_api",
         },
@@ -323,7 +335,7 @@ def _validate_periods(
     period: dict[str, str] | None,
     previous_period: dict[str, str] | None,
     request: dict[str, Any],
-) -> None:
+) -> tuple[datetime, datetime, datetime]:
     if period is None or previous_period is None:
         raise ValueError("analytics comparison period is missing")
     try:
@@ -346,7 +358,7 @@ def _validate_periods(
         expected = datetime.fromisoformat(request["startAt"]), datetime.fromisoformat(request["endAt"])
         if (current_start, current_end) != expected:
             raise ValueError("unexpected custom analytics dates")
-        return
+        return current_start, previous_start, current_end
     if preset in ("today", "yesterday") and current_start.astimezone(STORE_ANALYTICS_TIMEZONE).time() != time.min:
         raise ValueError("analytics day must start at local midnight")
     if preset == "today":
@@ -354,6 +366,7 @@ def _validate_periods(
             raise ValueError("analytics interval exceeds one day")
     elif current_duration != timedelta(days=_FIXED_PERIOD_DAYS[preset]):
         raise ValueError("unexpected analytics duration")
+    return current_start, previous_start, current_end
 
 
 def _number_map(value: Any, fields: tuple[str, ...]) -> dict[str, int | float]:

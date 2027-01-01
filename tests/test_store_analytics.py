@@ -76,6 +76,17 @@ class _Response:
         return self.raw[:limit]
 
 
+def _custom_response(body):
+    left, right = datetime.fromisoformat(body["startAt"]), datetime.fromisoformat(body["endAt"])
+    payload = _payload()
+    payload.update(
+        periodPreset="custom",
+        period={"start": left.isoformat(), "end": right.isoformat()},
+        previousPeriod={"start": (left - (right - left)).isoformat(), "end": left.isoformat()},
+    )
+    return _Response(payload)
+
+
 def test_report_posts_bounded_custom_period_and_returns_only_aggregates(monkeypatch):
     captured = {}
 
@@ -400,14 +411,7 @@ def test_auto_period_uses_local_calendar_and_whole_day_counts(monkeypatch, query
         assert body["period"] == "custom"
         assert body["startAt"] == start + ":00+07:00"
         assert body["endAt"] == end + ":00+07:00"
-        left, right = datetime.fromisoformat(body["startAt"]), datetime.fromisoformat(body["endAt"])
-        payload = _payload()
-        payload.update(
-            periodPreset="custom",
-            period={"start": left.isoformat(), "end": right.isoformat()},
-            previousPeriod={"start": (left - (right - left)).isoformat(), "end": left.isoformat()},
-        )
-        return _Response(payload)
+        return _custom_response(body)
 
     monkeypatch.setattr(store_analytics, "datetime", FixedTime)
     monkeypatch.setattr(store_analytics, "urlopen", respond)
@@ -433,3 +437,43 @@ def test_auto_period_never_silently_shortens_or_substitutes_dates(monkeypatch, q
     result = get_store_analytics_report(api_url="http://autostop-app:8000", read_token="test", query=query)
     assert not result["ok"] and result["status"] == "blocked"
     assert result["error"]["code"] in {"store_analytics_custom_range_invalid", "store_analytics_custom_dates_required"}
+
+
+@pytest.mark.parametrize(
+    ("start", "date_to", "warning"),
+    [
+        ("2026-12-03", "2026-12-31", None),
+        ("2026-12-01", "2026-12-31", "previous_period_starts_before_retention"),
+        ("2026-11-01", "2026-11-30", "period_starts_before_retention"),
+    ],
+)
+def test_comparison_requires_history_within_retention(monkeypatch, start, date_to, warning):
+    class AtYearStart(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls(2027, 1, 1, 14, tzinfo=UTC).astimezone(tz)
+
+    def respond(request, timeout, *, maximum):
+        body = json.loads(request.data)
+        return _custom_response(body)
+
+    monkeypatch.setattr(store_analytics, "datetime", AtYearStart)
+    monkeypatch.setattr(store_analytics, "urlopen", respond)
+    result = get_store_analytics_report(
+        api_url="http://autostop-app:8000", read_token="test", period="custom", date_from=start, date_to=date_to
+    )
+    assert result["ok"] and result["summary"]["visitors"] == 12
+    assert result["meta"].get("retentionWarning") == warning
+    if warning:
+        assert result["comparison"] == {}
+    else:
+        assert result["comparison"]["visitors"]["delta"] == 4
+
+
+@pytest.mark.parametrize("retention", [0, -1, 1.5, True, "60"])
+def test_comparison_rejects_invalid_retention_days(monkeypatch, retention):
+    payload = _payload()
+    payload["meta"]["retentionDays"] = retention
+    monkeypatch.setattr(store_analytics, "urlopen", lambda *args, **kwargs: _Response(payload))
+    result = get_store_analytics_report(api_url="http://autostop-app:8000", read_token="test")
+    assert not result["ok"] and result["error"]["code"] == "store_analytics_response_invalid"

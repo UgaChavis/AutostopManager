@@ -78,6 +78,8 @@ Aggregate-only отчёт `get_store_analytics_report` использует те
 один POST без повторов и redirects, сохраняет HTTP-статус ошибки и отдельный лимит
 ответа 256 KiB; служебный drain учитывает очистку его transport worker.
 
+Для отчёта за конкретные даты укажи `period=custom`, `date_from` и `date_to` включительно, до 62 дней по Красноярску. Если в `meta` есть `retentionWarning`, Manager оставляет `comparison` пустым. При `previous_period_starts_before_retention` не сравнивай показатели с прошлым периодом. При `period_starts_before_retention` предупреди, что и основной отчёт может быть неполным. Отсутствие событий за пределами срока хранения не означает нулевой спрос.
+
 `StoreApiClient` использует один HTTP deadline на вызов JSON API или загрузки фото:
 соединение, заголовки и тело делят `timeout`, а GET-повторы получают только остаток
 этого времени. Лимит — до трёх попыток для временных сетевых ошибок и HTTP 5xx;
