@@ -204,9 +204,9 @@ def _evidence_ready(conductor: StoreQuoteConductor) -> dict:
     return result
 
 
-def _draft_saved(conductor: StoreQuoteConductor) -> dict:
+def _replace_draft(conductor, entries):
     ready = _evidence_ready(conductor)
-    result = conductor.execute(
+    return conductor.execute(
         operation="draft",
         quote_request_id="quote-1",
         run_id=ready["run_id"],
@@ -214,12 +214,94 @@ def _draft_saved(conductor: StoreQuoteConductor) -> dict:
         expected_revision="revision-1",
         idempotency_key="quote-draft-001",
         correlation_id="quote-correlation-001",
-        entries=deepcopy(_ENTRIES),
+        entries=entries,
         coverage=deepcopy(_COVERAGE),
     )
+
+
+def _draft_saved(conductor: StoreQuoteConductor) -> dict:
+    result = _replace_draft(conductor, deepcopy(_ENTRIES))
     assert result["ok"] is True
     assert result["summary"]["phase"] == "draft_saved"
     return result
+
+
+@pytest.mark.parametrize(
+    ("cost", "expected", "comment", "rendered"),
+    [
+        (" 1300.99 ", "1300.99", " A & B ", "A &amp; B"),
+        ("0001300.20", "1300.20", '5W<40 "A"', "5W&lt;40 &quot;A&quot;"),
+        ("0000.01", "0.01", "<div><b>A</b><br/><i>B</i></div>", "<p><strong>A</strong><br><em>B</em></p>"),
+        ("1300", "1300", "<p>&lt;A&gt; &amp; B</p>", "<p>&lt;A&gt; &amp; B</p>"),
+        ("0009.5", "9.5", "<U>Тест</U><hr />", "<u>Тест</u><hr>"),
+    ],
+)
+def test_conductor_prepares_exact_store_values_for_both_writes(tmp_path, cost, expected, comment, rendered):
+    conductor, gateway, _store = _conductor(tmp_path)
+    entries = [{**_ENTRIES[0], "cost": cost}, {"type": "comment", "html": comment}]
+    original = deepcopy(entries)
+    result = _replace_draft(conductor, entries)
+    assert result["ok"] and result["summary"]["phase"] == "draft_saved"
+    assert entries == original
+    writes = [request for method, request in gateway.calls if method == "replace"]
+    assert [request["mode"] for request in writes] == ["dry_run", "apply"]
+    assert (
+        writes[0]["entries"]
+        == writes[1]["entries"]
+        == [
+            {**_ENTRIES[0], "cost": expected},
+            {"type": "comment", "html": rendered},
+        ]
+    )
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("quantity", True),
+        ("quantity", "2.0"),
+        ("cost", "1e3"),
+        ("cost", "1_300.00"),
+        ("cost", "1300.000"),
+        ("confirmedPurchasePrice", "1e3"),
+        ("delivery", "  "),
+        ("html", '<a href="/demo">Деталь</a>'),
+        ("html", "<b title='description'>part</b>"),
+        ("html", "<!-- hidden -->"),
+        ("html", "&" * 2001),
+        ("html", 123),
+    ],
+)
+def test_conductor_blocks_ambiguous_draft_before_store_write(tmp_path, field, value):
+    conductor, gateway, _store = _conductor(tmp_path)
+    entries = deepcopy(_ENTRIES)
+    if field == "html":
+        entries.append({"type": "comment", "html": value})
+    else:
+        entries[0][field] = value
+    result = _replace_draft(conductor, entries)
+    assert not result["ok"] and result["summary"]["error_code"] == "store_quote_conductor_estimate_draft_invalid"
+    assert all(method != "replace" for method, _ in gateway.calls)
+
+
+@pytest.mark.parametrize(
+    ("row", "field", "changed"),
+    [(0, "cost", "1300.21"), (0, "quantity", "2"), (0, "delivery", "5 days"), (1, "html", "A &amp; C")],
+)
+def test_conductor_rejects_changed_store_values_after_preparation(tmp_path, monkeypatch, row, field, changed):
+    conductor, gateway, _store = _conductor(tmp_path)
+    replace = gateway.replace_estimate_draft
+
+    def different(**kwargs):
+        result = replace(**kwargs)
+        if kwargs["mode"] == "apply":
+            gateway.estimate["entries"][row][field] = changed
+        return result
+
+    monkeypatch.setattr(gateway, "replace_estimate_draft", different)
+    result = _replace_draft(conductor, [{**_ENTRIES[0], "cost": " 001300.20 "}, {"type": "comment", "html": "A & B"}])
+    assert not result["ok"] and result["summary"]["error_code"] == "store_quote_conductor_readback_mismatch"
+    assert sum(method == "replace" and request["mode"] == "apply" for method, request in gateway.calls) == 1
 
 
 def _published(conductor: StoreQuoteConductor) -> dict:

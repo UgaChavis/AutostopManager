@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import html
 import json
 import re
 from dataclasses import dataclass
@@ -1138,6 +1139,49 @@ def _technical_review(
     }
 
 
+def _draft_comment_html(value: Any) -> str:
+    """Encode text and only the lossless formatting supported by Store."""
+    if not isinstance(value, str) or len(value) > 10_000:
+        raise ValueError("invalid comment")
+    parts = re.split(r"(</?(?:b|strong|i|em|u|p|div)>|<(?:br|hr)\s*/?>)", value, flags=re.IGNORECASE | re.ASCII)
+    aliases = {"b": "strong", "i": "em", "div": "p"}
+    for index, part in enumerate(parts):
+        if index % 2:
+            name = part.strip("<>/ ").strip().lower()
+            prefix = "/" if part.startswith("</") else ""
+            parts[index] = f"<{prefix}{aliases.get(name, name)}>"
+        else:
+            if re.search(r"<[/!?a-zA-Z]", part):
+                # Refuse to drop a link, an attribute or other unsupported markup.
+                raise ValueError("unsupported comment markup")
+            parts[index] = html.escape(html.unescape(part))
+    rendered = "".join(parts).strip()
+    if len(rendered) > 10_000:
+        raise ValueError("encoded comment too long")
+    return rendered
+
+
+def _prepare_draft_entry(entry: dict[str, Any]) -> dict[str, Any]:
+    """Use the exact same values for preflight, apply and the expected readback."""
+    if entry.get("type") == "comment":
+        return {**entry, "html": _draft_comment_html(entry.get("html", ""))}
+    if entry.get("type") != "position":
+        raise ValueError("unknown draft entry")
+    if any(not str(entry.get(key) or "").strip() for key in ("name", "manufacturer", "catalogNumber", "delivery")):
+        raise ValueError("blank position field")
+    if not re.fullmatch(r"[0-9]{1,50}", str(entry.get("quantity")).strip()):
+        raise ValueError("invalid quantity")
+    prepared = dict(entry)
+    for key in ("cost", "confirmedPurchasePrice"):
+        if key == "confirmedPurchasePrice" and entry.get(key) is None:
+            continue
+        amount = re.fullmatch(r"([0-9]{1,100})([.][0-9]{1,2})?", str(entry.get(key)).strip())
+        if not amount:
+            raise ValueError("invalid amount")
+        prepared[key] = str(int(amount[1])) + (amount[2] or "")
+    return prepared
+
+
 def _write_request(
     *,
     operation: str,
@@ -1176,6 +1220,10 @@ def _write_request(
         evidence_hash = str(saved.get("evidence_hash") or "")
         if _HASH.fullmatch(evidence_hash) is None:
             return {"ok": False, "error_code": "store_quote_conductor_evidence_required"}
+        try:
+            entries = [_prepare_draft_entry(row) for row in entries]
+        except ValueError:
+            return {"ok": False, "error_code": "store_quote_conductor_estimate_draft_invalid"}
         entries_hash = _estimate_entries_contract_hash(entries)
         coverage_hash = _estimate_coverage_contract_hash(coverage)
         return {
