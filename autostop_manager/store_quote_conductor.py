@@ -18,7 +18,7 @@ from .storage import (
     STORE_QUOTE_CONDUCTOR_PHASES,
     StoreState,
 )
-from .store_owner_api import StoreOwnerApiClient
+from .store_owner_api import QUOTE_SERVICE_WARRANTY_UNCONFIGURED, StoreOwnerApiClient
 
 
 STORE_QUOTE_CONDUCTOR_FORMAT = "store_quote_conductor_v1"
@@ -57,7 +57,10 @@ _STALE_EVIDENCE_ERRORS = frozenset(
         "QUOTE_ESTIMATE_SOURCING_CHANGED",
     }
 )
-_DELIVERY_TERM_ERRORS = _STALE_EVIDENCE_ERRORS | {"QUOTE_ESTIMATE_RELATIVE_DELIVERY_DATE"}
+_QUOTE_REJECTIONS = _STALE_EVIDENCE_ERRORS | {
+    "QUOTE_ESTIMATE_RELATIVE_DELIVERY_DATE",
+    QUOTE_SERVICE_WARRANTY_UNCONFIGURED,
+}
 
 
 @dataclass(frozen=True)
@@ -677,11 +680,11 @@ class StoreQuoteConductor:
     def _failed_preflight(
         self, run: dict[str, Any], operation: str, dry_result: dict[str, Any], *, preview: bool
     ) -> dict[str, Any]:
-        code = _http_delivery_term_rejection(dry_result) or _result_error_code(
+        code = _http_quote_rejection(dry_result) or _result_error_code(
             dry_result, "store_quote_conductor_dry_run_failed"
         )
-        if not preview and code in _DELIVERY_TERM_ERRORS:
-            return self._delivery_term_rejection(run, operation=operation, code=code)
+        if not preview and code in _QUOTE_REJECTIONS:
+            return self._quote_rejection(run, operation=operation, code=code)
         stale_revision = code == "store_owner_expected_revision_stale" and dry_result.get("status") == "conflict"
         return _error(code, run=run, status="conflict" if stale_revision else "blocked")
 
@@ -733,16 +736,16 @@ class StoreQuoteConductor:
         if not applied.get("ok"):
             if not _apply_outcome_uncertain(applied):
                 apply_error = _result_error_code(applied, "store_quote_conductor_apply_failed")
-            rejection = _http_delivery_term_rejection(applied) or apply_error
-            if rejection is not None and rejection in _DELIVERY_TERM_ERRORS and after == before:
-                return self._delivery_term_rejection(run, operation=operation, code=rejection)
+            rejection = _http_quote_rejection(applied) or apply_error
+            if rejection is not None and rejection in _QUOTE_REJECTIONS and after == before:
+                return self._quote_rejection(run, operation=operation, code=rejection)
         # Store advances the draft revision even when all visible lines stay the same.
         unchanged_draft = operation == "draft" and apply_error is None and before.updated_at == after.updated_at
         if unchanged_draft or not _write_readback_matches(operation, before, after, request):
             return self._compensating(run, operation=operation, error_code="store_quote_conductor_readback_mismatch")
         return _error(apply_error, run=run) if apply_error else None
 
-    def _delivery_term_rejection(self, run: dict[str, Any], *, operation: str, code: str) -> dict[str, Any]:
+    def _quote_rejection(self, run: dict[str, Any], *, operation: str, code: str) -> dict[str, Any]:
         if operation == "draft" and code in _STALE_EVIDENCE_ERRORS:
             checkpoint = self._checkpoint(
                 run,
@@ -1487,11 +1490,11 @@ def _apply_outcome_uncertain(result: dict[str, Any]) -> bool:
     return _mapping(result.get("meta")).get("outcome_uncertain") is True
 
 
-def _http_delivery_term_rejection(result: dict[str, Any]) -> str | None:
+def _http_quote_rejection(result: dict[str, Any]) -> str | None:
     error_code = _mapping(result.get("error")).get("code")
     if error_code in ("store_owner_outcome_uncertain", "store_owner_http_rejected"):
         code = _mapping(result.get("meta")).get("http_error_code")
-        if isinstance(code, str) and code in _DELIVERY_TERM_ERRORS:
+        if isinstance(code, str) and code in _QUOTE_REJECTIONS:
             return code
     return None
 
@@ -1736,7 +1739,9 @@ def _next_actions(summary: dict[str, Any], status: str) -> list[str]:
         return ["human_review_required"]
     if error_code == "workflow_state_conflict":
         return []
-    if error_code in _DELIVERY_TERM_ERRORS:
+    if error_code == QUOTE_SERVICE_WARRANTY_UNCONFIGURED:
+        return ["human_review_required"]
+    if error_code in _QUOTE_REJECTIONS:
         return ["reopen_estimate" if phase == "published" else "refresh_evidence_and_replace_estimate"]
     if phase in {"waiting_payment", "order_created", "order_under_review"}:
         return ["verify_exact_order_fulfillment_and_payment_status"]

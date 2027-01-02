@@ -1496,16 +1496,32 @@ def test_http_validation_error_after_apply_is_uncertain_and_error_body_is_never_
 
 
 @pytest.mark.parametrize(
-    ("suffix", "status", "detail_code", "expected_code"),
+    ("suffix", "status", "error_code", "detail_code", "expected_code"),
     [
-        ("submit", 409, "QUOTE_ESTIMATE_DELIVERY_EXPIRED", "QUOTE_ESTIMATE_DELIVERY_EXPIRED"),
-        ("submit", 500, "QUOTE_ESTIMATE_DELIVERY_EXPIRED", None),
-        ("replace", 409, "QUOTE_ESTIMATE_DELIVERY_EXPIRED", None),
-        ("submit", 409, "QUOTE_ESTIMATE_OTHER", None),
+        (
+            "submit",
+            409,
+            "QUOTE_ESTIMATE_DELIVERY_EXPIRED",
+            "QUOTE_ESTIMATE_DELIVERY_EXPIRED",
+            "QUOTE_ESTIMATE_DELIVERY_EXPIRED",
+        ),
+        (
+            "submit",
+            409,
+            "QUOTE_SERVICE_WARRANTY_UNCONFIGURED",
+            "QUOTE_SERVICE_WARRANTY_UNCONFIGURED",
+            "QUOTE_SERVICE_WARRANTY_UNCONFIGURED",
+        ),
+        ("submit", 422, "QUOTE_SERVICE_WARRANTY_UNCONFIGURED", "QUOTE_SERVICE_WARRANTY_UNCONFIGURED", None),
+        ("replace", 409, "QUOTE_SERVICE_WARRANTY_UNCONFIGURED", "QUOTE_SERVICE_WARRANTY_UNCONFIGURED", None),
+        ("submit", 409, "QUOTE_SERVICE_WARRANTY_UNCONFIGURED", "QUOTE_ESTIMATE_OTHER", None),
+        ("submit", 500, "QUOTE_ESTIMATE_DELIVERY_EXPIRED", "QUOTE_ESTIMATE_DELIVERY_EXPIRED", None),
+        ("replace", 409, "QUOTE_ESTIMATE_DELIVERY_EXPIRED", "QUOTE_ESTIMATE_DELIVERY_EXPIRED", None),
+        ("submit", 409, "QUOTE_ESTIMATE_DELIVERY_EXPIRED", "QUOTE_ESTIMATE_OTHER", None),
     ],
 )
 def test_estimate_http_rejection_code_requires_exact_route_status_and_error(
-    monkeypatch, suffix, status, detail_code, expected_code
+    monkeypatch, suffix, status, error_code, detail_code, expected_code
 ):
     path = f"/api/v1/admin/quote-requests/{{quote_request_id}}/estimate-draft:{suffix}"
     capability = OwnerCapability(
@@ -1523,7 +1539,7 @@ def test_estimate_http_rejection_code_requires_exact_route_status_and_error(
     message = "Synthetic private Store message"
     response = _Response(
         {
-            "error": {"code": "QUOTE_ESTIMATE_DELIVERY_EXPIRED", "message": message},
+            "error": {"code": error_code, "message": message},
             "detail": {"code": detail_code, "message": message},
         },
         status=status,

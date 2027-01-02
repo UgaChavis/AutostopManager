@@ -570,17 +570,27 @@ def test_conductor_stops_before_apply_on_dry_run_revision_conflict(tmp_path, mon
     assert calls == ["dry_run"]
 
 
-@pytest.mark.parametrize("operation", ["publish", "order"])
+@pytest.mark.parametrize(
+    ("operation", "code", "action"),
+    [
+        ("publish", "QUOTE_ESTIMATE_DELIVERY_EXPIRED", "refresh_evidence_and_replace_estimate"),
+        ("order", "QUOTE_ESTIMATE_DELIVERY_EXPIRED", "reopen_estimate"),
+        ("publish", "QUOTE_SERVICE_WARRANTY_UNCONFIGURED", "human_review_required"),
+    ],
+)
 @pytest.mark.parametrize(("failure_mode", "revision_changed"), [("dry_run", False), ("apply", False), ("apply", True)])
-def test_delivery_term_http_rejection_requires_unchanged_readback(
-    tmp_path, monkeypatch, failure_mode, revision_changed, operation
+def test_quote_http_rejection_requires_unchanged_readback(
+    tmp_path, monkeypatch, failure_mode, revision_changed, operation, code, action
 ):
     conductor, gateway, _store = _conductor(tmp_path)
     published = operation == "order"
     ready = _published(conductor) if published else _draft_saved(conductor)
     method = "confirm_estimate_order_from_telegram" if published else "submit_estimate"
 
-    def expired(**kwargs):
+    calls = []
+
+    def rejected(**kwargs):
+        calls.append(kwargs["mode"])
         if kwargs["mode"] == failure_mode:
             if revision_changed:
                 gateway.revision = "concurrent-revision"
@@ -588,13 +598,13 @@ def test_delivery_term_http_rejection_requires_unchanged_readback(
                 operation_id=method,
                 route_suffix="confirm-telegram" if published else "submit",
                 status=409,
-                code="QUOTE_ESTIMATE_DELIVERY_EXPIRED",
+                code=code,
                 mode=kwargs["mode"],
             )
         assert kwargs["mode"] == "dry_run"
         return {"ok": True, "summary": {"dry_run_proof": "d" * 64}}
 
-    monkeypatch.setattr(gateway, method, expired)
+    monkeypatch.setattr(gateway, method, rejected)
     response = conductor.execute(
         operation=operation,
         quote_request_id="quote-1",
@@ -612,9 +622,10 @@ def test_delivery_term_http_rejection_requires_unchanged_readback(
         assert response["summary"]["error_code"] == "store_quote_conductor_readback_mismatch"
     else:
         assert response["status"] == "conflict"
-        assert response["summary"]["error_code"] == "QUOTE_ESTIMATE_DELIVERY_EXPIRED"
+        assert response["summary"]["error_code"] == code
         assert response["summary"]["phase"] == ready["summary"]["phase"]
-        assert response["next_actions"] == ["reopen_estimate" if published else "refresh_evidence_and_replace_estimate"]
+        assert response["next_actions"] == [action]
+    assert calls == (["dry_run"] if failure_mode == "dry_run" else ["dry_run", "apply"])
     assert "Synthetic private" not in json.dumps(response)
     assert gateway.converted_order_id is None
 
